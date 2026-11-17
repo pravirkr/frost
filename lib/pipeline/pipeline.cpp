@@ -285,22 +285,32 @@ prepare::rfi::BlockLayout rfi_block_layout(const psrio::BlockSource& ds,
     return layout;
 }
 
+double resolve_coherent_dm(const config::DedispConfig& cfg,
+                           const psrio::BlockSource& data_source) {
+    if (cfg.coherent_dm)
+        return *cfg.coherent_dm;
+    return data_source.refdm().value_or(0.0);
+}
+
 dedisp::DedispPlanConfig
 make_dedisp_plan_config(const config::PipelineConfig& cfg,
                         const psrio::BlockSource& data_source) {
     dedisp::DedispPlanConfig dd;
-    dd.nchans         = static_cast<SizeType>(data_source.nchans());
-    dd.dt             = static_cast<float>(data_source.tsamp());
-    const auto axis   = data_frequency_axis(data_source);
-    dd.f0             = static_cast<float>(axis.f0);
-    dd.df             = static_cast<float>(axis.df);
-    dd.dm_min         = cfg.dedisp.dm_min;
-    dd.dm_max         = cfg.dedisp.dm_max;
-    dd.dm_tol         = cfg.dedisp.dm_tol;
-    dd.dm_pulse_width = cfg.dedisp.dm_pulse_width;
-    dd.dm_dtype       = cfg.dedisp.dm_dtype;
-    dd.block_nsamps   = cfg.nsamps_gulp;
-    dd.subband_depth  = cfg.search.subband_levels;
+    dd.nchans               = static_cast<SizeType>(data_source.nchans());
+    dd.dt                   = static_cast<float>(data_source.tsamp());
+    const auto axis         = data_frequency_axis(data_source);
+    dd.f0                   = static_cast<float>(axis.f0);
+    dd.df                   = static_cast<float>(axis.df);
+    dd.dm_min               = cfg.dedisp.dm_min;
+    dd.dm_max               = cfg.dedisp.dm_max;
+    dd.dm_tol               = cfg.dedisp.dm_tol;
+    dd.dm_pulse_width       = cfg.dedisp.dm_pulse_width;
+    dd.dm_max_snr_loss      = cfg.dedisp.dm_max_snr_loss;
+    dd.chan_dm              = resolve_coherent_dm(cfg.dedisp, data_source);
+    dd.subband_max_snr_loss = cfg.dedisp.subband_max_snr_loss;
+    dd.dm_dtype             = cfg.dedisp.dm_dtype;
+    dd.block_nsamps         = cfg.nsamps_gulp;
+    dd.subband_depth        = cfg.search.subband_levels;
     return dd;
 }
 
@@ -324,7 +334,7 @@ dmt::algorithms::FDMTBoxcar make_search(const config::PipelineConfig& cfg,
                                         std::span<const uint8_t> kill_mask) {
     auto plan =
         dedisp::make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
-    const auto delay = static_cast<SizeType>(plan.get_dt_max());
+    const auto delay = engine::plan_lag(plan);
     if (cfg.nsamps_gulp <= delay + cfg.search.boxcar_max)
         throw std::invalid_argument(
             "nsamps_gulp must exceed the dedispersion max_delay (" +
@@ -338,6 +348,32 @@ dmt::algorithms::FDMTBoxcar make_search(const config::PipelineConfig& cfg,
     return dmt::algorithms::FDMTBoxcar(
         std::move(plan), boxcar_config(cfg.search), true, exec, 1,
         dmt::algorithms::kFDMTAutoFuse, 0, budget, kill_mask);
+}
+
+void log_dm_grid(const config::DedispConfig& cfg,
+                 const psrio::BlockSource& source,
+                 const dmt::plans::FDMTPlan& plan) {
+    const auto& dms      = plan.get_dm_grid_final();
+    const double chan_dm = plan.get_chan_dm();
+    const auto refdm     = source.refdm();
+    spdlog::info("{} DM trials from {:.3f} to {:.3f} ({}); coherent DM {:g}{}",
+                 dms.size(), dms.empty() ? 0.0F : dms.front(),
+                 dms.empty() ? 0.0F : dms.back(),
+                 cfg.dm_max_snr_loss > 0.0F
+                     ? fmt::format("S/N loss {:g}", cfg.dm_max_snr_loss)
+                     : fmt::format("dm_tol {:g}", cfg.dm_tol),
+                 chan_dm, cfg.coherent_dm ? "" : " (auto)");
+    if (chan_dm != 0.0 && cfg.dm_max_snr_loss == 0.0F) {
+        spdlog::warn("dm_tol spacing ignores coherent dedispersion and is "
+                     "too coarse near DM {:g}; set --dm-max-snr-loss to "
+                     "space trials for it",
+                     chan_dm);
+    }
+    if (cfg.coherent_dm && *cfg.coherent_dm == 0.0F && refdm && *refdm != 0.0) {
+        spdlog::info("The input was coherently dedispersed to DM {:g}; "
+                     "--coherent-dm auto models it",
+                     *refdm);
+    }
 }
 
 } // namespace
@@ -371,7 +407,7 @@ public:
           m_prefetch(source, m_block, m_stride, m_cfg.async_io) {
         require_searchable(source);
         set_log_level(m_cfg.verbosity);
-        m_max_delay = static_cast<SizeType>(m_engine.get_plan().get_dt_max());
+        m_max_delay = engine::plan_lag(m_engine.get_plan());
 #ifdef FROST_ENABLE_GPU
         if (m_exec.backend != dmt::Backend::kCPU) {
             m_device_buffer.emplace(m_exec.backend, m_exec.device,
@@ -392,6 +428,7 @@ public:
                      "host"
 #endif
         );
+        log_dm_grid(m_cfg.dedisp, source, m_engine.get_plan());
         if (!m_cfg.output.per_gulp_files) {
             m_writer.emplace(std::filesystem::path(m_cfg.output.output_dir) /
                                  "candidates.cand",
@@ -457,9 +494,14 @@ private:
         m_profile.dropped_global += result.dropped_global;
         m_profile.dropped_per_dm += result.dropped_per_dm;
         if (result.overflowed() && !m_overflow_warned) {
-            spdlog::warn("FDMTBoxcar candidate capacity exceeded: dropped {} "
-                         "per DM and {} globally",
-                         result.dropped_per_dm, result.dropped_global);
+            spdlog::warn(
+                "FDMTBoxcar candidate capacity exceeded: dropped {} per DM "
+                "and {} globally{}",
+                result.dropped_per_dm, result.dropped_global,
+                m_cfg.search.overflow_policy == dmt::OverflowPolicy::kDropNew
+                    ? " (the first detections were kept; "
+                      "--overflow-policy keep_brightest keeps the brightest)"
+                    : " (the brightest were kept)");
             m_overflow_warned = true;
         }
         // Host results are synchronous; device results were copied back

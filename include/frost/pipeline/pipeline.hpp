@@ -51,9 +51,15 @@ struct FrequencyAxis {
 
 FrequencyAxis data_frequency_axis(const psrio::BlockSource& data_source);
 
+/** The coherent dedispersion DM the search models: `coherent_dm` when set,
+ * otherwise (`auto`) the input's reference DM (PSRFITS CHAN_DM, sigproc
+ * refdm), or 0 when it records none. */
+double resolve_coherent_dm(const config::DedispConfig& cfg,
+                           const psrio::BlockSource& data_source);
+
 /** Builds the dedispersion plan for `cfg` against `data_source`'s
  * observing setup (nchans, sampling time, frequency axis as in
- * `data_frequency_axis`). */
+ * `data_frequency_axis`, coherent DM as in `resolve_coherent_dm`). */
 dedisp::DedispPlanConfig
 make_dedisp_plan_config(const config::PipelineConfig& cfg,
                         const psrio::BlockSource& data_source);

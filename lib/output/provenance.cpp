@@ -104,6 +104,9 @@ public:
                 {"channel_step_mhz", axis.df},
                 {"start_mjd", source.tstart()},
                 {"utc_start_unix", static_cast<int64_t>(source.utc_start())},
+                {"refdm", source.refdm().value_or(0.0)},
+                {"coherent_dm",
+                 pipeline::resolve_coherent_dm(cfg.dedisp, source)},
                 {"channel_order", "original reader order after fswap"},
                 {
                     "sample_reference",

@@ -261,7 +261,8 @@ TEST_CASE("synchronous input budgets one raw buffer", "[memory]") {
                                    async.reserve_bytes);
 }
 
-TEST_CASE("FDMT preflight equals reported allocations at every sub-band depth",
+TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
+          "depth and DM grid",
           "[memory][dedisp]") {
     const auto dir = frost::test::unique_temp_dir("fdmt_budget");
     struct RestoreThreads {
@@ -283,15 +284,25 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band depth",
             omp_set_num_threads(threads);
             for (const auto gulp : {128U, 4096U}) {
                 cfg.nsamps_gulp = gulp;
-                for (const auto depth : {0U, 1U, 2U}) {
+                for (const auto [depth, coherent] :
+                     {std::pair{0U, false}, std::pair{1U, false},
+                      std::pair{2U, false}, std::pair{0U, true},
+                      std::pair{2U, true}}) {
                     cfg.search.subband_levels = depth;
+                    // A coherent DM, dmt's grid and pruned sub-band grids.
+                    cfg.dedisp.coherent_dm          = coherent ? 60.0F : 0.0F;
+                    cfg.dedisp.dm_max_snr_loss      = coherent ? 0.1F : 0.0F;
+                    cfg.dedisp.subband_max_snr_loss = coherent ? 0.2F : 0.0F;
                     INFO("channels=" << nchans << " threads=" << threads
-                                     << " gulp=" << gulp << " depth=" << depth);
+                                     << " gulp=" << gulp << " depth=" << depth
+                                     << " coherent=" << coherent);
                     const auto budget = frost::pipeline::check_memory(
                         cfg, source, false, 4 * kGiB);
                     dmt::BoxcarConfig search;
-                    search.max_boxcar     = cfg.search.boxcar_max;
-                    search.max_candidates = cfg.search.max_candidates;
+                    search.max_boxcar       = cfg.search.boxcar_max;
+                    search.max_candidates   = cfg.search.max_candidates;
+                    search.max_cands_per_dm = cfg.search.max_cands_per_dm;
+                    search.overflow_policy  = cfg.search.overflow_policy;
                     // Built as Pipeline builds it, with the budget frost
                     // gives it: the plan is dmt's exact allocation, plus a
                     // float gulp of zeros for the end-of-input drain of a

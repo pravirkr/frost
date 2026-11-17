@@ -15,8 +15,33 @@ the library API.
   (`--psrfits-nbits 32` keeps float32; `--psrfits-rescale-clip`).
 - Several contiguous sigproc or PSRFITS files searched as one stream:
   repeat `--file` or list the files after it.
+- `--dm-max-snr-loss`: space DM trials by dmt's S/N-loss rule, which
+  models every channel and coherent dedispersion (now the default).
+- `--coherent-dm DM|auto` for coherently dedispersed channels (`auto`
+  reads PSRFITS `CHAN_DM` or sigproc `refdm`), and `--subband-max-snr-loss`
+  to search only the sub-band DM trials needed at that loss. `run.toml`
+  records the input's reference DM and the coherent DM used.
+- `--overflow-policy keep_brightest|drop_new`: which detections are kept
+  when a candidate capacity is reached.
+
+### Fixed
+
+- A CUDA build no longer links the bundled `libpsrdada` against the CUDA
+  runtime, so an installed `frost` starts without the CUDA library path.
 
 ### Changed
+
+- **Breaking (results):** DM trials are spaced by dmt's S/N-loss rule at
+  `--dm-max-snr-loss 0.1` by default (provisional, to be calibrated with
+  injections) instead of `--dm-tol`, which now applies only with
+  `--dm-max-snr-loss 0`. On Parkes UWL (704–4032 MHz) the old rule could
+  lose up to 16% S/N between trials; the new grid has about 20% more
+  trials there. Its last trial is `--dm-max` (the old rule could overshoot
+  it), so a DM range under one sample of delay is refused.
+- **Breaking (results):** a full candidate buffer keeps the brightest
+  detections (`--overflow-policy keep_brightest`, `--max-cands-per-dm 16`;
+  was the first ones and 4096). Under the old policy a finer DM grid on
+  Parkes UWL dropped an FRB.
 
 - **Breaking (library and configuration):** `InputConfig::sigproc_file`
   is now `files`, a list. The TOML key `sigproc_file = "x.fil"` is still

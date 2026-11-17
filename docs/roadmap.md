@@ -85,6 +85,26 @@ warns that FDMTBoxcar dropped 934973 candidates globally. Find out whether
 the summary's searched count misses samples searched at end of input
 (`drain()`), and why a file this short overflows the candidate capacity.
 
+### DM grid and coherent DM calibration
+
+DM trials default to dmt's S/N-loss grid at `--dm-max-snr-loss 0.1` and a
+full candidate buffer keeps the brightest detections. The 0.1 is
+provisional. On a Parkes UWL file (6656 channels, 64 µs, coherently
+dedispersed to DM 413), `--coherent-dm auto` raised an FRB at DM 411 from
+28.7 to 29.9σ, while the `--dm-tol` grid can lose up to half the S/N under
+the coherent model. `--coherent-dm` stays a user choice (default 0).
+
+- Calibrate `--dm-max-snr-loss` with injections over DM, width and band
+  (S/N recovered against trials and run time), with and without a coherent
+  DM, including DMs far from it.
+- Pass static channel zaps to the grid as its `kill_mask`.
+- In sub-band planes pruned by `--subband-max-snr-loss`, searched DM rows
+  are not adjacent in `dm_idx`, so clustering's adjacent-trial rule and
+  `cand_sep_dm` (counted in trials) behave differently there; check that
+  clusters do not split (none did on the UWL burst).
+- `cand_sep_dm` (200 trials) was chosen for the Levin grid; check it on the
+  denser default grid.
+
 ### Validation before performance or sensitivity claims
 
 Record executable revisions, full effective configuration, input hashes,

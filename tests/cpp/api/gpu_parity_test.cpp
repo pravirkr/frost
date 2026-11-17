@@ -301,10 +301,14 @@ TEST_CASE("device search survives more giants than the per-DM cap",
     cfg.search.peak_mode      = dmt::PeakFindingMode::kAllAboveThreshold;
     cfg.search.cand_sep_time  = 1;
     cfg.search.cluster        = false;
-    cfg.nsamps_gulp           = spec.nsamps;
-    cfg.baseline_length       = 0.5F;
-    cfg.output.output_dir     = (root / "out").string();
-    cfg.output.per_gulp_files = false;
+    // The first-come policy at the old per-DM cap: more rows than it.
+    cfg.search.max_cands_per_dm = 4096;
+    cfg.search.overflow_policy  = dmt::OverflowPolicy::kDropNew;
+    cfg.dedisp.dm_max_snr_loss  = 0.0F; // dm_tol spacing, as above
+    cfg.nsamps_gulp             = spec.nsamps;
+    cfg.baseline_length         = 0.5F;
+    cfg.output.output_dir       = (root / "out").string();
+    cfg.output.per_gulp_files   = false;
     frost::config::InputConfig input;
     input.files = {fil};
     auto source = frost::pipeline::open_input(input);

@@ -110,10 +110,18 @@ endif()
 # PSRDADA — shared-memory ring buffer for live intensity streams (Linux).
 # Pinned to 1.3.0. The library is AFL-2.1 and is linked, not vendored.
 # Its CMake enables CUDA whenever nvcc is visible; frost only needs the
-# CPU ring, so that find is suppressed for this subdirectory. BUILD_TESTING
-# is a normal variable here (CMP0077) so PSRDADA's own add_test() calls
-# are not registered with frost's CTest run.
+# CPU ring, so that find is suppressed for this subdirectory. A GPU build
+# has already found CUDAToolkit here, and the subdirectory inherits
+# CUDAToolkit_FOUND, which disabling the find does not clear; it is masked
+# too, or libpsrdada links libcudart and an installed frost needs the CUDA
+# runtime library path. BUILD_TESTING is a normal variable here (CMP0077)
+# so PSRDADA's own add_test() calls are not registered with frost's CTest
+# run.
 if(FROST_WITH_PSRDADA)
+  if(DEFINED CUDAToolkit_FOUND)
+    set(_frost_cudatoolkit_found ${CUDAToolkit_FOUND})
+  endif()
+  set(CUDAToolkit_FOUND FALSE)
   set(CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit TRUE)
   set(CMAKE_DISABLE_FIND_PACKAGE_CUDA TRUE)
   set(BUILD_TESTING OFF)
@@ -127,6 +135,12 @@ if(FROST_WITH_PSRDADA)
   unset(CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit)
   unset(CMAKE_DISABLE_FIND_PACKAGE_CUDA)
   unset(BUILD_TESTING)
+  if(DEFINED _frost_cudatoolkit_found)
+    set(CUDAToolkit_FOUND ${_frost_cudatoolkit_found})
+  else()
+    unset(CUDAToolkit_FOUND)
+  endif()
+  unset(_frost_cudatoolkit_found)
   if(NOT TARGET psrdada)
     message(FATAL_ERROR "psrdada target not available after CPM setup.")
   endif()

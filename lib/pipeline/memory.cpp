@@ -666,7 +666,7 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
     const auto fdmt =
         dedisp::make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
     const SizeType ndm   = fdmt.get_dm_grid_final().size();
-    const SizeType delay = static_cast<SizeType>(fdmt.get_dt_max());
+    const SizeType delay = engine::plan_lag(fdmt);
     const SizeType needed =
         saturating_add(saturating_add(delay, cfg.search.boxcar_max), 1);
     const SizeType floor_gulp = std::max<SizeType>(

@@ -11,14 +11,49 @@ of increasing width, and keeps peaks above a threshold. The search engine is
 frost spaces the trials so that the S/N lost between two neighbouring
 trials stays small:
 
-- `--dm-tol` (default 1.25) is the allowed smearing growth between trials,
-  as a factor. Larger values mean fewer, coarser trials. It must be above 1.
+- `--dm-max-snr-loss F` (default 0.1) is the largest fractional S/N loss
+  of a pulse halfway between two trials, using dmt's model of every channel
+  (dispersion across the band, smearing inside each channel, sampling and
+  the widths searched). Smaller values mean more, finer trials. The default
+  is provisional and will be calibrated with injected pulses.
 - `--dm-pulse-width` (default 40 µs) is the intrinsic pulse width assumed
-  when computing that smearing.
+  when spacing the trials.
 
-Lower `--dm-tol` towards 1 for a finer grid; raise `--dm-max` for distant
-sources. The number of trials grows with both, and so do run time and
-memory.
+The trials end at `--dm-max`, so the DM range must span at least one
+sample of dispersion delay across the band; frost refuses a smaller range.
+Raise `--dm-max` for distant sources. The number of trials grows with the
+range and the band, and so do run time and memory.
+
+`--dm-max-snr-loss 0` uses the earlier rule instead (Levin 2012), with
+`--dm-tol` (default 1.25) as the allowed smearing growth between trials.
+It evaluates the smearing at the band centre, so on wide bands it can lose
+more than intended (up to 16% on Parkes UWL at 704–4032 MHz), and it
+ignores coherent dedispersion. Its last trial may lie beyond `--dm-max`.
+
+### Coherently dedispersed data
+
+Some backends coherently dedisperse each channel to a fixed DM before
+writing it (PSRFITS `CHAN_DM`, sigproc `refdm`). Near that DM, a pulse is
+no longer smeared inside a channel, so it is narrower and the trials must
+be finer to keep it:
+
+- `--coherent-dm DM` tells frost the DM the channels were dedispersed to,
+  and `--coherent-dm auto` reads it from the input. The default is 0,
+  which treats the data as ordinary filterbank data. frost logs the input's
+  value when it records one and the option is 0.
+- With a coherent DM, the matched filters in each channel cover only the
+  remaining smearing, `|DM - coherent DM|`, which keeps S/N near that DM.
+- The default DM grid then places more trials near the coherent DM. The
+  `--dm-tol` rule does not model coherent dedispersion and is far too
+  coarse there (frost warns).
+
+Candidate times still refer to the arrival time at the bottom edge of the
+band. A peak can move by a sample, because the matched filters in each
+channel change.
+
+```bash
+frost --file obs.sf --dm-min 100 --dm-max 1100 --coherent-dm auto
+```
 
 ## Widths
 
@@ -63,6 +98,12 @@ All planes use the same `--detect-thresh`. Searching more planes also means
 more trials, and so more false detections from noise at a given threshold;
 frost does not yet correct for this.
 
+`--subband-max-snr-loss F` makes sub-band searches cheaper: each
+sub-band searches only the DM trials it needs at that S/N loss (a narrow
+band needs far fewer than the full band) instead of every trial the
+transform computes. The full band is never pruned. Narrow sub-bands can
+lose up to about 1.5 times `F`.
+
 A burst detected in several planes is merged into one row (see
 [Candidates](candidates.md)), which records both the widest band that
 detected it and the band where it was strongest.
@@ -84,8 +125,19 @@ storms, not a way to choose the best candidates. It is off by default.
 Two limits bound the memory used for detections:
 
 - `--max-candidates` (default 131072) per engine call, over all planes;
-- `--max-cands-per-dm` (default 4096) per plane and DM trial.
+- `--max-cands-per-dm` (default 16) per plane and DM trial.
 
 When a gulp produces more, the extra detections are dropped and frost warns
-once with the counts. Persistent overflow usually means unexcised RFI or a
+once with the counts. `--overflow-policy` chooses which survive:
+
+- `keep_brightest` (default): each plane and DM trial keeps its
+  `--max-cands-per-dm` brightest detections, and the call keeps the
+  `--max-candidates` brightest of those. The result is deterministic.
+  The per-trial store is held in memory, so `--max-cands-per-dm` must be
+  at most 1024.
+- `drop_new`: the first ones found are kept. Which those are depends on
+  the order the engine works in, so a bright burst can be dropped while
+  RFI elsewhere in the gulp is kept.
+
+ Persistent overflow usually means unexcised RFI or a
 threshold that is too low; see [RFI excision](rfi.md).

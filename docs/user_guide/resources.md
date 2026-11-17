@@ -36,7 +36,7 @@ estimate is over the job's memory. `-v` logs both estimates.
 - `--async-io` (on by default) reads the next gulp while the current one is
   searched. Turn it off with `--no-async-io` to save one gulp of input
   memory.
-- A higher `--dm-tol`, lower `--dm-max`, lower `--boxcar-max` or fewer
+- A higher `--dm-max-snr-loss`, lower `--dm-max`, lower `--boxcar-max` or fewer
   sub-band levels all reduce work.
 - A build tuned for the local CPU (the default) is faster than a portable
   one; see [Installation](../getting_started/installation.md).

@@ -121,6 +121,22 @@ public:
         return static_cast<SizeType>(*value);
     }
 
+    bool has(std::string_view key) const { return m_table.get(key) != nullptr; }
+
+    // A finite number, or "auto" (returned as nullopt).
+    std::optional<float> number_or_auto(std::string_view key) const {
+        const auto* node = m_table.get(key);
+        if (const auto text = node->template value<std::string>()) {
+            if (*text == "auto") {
+                return std::nullopt;
+            }
+        } else if (node->is_number()) {
+            return get(key, 0.0F);
+        }
+        throw std::invalid_argument("Config key '" + qualified(key) +
+                                    "' must be a number or \"auto\"");
+    }
+
     std::optional<std::string> str(std::string_view key) const {
         const auto* node = m_table.get(key);
         if (node == nullptr) {
@@ -421,14 +437,22 @@ PipelineConfig parse_config(const toml::table& tbl) {
                     "moments", "iqrm", "kadane_channel", "kadane_spectrum"})) {
         parse_rfi(*rfi, cfg.rfi);
     }
-    if (const auto d = root.table("dedisp", {"dm_min", "dm_max", "dm_tol",
-                                             "dm_pulse_width", "dm_nbits",
-                                             "device", "device_id"})) {
+    if (const auto d = root.table(
+            "dedisp", {"dm_min", "dm_max", "dm_tol", "dm_pulse_width",
+                       "dm_max_snr_loss", "coherent_dm", "subband_max_snr_loss",
+                       "dm_nbits", "device", "device_id"})) {
         cfg.dedisp.dm_min = d->get("dm_min", cfg.dedisp.dm_min);
         cfg.dedisp.dm_max = d->get("dm_max", cfg.dedisp.dm_max);
         cfg.dedisp.dm_tol = d->get("dm_tol", cfg.dedisp.dm_tol);
         cfg.dedisp.dm_pulse_width =
             d->get("dm_pulse_width", cfg.dedisp.dm_pulse_width);
+        cfg.dedisp.dm_max_snr_loss =
+            d->get("dm_max_snr_loss", cfg.dedisp.dm_max_snr_loss);
+        cfg.dedisp.subband_max_snr_loss =
+            d->get("subband_max_snr_loss", cfg.dedisp.subband_max_snr_loss);
+        if (d->has("coherent_dm")) {
+            cfg.dedisp.coherent_dm = d->number_or_auto("coherent_dm");
+        }
         if (const auto nbits = d->get<int64_t>("dm_nbits", 0); nbits != 0) {
             cfg.dedisp.dm_dtype = dm_dtype_from_nbits(static_cast<int>(nbits));
         }
@@ -450,16 +474,19 @@ PipelineConfig parse_config(const toml::table& tbl) {
     if (const auto s = root.table(
             "search",
             {"boxcar_max", "wtsp", "use_trapezoid", "peak_mode",
-             "max_candidates", "max_cands_per_dm", "max_pending_candidates",
-             "detect_thresh", "cand_sep_time", "cand_sep_filter", "cand_sep_dm",
-             "cand_sep_dm_smear", "max_giant_rate", "cluster", "subband_levels",
-             "subband_dedup"})) {
+             "max_candidates", "max_cands_per_dm", "overflow_policy",
+             "max_pending_candidates", "detect_thresh", "cand_sep_time",
+             "cand_sep_filter", "cand_sep_dm", "cand_sep_dm_smear",
+             "max_giant_rate", "cluster", "subband_levels", "subband_dedup"})) {
         cfg.search.boxcar_max = s->size("boxcar_max", cfg.search.boxcar_max);
         cfg.search.wtsp       = s->get("wtsp", cfg.search.wtsp);
         cfg.search.use_trapezoid =
             s->get("use_trapezoid", cfg.search.use_trapezoid);
         if (const auto mode = s->str("peak_mode")) {
             cfg.search.peak_mode = peak_mode_from_string(*mode);
+        }
+        if (const auto policy = s->str("overflow_policy")) {
+            cfg.search.overflow_policy = overflow_policy_from_string(*policy);
         }
         cfg.search.max_pending_candidates = s->size(
             "max_pending_candidates", cfg.search.max_pending_candidates);
@@ -555,6 +582,13 @@ std::string PipelineConfig::to_toml_string() const {
     dedisp_table.insert("dm_max", dedisp.dm_max);
     dedisp_table.insert("dm_tol", dedisp.dm_tol);
     dedisp_table.insert("dm_pulse_width", dedisp.dm_pulse_width);
+    dedisp_table.insert("dm_max_snr_loss", dedisp.dm_max_snr_loss);
+    if (dedisp.coherent_dm) {
+        dedisp_table.insert("coherent_dm", *dedisp.coherent_dm);
+    } else {
+        dedisp_table.insert("coherent_dm", "auto");
+    }
+    dedisp_table.insert("subband_max_snr_loss", dedisp.subband_max_snr_loss);
     dedisp_table.insert("device_id", dedisp.device_id);
     dedisp_table.insert("dm_nbits", bits_of(dedisp.dm_dtype));
     dedisp_table.insert("device", dmt::to_string(dedisp.device));
@@ -575,6 +609,8 @@ std::string PipelineConfig::to_toml_string() const {
     search_table.insert("max_giant_rate", search.max_giant_rate);
     search_table.insert("cluster", search.cluster);
     search_table.insert("peak_mode", config::to_string(search.peak_mode));
+    search_table.insert("overflow_policy",
+                        config::to_string(search.overflow_policy));
     search_table.insert("subband_dedup",
                         search.subband_dedup ==
                                 search::SubbandDedupMode::kSeeded
@@ -668,6 +704,17 @@ void PipelineConfig::validate() const {
     if (!is_finite(dedisp.dm_tol) || !(dedisp.dm_tol > 1.0F)) {
         throw std::invalid_argument("dm_tol must be a finite number > 1");
     }
+    const auto loss = [](float v, const char* name) {
+        if (!is_finite(v) || v < 0.0F || !(v < 1.0F)) {
+            throw std::invalid_argument(std::string(name) +
+                                        " must be in [0, 1)");
+        }
+    };
+    loss(dedisp.dm_max_snr_loss, "dm_max_snr_loss");
+    loss(dedisp.subband_max_snr_loss, "subband_max_snr_loss");
+    if (dedisp.coherent_dm && !is_finite(*dedisp.coherent_dm)) {
+        throw std::invalid_argument("coherent_dm must be finite or auto");
+    }
     if (input.psrfits_nbits != 8 && input.psrfits_nbits != 32) {
         throw std::invalid_argument("psrfits_nbits must be 8 or 32");
     }
@@ -693,6 +740,14 @@ void PipelineConfig::validate() const {
             "max_candidates and max_cands_per_dm must be > 0");
     }
     (void)to_string(search.peak_mode);
+    (void)to_string(search.overflow_policy);
+    if (search.overflow_policy == dmt::OverflowPolicy::kKeepBrightest &&
+        search.max_cands_per_dm > kMaxKeepBrightestPerDm) {
+        throw std::invalid_argument(
+            "overflow_policy keep_brightest keeps max_cands_per_dm per plane "
+            "and DM trial in memory: max_cands_per_dm must be <= " +
+            std::to_string(kMaxKeepBrightestPerDm) + " (for example 16)");
+    }
     if (search.boxcar_max == 0 || search.boxcar_max > kMaxBoxcar) {
         throw std::invalid_argument("boxcar_max must be in [1, " +
                                     std::to_string(kMaxBoxcar) + "]");
@@ -732,6 +787,24 @@ dmt::PeakFindingMode peak_mode_from_string(std::string_view s) {
     if (s == "all")
         return dmt::PeakFindingMode::kAllAboveThreshold;
     throw std::invalid_argument("Unknown peak_mode: " + std::string(s));
+}
+
+dmt::OverflowPolicy overflow_policy_from_string(std::string_view s) {
+    if (s == "drop_new")
+        return dmt::OverflowPolicy::kDropNew;
+    if (s == "keep_brightest")
+        return dmt::OverflowPolicy::kKeepBrightest;
+    throw std::invalid_argument("Unknown overflow_policy: " + std::string(s));
+}
+
+std::string to_string(dmt::OverflowPolicy policy) {
+    switch (policy) {
+    case dmt::OverflowPolicy::kDropNew:
+        return "drop_new";
+    case dmt::OverflowPolicy::kKeepBrightest:
+        return "keep_brightest";
+    }
+    throw std::invalid_argument("Invalid overflow_policy");
 }
 
 std::string to_string(dmt::PeakFindingMode mode) {

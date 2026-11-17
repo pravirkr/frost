@@ -7,6 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -67,6 +68,22 @@ std::string run(frost::config::PipelineConfig cfg) {
     std::ifstream in(std::filesystem::path(cfg.output.output_dir) /
                      "candidates.cand");
     return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// The brightest row: (S/N, sample).
+std::pair<double, SizeType> brightest(const std::string& cands) {
+    std::istringstream rows(cands);
+    std::string row;
+    std::pair<double, SizeType> best{0.0, 0};
+    while (std::getline(rows, row)) {
+        std::istringstream cols(row);
+        double snr   = 0.0;
+        SizeType idx = 0;
+        cols >> snr >> idx;
+        if (snr > best.first)
+            best = {snr, idx};
+    }
+    return best;
 }
 
 double best_snr_near(const std::string& cands, SizeType samp, double dm) {
@@ -176,6 +193,23 @@ TEST_CASE("search-mode PSRFITS is searched as calibrated Stokes I",
         const auto from_fil = run(fil_cfg);
         CHECK_FALSE(from_fil.empty());
         CHECK(run(sf_cfg) == from_fil);
+
+        // coherent_dm = auto models CHAN_DM; candidate times still refer
+        // to the bottom-edge arrival, so the pulse stays where it was.
+        auto coherent  = search_config(dir / "sf32_coherent_out");
+        coherent.input = in;
+        coherent.dedisp.coherent_dm.reset();
+        std::filesystem::create_directories(coherent.output.output_dir);
+        {
+            auto source = frost::pipeline::open_input(in);
+            CHECK(frost::pipeline::resolve_coherent_dm(coherent.dedisp,
+                                                       source) == 12.5);
+        }
+        const auto [fil_snr, fil_samp] = brightest(from_fil);
+        const auto [coh_snr, coh_samp] = brightest(run(coherent));
+        CHECK(coh_snr > 0.9 * fil_snr);
+        CHECK((coh_samp > fil_samp ? coh_samp - fil_samp
+                                   : fil_samp - coh_samp) <= 2);
     }
     SECTION("8-bit (default): requantised, and the pulse is still found") {
         auto source = frost::pipeline::open_input(in);

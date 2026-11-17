@@ -207,10 +207,25 @@ int main(int argc, char** argv) {
                    "GPU ordinal passed to cuda or hip (default 0)");
     app.add_option("--dm-min", cfg.dedisp.dm_min, "Minimum DM to search");
     app.add_option("--dm-max", cfg.dedisp.dm_max, "Maximum DM to search");
-    app.add_option("--dm-tol", cfg.dedisp.dm_tol,
-                   "Smear tolerance factor between DM trials");
+    auto* dm_tol_opt = app.add_option(
+        "--dm-tol", cfg.dedisp.dm_tol,
+        "Smear tolerance factor between DM trials (Levin spacing); used "
+        "only with --dm-max-snr-loss 0");
     app.add_option("--dm-pulse-width", cfg.dedisp.dm_pulse_width,
                    "Expected intrinsic pulse width (microseconds)");
+    app.add_option("--dm-max-snr-loss", cfg.dedisp.dm_max_snr_loss,
+                   "Space DM trials by dmt's S/N-loss rule: the largest "
+                   "fractional S/N loss between two trials, in (0, 1) "
+                   "(default 0.1). 0 spaces them by --dm-tol instead");
+    std::string coherent_dm;
+    auto* coherent_opt = app.add_option(
+        "--coherent-dm", coherent_dm,
+        "DM the channels were coherently dedispersed to, or 'auto' to read "
+        "it from the input (PSRFITS CHAN_DM, sigproc refdm). Default 0");
+    app.add_option("--subband-max-snr-loss", cfg.dedisp.subband_max_snr_loss,
+                   "Search only the sub-band DM trials needed at this "
+                   "fractional S/N loss, in (0, 1); 0 (default) searches "
+                   "every sub-band trial");
     int dm_nbits = frost::is_floating(cfg.dedisp.dm_dtype)
                        ? 32
                        : frost::bits_of(cfg.dedisp.dm_dtype);
@@ -236,6 +251,13 @@ int main(int argc, char** argv) {
                    "Candidate capacity per engine call");
     app.add_option("--max-cands-per-dm", cfg.search.max_cands_per_dm,
                    "Candidate capacity per plane and DM");
+    std::string overflow_policy =
+        frost::config::to_string(cfg.search.overflow_policy);
+    app.add_option("--overflow-policy", overflow_policy,
+                   "Detections kept when a capacity is reached: drop_new "
+                   "(the first ones) or keep_brightest (the brightest; needs "
+                   "--max-cands-per-dm <= 1024)")
+        ->check(CLI::IsMember({"drop_new", "keep_brightest"}));
     app.add_option("--detect-thresh", cfg.search.detect_thresh,
                    "Detection threshold (std. dev.)");
     app.add_option("--cand-sep-time", cfg.search.cand_sep_time,
@@ -285,6 +307,8 @@ int main(int argc, char** argv) {
     }
     cfg.search.subband_levels = static_cast<frost::SizeType>(subband_levels);
     cfg.search.peak_mode      = frost::config::peak_mode_from_string(peak_mode);
+    cfg.search.overflow_policy =
+        frost::config::overflow_policy_from_string(overflow_policy);
     cfg.search.subband_dedup =
         subband_dedup_str == "seeded"
             ? frost::search::SubbandDedupMode::kSeeded
@@ -298,6 +322,31 @@ int main(int argc, char** argv) {
     if (cfg.dedisp.device_id < 0) {
         fmt::print(stderr, "frost: error: --device-id must be >= 0\n");
         return 1;
+    }
+    if (coherent_opt->count() > 0) {
+        if (coherent_dm == "auto") {
+            cfg.dedisp.coherent_dm.reset();
+        } else {
+            try {
+                std::size_t used       = 0;
+                cfg.dedisp.coherent_dm = std::stof(coherent_dm, &used);
+                if (used != coherent_dm.size())
+                    throw std::invalid_argument(coherent_dm);
+            } catch (const std::exception&) {
+                fmt::print(stderr,
+                           "frost: error: --coherent-dm must be a number or "
+                           "'auto', not '{}'\n",
+                           coherent_dm);
+                return 1;
+            }
+        }
+    }
+    if (dm_tol_opt->count() > 0 && cfg.dedisp.dm_max_snr_loss != 0.0F) {
+        fmt::print(stderr,
+                   "frost: warning: --dm-tol has no effect while "
+                   "--dm-max-snr-loss is {} (dmt's grid); pass "
+                   "--dm-max-snr-loss 0 to space trials by --dm-tol\n",
+                   cfg.dedisp.dm_max_snr_loss);
     }
     cfg.dedisp.dm_dtype = frost::config::dm_dtype_from_nbits(dm_nbits);
     if (dm_nbits != 32) {

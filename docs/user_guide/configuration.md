@@ -57,8 +57,11 @@ device         = "cpu"      # cpu | cuda | hip
 device_id      = 0          # GPU ordinal
 dm_min         = 0.0        # pc cm^-3
 dm_max         = 1000.0     # pc cm^-3
-dm_tol         = 1.25       # smearing tolerance between DM trials (> 1)
+dm_tol         = 1.25       # Levin spacing (> 1); used only when dm_max_snr_loss = 0
 dm_pulse_width = 40.0       # expected intrinsic width, microseconds
+dm_max_snr_loss = 0.1       # (0, 1): dmt's S/N-loss trial spacing; 0 uses dm_tol
+coherent_dm    = 0.0        # coherent dedispersion DM, or "auto" from the input
+subband_max_snr_loss = 0.0  # (0, 1): prune sub-band trials; 0 searches all
 dm_nbits       = 32         # FDMT writes float32; only 32 is accepted
 
 [search]
@@ -68,7 +71,8 @@ use_trapezoid          = false         # trapezoids for widths >= 3
 detect_thresh          = 6.0           # S/N threshold
 peak_mode              = "per_width"   # per_width | across_widths | all
 max_candidates         = 131072        # detections per engine call
-max_cands_per_dm       = 4096          # detections per plane and DM trial
+max_cands_per_dm       = 16            # detections per plane and DM trial
+overflow_policy        = "keep_brightest" # or drop_new; keep_brightest needs max_cands_per_dm <= 1024
 max_pending_candidates = 0             # carried across gulps; 0 = max_candidates
 cluster                = true          # cluster and merge before writing
 cand_sep_time          = 3             # clustering tolerance in time, samples

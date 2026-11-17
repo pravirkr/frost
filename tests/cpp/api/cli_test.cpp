@@ -328,7 +328,7 @@ TEST_CASE("CLI provenance is opt-in and records effective overrides",
     const auto run  = [&](const std::string& output, const std::string& extra) {
         return run_frost("--file " + file + " --output-dir " +
                          (dir / output).string() +
-                         " --nsamps-gulp 4096 --boxcar-max 16 --dm-max 10 "
+                         " --nsamps-gulp 4096 --boxcar-max 16 --dm-max 40 "
                          "--detect-thresh 9.5 " +
                          extra);
     };

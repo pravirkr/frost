@@ -3,6 +3,9 @@
 #include <stdexcept>
 #include <string>
 
+#include <dmt/common/dm_grids.hpp>
+#include <dmt/common/types.hpp>
+
 #include <frost/common/numeric.hpp>
 #include <frost/dedisp/dedisp.hpp>
 
@@ -13,7 +16,77 @@ namespace {
 constexpr std::size_t kMaxDmTrials = std::size_t{1} << 22;
 } // namespace
 
+namespace {
+struct BandEdges {
+    float f_min;
+    float f_max;
+};
+
+// Edges of the band FDMT sees (low frequency first), in MHz.
+BandEdges band_edges(const DedispPlanConfig& cfg) {
+    if (cfg.nchans < 2 || !is_finite(cfg.f0) || !is_finite(cfg.df) ||
+        cfg.df == 0.0F) {
+        throw std::invalid_argument("FDMT requires at least two channels and a "
+                                    "finite, nonzero frequency step");
+    }
+    const float last  = cfg.f0 + static_cast<float>(cfg.nchans - 1) * cfg.df;
+    const float f_min = std::min(cfg.f0, last) - 0.5F * std::abs(cfg.df);
+    const float f_max =
+        f_min + static_cast<float>(cfg.nchans) * std::abs(cfg.df);
+    if (!is_positive_finite(f_min) || !is_positive_finite(f_max) ||
+        !(f_max > f_min)) {
+        throw std::invalid_argument(
+            "FDMT requires positive ascending frequency edges");
+    }
+    return {f_min, f_max};
+}
+
+std::vector<float> generate_snr_loss_grid(const DedispPlanConfig& cfg) {
+    if (!is_finite(cfg.dm_min) || !is_finite(cfg.dm_max) ||
+        !is_finite(cfg.dm_pulse_width) || !is_finite(cfg.dt) ||
+        !(cfg.dt > 0.0F) || !is_finite(cfg.chan_dm) ||
+        !(cfg.dm_max_snr_loss > 0.0F && cfg.dm_max_snr_loss < 1.0F)) {
+        throw std::invalid_argument("generate_dm_list: dm range, dt, chan_dm "
+                                    "and a loss in (0, 1) must be finite");
+    }
+    const auto edges = band_edges(cfg);
+    dmt::plans::DMGridConfig grid;
+    grid.f_min        = edges.f_min;
+    grid.f_max        = edges.f_max;
+    grid.nchans       = cfg.nchans;
+    grid.tsamp        = cfg.dt;
+    grid.pulse_width  = static_cast<double>(cfg.dm_pulse_width) * 1e-6;
+    grid.chan_dm      = cfg.chan_dm;
+    grid.max_snr_loss = cfg.dm_max_snr_loss;
+    // dmt's grid ends at dm_max (the Levin rule overshoots it), so a range
+    // whose largest delay rounds to 0 samples leaves FDMT nothing to do.
+    const double max_delay =
+        static_cast<double>(dmt::kDispConstLK) *
+        std::max(std::abs(cfg.dm_min), std::abs(cfg.dm_max)) *
+        ((1.0 / (grid.f_min * grid.f_min)) -
+         (1.0 / (grid.f_max * grid.f_max))) /
+        cfg.dt;
+    if (!(max_delay >= 0.5)) {
+        throw std::invalid_argument(
+            "DM range " + std::to_string(cfg.dm_min) + " to " +
+            std::to_string(cfg.dm_max) + " spans " + std::to_string(max_delay) +
+            " samples of dispersion delay across the band, under one: raise "
+            "dm_max");
+    }
+    const auto dms = dmt::plans::generate_dm_grid(grid, cfg.dm_min, cfg.dm_max);
+    if (dms.size() > kMaxDmTrials) {
+        throw std::invalid_argument(
+            "generate_dm_list: more than 4M DM trials; raise dm_max_snr_loss "
+            "or narrow the DM range");
+    }
+    return {dms.begin(), dms.end()};
+}
+} // namespace
+
 std::vector<float> generate_dm_list(const DedispPlanConfig& cfg) {
+    if (cfg.dm_max_snr_loss != 0.0F) {
+        return generate_snr_loss_grid(cfg);
+    }
     // dm_tol == 1 gives dm == prev (the list never advances); dm_tol < 1 puts
     // a negative number under the square root. -ffast-math removes NaN
     // guards, so check the inputs up front rather than the result.
@@ -69,23 +142,11 @@ std::vector<float> generate_dm_list(const DedispPlanConfig& cfg) {
 }
 
 dmt::plans::FDMTPlan make_dmt_fdmt_plan(const DedispPlanConfig& cfg) {
-    if (cfg.nchans < 2 || !is_finite(cfg.f0) || !is_finite(cfg.df) ||
-        cfg.df == 0.0F) {
-        throw std::invalid_argument("FDMT requires at least two channels and a "
-                                    "finite, nonzero frequency step");
-    }
-    const float last  = cfg.f0 + static_cast<float>(cfg.nchans - 1) * cfg.df;
-    const float f_min = std::min(cfg.f0, last) - 0.5F * std::abs(cfg.df);
-    const float f_max =
-        f_min + static_cast<float>(cfg.nchans) * std::abs(cfg.df);
-    if (!is_positive_finite(f_min) || !is_positive_finite(f_max) ||
-        !(f_max > f_min)) {
-        throw std::invalid_argument(
-            "FDMT requires positive ascending frequency edges");
-    }
-    return dmt::plans::FDMTPlan(f_min, f_max, cfg.nchans, cfg.block_nsamps,
-                                cfg.dt, generate_dm_list(cfg), "valid",
-                                cfg.subband_depth);
+    const auto edges = band_edges(cfg);
+    return dmt::plans::FDMTPlan(edges.f_min, edges.f_max, cfg.nchans,
+                                cfg.block_nsamps, cfg.dt, generate_dm_list(cfg),
+                                "valid", cfg.subband_depth, cfg.chan_dm,
+                                cfg.subband_max_snr_loss);
 }
 
 } // namespace frost::dedisp

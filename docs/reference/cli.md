@@ -99,8 +99,11 @@ See [RFI excision](../user_guide/rfi.md).
 |---|---|---|---|
 | `--dm-min DM` | `0.0` | `dedisp.dm_min` | Lowest DM searched, pc cm⁻³. |
 | `--dm-max DM` | `1000.0` | `dedisp.dm_max` | Highest DM searched, pc cm⁻³. |
-| `--dm-tol F` | `1.25` | `dedisp.dm_tol` | Allowed smearing growth between DM trials; above 1. |
+| `--dm-tol F` | `1.25` | `dedisp.dm_tol` | Allowed smearing growth between DM trials (Levin spacing), above 1. Used only with `--dm-max-snr-loss 0`. |
 | `--dm-pulse-width US` | `40.0` | `dedisp.dm_pulse_width` | Intrinsic pulse width assumed for DM spacing, microseconds. |
+| `--dm-max-snr-loss F` | `0.1` | `dedisp.dm_max_snr_loss` | Space DM trials by dmt's S/N-loss rule at this loss, in (0, 1). `0` spaces them by `--dm-tol` instead. |
+| `--coherent-dm DM` | `0` | `dedisp.coherent_dm` | DM the channels were coherently dedispersed to, or `auto` to read it from the input (PSRFITS `CHAN_DM`, sigproc `refdm`). |
+| `--subband-max-snr-loss F` | `0` | `dedisp.subband_max_snr_loss` | With `--subband-levels`, search only the sub-band DM trials needed at this loss, in (0, 1). `0` searches every sub-band trial. |
 | `--dm-nbits N` | `32` | `dedisp.dm_nbits` | Bits per dedispersed sample. FDMT writes float32, so only 32 is accepted. |
 
 ## Search
@@ -114,7 +117,8 @@ See [RFI excision](../user_guide/rfi.md).
 | `--peak-mode MODE` | `per_width` | `search.peak_mode` | Peaks per above-threshold run: `per_width`, `across_widths` or `all`. |
 | `--subband-levels N` | `0` | `search.subband_levels` | `0` full band; `1` also the halves (4 planes); `2` also the quarters (11 planes). |
 | `--max-candidates N` | `131072` | `search.max_candidates` | Detections kept per engine call. |
-| `--max-cands-per-dm N` | `4096` | `search.max_cands_per_dm` | Detections kept per plane and DM trial. |
+| `--max-cands-per-dm N` | `16` | `search.max_cands_per_dm` | Detections kept per plane and DM trial. |
+| `--overflow-policy P` | `keep_brightest` | `search.overflow_policy` | Detections kept when a capacity is reached: `drop_new` (the first ones, unspecified which) or `keep_brightest` (the brightest per plane and DM trial, then per call; needs `--max-cands-per-dm` of at most 1024). |
 | `--max-giant-rate R` | `0` (off) | `search.max_giant_rate` | Cap on detections per minute of data, per plane. |
 
 See [The search](../user_guide/search.md).

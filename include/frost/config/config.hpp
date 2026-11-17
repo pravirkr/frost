@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,7 +58,21 @@ struct DedispConfig {
     float dm_max         = 1000.0F;
     float dm_tol         = 1.25F;
     float dm_pulse_width = 40.0F; // microseconds
-    DataType dm_dtype    = DataType::kFloat32;
+    // Trial spacing: a loss in (0, 1) uses dmt's generate_dm_grid(),
+    // keeping a pulse halfway between two trials at 1 - loss of its S/N
+    // (which models `coherent_dm`); 0 spaces trials by `dm_tol` (frost's
+    // Levin rule) instead. 0.10 is provisional until calibrated with
+    // injections.
+    float dm_max_snr_loss = 0.10F;
+    // DM the channels were coherently dedispersed to (pc cm^-3); 0 for
+    // ordinary filterbank data. Empty: read it from the input (PSRFITS
+    // CHAN_DM, sigproc refdm), 0 when the input records none.
+    std::optional<float> coherent_dm = 0.0F;
+    // Sub-band searches (subband_levels > 0): 0 searches every sub-band
+    // trial the tree computes; a loss in (0, 1) searches only the trials
+    // dmt's grid needs at that loss in each sub-band.
+    float subband_max_snr_loss = 0.0F;
+    DataType dm_dtype          = DataType::kFloat32;
     // FDMT execution backend. Writes float32; adaptive DM scrunching is
     // not used. `device_id` is the GPU ordinal for cuda/hip (default 0)
     // and is ignored on the CPU.
@@ -79,7 +94,11 @@ struct SearchConfig {
     dmt::PeakFindingMode peak_mode =
         dmt::PeakFindingMode::kContiguousPeakPerWidth;
     SizeType max_candidates   = 131'072;
-    SizeType max_cands_per_dm = 4096;
+    SizeType max_cands_per_dm = 16;
+    // Which detections survive a full buffer: kKeepBrightest the brightest
+    // per plane and DM trial, then per call (max_cands_per_dm must then be
+    // <= 1024); kDropNew the first ones (unspecified which).
+    dmt::OverflowPolicy overflow_policy = dmt::OverflowPolicy::kKeepBrightest;
     // Retained members of unfinished clusters, not just their winners.
     // 0 uses max_candidates. Exceeding the carry bound fails explicitly.
     SizeType max_pending_candidates = 0;
@@ -158,9 +177,11 @@ struct PipelineConfig {
     void validate() const;
 
     // Sanity ceilings that keep size arithmetic far from SizeType overflow.
-    static constexpr SizeType kMaxBoxcar         = 4096;
-    static constexpr SizeType kMaxGulp           = SizeType{1} << 31;
-    bool operator==(const PipelineConfig&) const = default;
+    static constexpr SizeType kMaxBoxcar = 4096;
+    static constexpr SizeType kMaxGulp   = SizeType{1} << 31;
+    // dmt's per-row store for OverflowPolicy::kKeepBrightest.
+    static constexpr SizeType kMaxKeepBrightestPerDm = 1024;
+    bool operator==(const PipelineConfig&) const     = default;
 };
 
 /** Maps a `dm_nbits` value (8, 16 or 32; 32 means float) to the
@@ -172,6 +193,11 @@ std::uint32_t parse_dada_key(std::string_view text);
 
 dmt::PeakFindingMode peak_mode_from_string(std::string_view s);
 std::string to_string(dmt::PeakFindingMode mode);
+
+/** Parse/format the overflow policy by its config name ("drop_new",
+ * "keep_brightest"). */
+dmt::OverflowPolicy overflow_policy_from_string(std::string_view s);
+std::string to_string(dmt::OverflowPolicy policy);
 
 /** Parse/format the RFI enums by their config names ("neighbour", "mean",
  * "noise"; "off", "subtract", "zdot"). */
