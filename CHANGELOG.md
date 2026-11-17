@@ -8,6 +8,39 @@ the library API.
 
 ## [Unreleased]
 
+### Added
+
+- Search-mode PSRFITS input (`.sf`, `.fits`, `.sfits`), decoded to
+  calibrated Stokes I and requantised to 8 bits on read
+  (`--psrfits-nbits 32` keeps float32; `--psrfits-rescale-clip`).
+- Several contiguous sigproc or PSRFITS files searched as one stream:
+  repeat `--file` or list the files after it.
+
+### Changed
+
+- **Breaking (library and configuration):** `InputConfig::sigproc_file`
+  is now `files`, a list. The TOML key `sigproc_file = "x.fil"` is still
+  read as one file; `run.toml` records `files`.
+- GPU runs check host memory as well as device memory. The default gulp is
+  shortened until both fit (host memory includes the job's cgroup limit),
+  instead of the job being killed when RFI excision runs on the host. An
+  explicit `--nsamps-gulp` is kept, with a warning.
+- The dedispersion engine's memory budget is the device (or host) memory
+  available, or `--memory-mib`, less frost's own buffers. It was a fixed
+  10 GiB without `--memory-mib`, and the whole limit on top of frost's
+  buffers with it. `-v` logs what the engine allocated.
+- Memory planning uses dmt's exact estimate of the dedispersion engine
+  instead of a conservative bound (8.0 GiB against 1.1 GiB used on Parkes
+  UWL). A full-band UWL search now runs within `--memory-mib 10240`.
+- psrio 0.6.0: filterbank files are read with `pread` and a bounded
+  read-ahead instead of `mmap`, so peak memory no longer grows with the
+  file size.
+- dmt is pinned to a `main` commit after 0.8.0 until its next release. On
+  a GPU, kill masks are applied without a block-sized staging copy, plans
+  with very fine DM grids on wide bands no longer fail a 32-bit size check,
+  and `FDMTBoxcar::estimate_memory()` sizes the engine without building
+  it.
+
 ## [0.1.0] - 2026-11-12
 
 The first release, 0.1.0.

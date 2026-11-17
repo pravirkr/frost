@@ -27,7 +27,9 @@ every option it prints is documented on this page.
 
 | Option | Default | Key | Description |
 |---|---|---|---|
-| `--file PATH` | | `input.sigproc_file` | Sigproc (`.fil`) or Breakthrough Listen HDF5 (`.h5`, `.hdf5`) filterbank. |
+| `--file PATH...` | | `input.files` | Input files in time order: one or more contiguous sigproc (`.fil`) or search-mode PSRFITS (`.sf`, `.fits`, `.sfits`) files, or one Breakthrough Listen HDF5 (`.h5`, `.hdf5`) filterbank. Repeat the option or list several paths. |
+| `--psrfits-nbits N` | `8` | `input.psrfits_nbits` | Bits searched from PSRFITS: `8` requantises the calibrated Stokes I, `32` keeps float32. |
+| `--psrfits-rescale-clip X` | `0` | `input.psrfits_rescale_clip` | Sigma clip of the 8-bit PSRFITS rescale statistics; `0` uses the plain mean and variance. |
 | `--input-beam N` | `0` | `input.beam` | 0-based beam of a multi-beam HDF5 file. Ignored otherwise. |
 | `-k`, `--dada-key KEY` | | `input.dada_key` | PSRDADA ring-buffer key, hexadecimal, with or without `0x` (Linux). |
 | `--fswap`, `--no-fswap` | off | `input.fswap` | Reverse the channel order, searching the mirrored DM sweep. |

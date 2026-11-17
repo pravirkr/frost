@@ -20,7 +20,15 @@ search, post-processing, reserve).
 
 `--memory-mib N` sets the budget in MiB instead of using what is available.
 It applies to the backend that runs the search: host RAM on a CPU run,
-device memory on a GPU run.
+device memory on a GPU run. The dedispersion engine gets that budget less
+frost's own buffers in the same memory.
+
+A GPU run is also checked against the host memory available to the job
+(including a batch-system cgroup limit, as under HTCondor or Slurm): raw
+input, and the cleaned data when RFI excision runs on the host, stay in
+host memory. With the default gulp, frost shortens the gulp until both fit.
+A gulp set with `--nsamps-gulp` is kept, with a warning when its host
+estimate is over the job's memory. `-v` logs both estimates.
 
 ## Speed
 

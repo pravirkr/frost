@@ -151,11 +151,21 @@ Release builds use `-O3 -ffast-math` and, by default, `-march=native`.
 
 - `memory_limit_mib` / `--memory-mib` limits only the selected backend's
   pool (host RAM on CPU, device memory on CUDA/HIP); zero means automatic.
-  GPU host buffers are reported, not enforced. Units are MiB (2^20 bytes).
-- An explicit limit is passed to dmt as `max_memory_bytes`.
+  A GPU run is also checked against available host memory (cgroup aware),
+  which the limit does not change: it may shorten a default gulp, but never
+  refuses a run, and an explicit gulp over it only warns. Units are MiB
+  (2^20 bytes).
+- dmt's `max_memory_bytes` is the pool (limit, or available memory) less
+  10% headroom, frost's own buffers in that pool at the planned gulp and,
+  for a sub-band search, the float gulp `drain()` stages at end of input
+  (`engine_memory_budget`). dmt chooses its path inside it.
+- FDMTBoxcar's share is `FDMTBoxcar::estimate_memory()` with the plan,
+  configuration, constructor mask and budget the engine will get, so it is
+  exact and allocates nothing. Planning never constructs an engine. frost's
+  own device buffers are exact; host estimates are worst cases (full
+  candidate buffers, cluster and dedup scratch).
 - The budget is checked before constructing `FDMTBoxcar` or allocating large
-  workspaces. Planning uses FDMT plan metadata and never constructs an
-  engine to measure it.
+  workspaces.
 - An explicit gulp that does not fit fails; the default gulp may shrink but
   stays longer than the maximum delay plus the widest boxcar.
 - All candidate storage is bounded. Exceeding pending capacity throws;

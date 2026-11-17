@@ -69,7 +69,7 @@ TEST_CASE("End-to-end: multiple injected pulses at different times/widths/"
                               /*noise_sigma=*/5.0F, pulses);
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file = fil_path;
+    cfg.input.files        = {fil_path};
     cfg.rfi.broad.enabled  = false;
     cfg.rfi.narrow.enabled = false;
 

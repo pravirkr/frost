@@ -62,5 +62,6 @@ default RFI excision for integer data. The opt-in RFI strategies run on the
 host and upload the cleaned data. Clustering and output always run on the
 host.
 
-`--memory-mib` limits device memory on a GPU run, not host memory (see
+`--memory-mib` limits device memory on a GPU run, not host memory; host
+memory is still checked against what the job may use (see
 [Memory and performance](resources.md)).

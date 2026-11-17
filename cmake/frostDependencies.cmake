@@ -62,7 +62,10 @@ if(NOT TARGET spdlog::spdlog_header_only)
   message(FATAL_ERROR "spdlog::spdlog_header_only target not available after CPM setup.")
 endif()
 
-# dmt (FDMT and analytical boxcar search), pinned to v0.8.0.
+# dmt (FDMT and analytical boxcar search), pinned to a main commit after
+# v0.8.0 until the next release: device-only GPU memory budget, kill masks
+# without a staging copy, chan_dm plans, generate_dm_grid() and
+# FDMTBoxcar::estimate_memory().
 # Per-call FDMTBoxcar kill masks, candidate frontier and drain() need 0.8.
 # FFTW single precision is found by dmt and is not fetched.
 # dmt selects its backend with DMT_GPU=AUTO|CUDA|HIP|OFF and rejects a
@@ -74,7 +77,7 @@ endif()
 unset(DMT_CUDA CACHE)
 # Development checkouts are opt-in: -DCPM_dmt_SOURCE=/path/to/dmt.
 # An adjacent checkout must not silently replace the pinned dependency.
-set(FROST_DMT_REVISION v0.8.0)
+set(FROST_DMT_REVISION f650204a392ca1e1a2e72c7bc3074c531f766dbc) # main after v0.8.0
 set(FROST_DMT_VERSION 0.8.0)
 CPMAddPackage(
   NAME dmt
@@ -133,9 +136,9 @@ endif()
 # 3. Header-only CPM dependencies (build-time only)
 # -----------------------------------------------------------------------
 
-# psrio 0.5.0 shares fmt and the GCC 11 baseline with dmt.
-set(FROST_PSRIO_REVISION b2d0da516580614bf8341924e51d153f48c4d9bb) # v0.5.0
-set(FROST_PSRIO_VERSION 0.5.0)
+# psrio 0.6.0 shares fmt and the GCC 11 baseline with dmt.
+set(FROST_PSRIO_REVISION e0addea528e0592d22bd34179f0dfa9ee90989ff) # v0.6.0
+set(FROST_PSRIO_VERSION 0.6.0)
 CPMAddPackage(
   NAME psrio
   VERSION ${FROST_PSRIO_VERSION}

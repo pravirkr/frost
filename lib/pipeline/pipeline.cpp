@@ -31,6 +31,7 @@
 #include <frost/search/postprocess.hpp>
 
 #include "lib/output/file_ledger.hpp"
+#include "lib/pipeline/engine_config.hpp"
 #include "lib/prepare/device_rfi.hpp"
 
 namespace frost::pipeline {
@@ -313,35 +314,9 @@ config::PipelineConfig validated(config::PipelineConfig cfg,
 }
 
 namespace {
-dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
-    dmt::BoxcarConfig out;
-    out.max_boxcar       = cfg.boxcar_max;
-    out.wtsp             = cfg.wtsp;
-    out.use_trapezoid    = cfg.use_trapezoid;
-    out.detect_thresh    = cfg.detect_thresh;
-    out.noise_sigma      = 1.0F;
-    out.peak_mode        = cfg.peak_mode;
-    out.max_candidates   = cfg.max_candidates;
-    out.max_cands_per_dm = cfg.max_cands_per_dm;
-    out.skip_cold_prefix = true;
-    out.input_nbits      = 32;
-    out.input_mean       = 0.0F;
-    return out;
-}
-
-// FDMT order (low frequency first) for an RFI mask in input channel order.
-// Empty when it matches `same`, so dmt keeps its constructor-mask path.
-std::span<const uint8_t> fdmt_kill_mask(std::span<const uint8_t> mask,
-                                        std::span<const uint8_t> same,
-                                        bool descending,
-                                        std::vector<uint8_t>& out) {
-    if (std::ranges::equal(mask, same))
-        return {};
-    out.assign(mask.begin(), mask.end());
-    if (descending)
-        std::ranges::reverse(out);
-    return out;
-}
+using engine::boxcar_config;
+using engine::execution;
+using engine::fdmt_kill_mask;
 
 dmt::algorithms::FDMTBoxcar make_search(const config::PipelineConfig& cfg,
                                         const psrio::BlockSource& source,
@@ -355,22 +330,16 @@ dmt::algorithms::FDMTBoxcar make_search(const config::PipelineConfig& cfg,
             "nsamps_gulp must exceed the dedispersion max_delay (" +
             std::to_string(delay) + ") plus boxcar_max (" +
             std::to_string(cfg.search.boxcar_max) + ")");
-    constexpr SizeType kMiB = SizeType{1} << 20U;
-    // memory_limit_mib bounds the selected backend pool; give the engine
-    // the whole limit (check_memory already budgeted the other owners).
-    const SizeType budget = cfg.memory_limit_mib != 0
-                                ? cfg.memory_limit_mib * kMiB
-                                : dmt::algorithms::kFDMTDefaultMaxMemory;
+    // The selected pool less frost's own buffers in it; dmt takes its
+    // fastest path inside that.
+    const SizeType budget = engine_memory_budget(cfg, source);
+    spdlog::debug("FDMTBoxcar memory budget {:.1f} MiB",
+                  static_cast<double>(budget) / 1048576.0);
     return dmt::algorithms::FDMTBoxcar(
         std::move(plan), boxcar_config(cfg.search), true, exec, 1,
         dmt::algorithms::kFDMTAutoFuse, 0, budget, kill_mask);
 }
 
-dmt::Exec execution(const config::DedispConfig& cfg) {
-    return {.backend  = cfg.device,
-            .nthreads = std::max(omp_get_max_threads(), 1),
-            .device   = cfg.device_id};
-}
 } // namespace
 
 class Pipeline::Impl {
@@ -430,7 +399,14 @@ public:
         }
         m_profile.input_reserved_bytes =
             m_block * m_stride * (m_cfg.async_io ? 2 : 1);
-        m_profile.engine_reported_bytes = m_engine.get_memory_usage().total();
+        const auto engine_memory        = m_engine.get_memory_usage();
+        m_profile.engine_reported_bytes = engine_memory.total();
+        spdlog::info("FDMTBoxcar allocated {:.1f} MiB of {} memory ({:.1f} "
+                     "MiB more on the host), chunk {} samples",
+                     static_cast<double>(engine_memory.budgeted()) / 1048576.0,
+                     m_exec.backend == dmt::Backend::kCPU ? "host" : "device",
+                     static_cast<double>(engine_memory.host) / 1048576.0,
+                     m_engine.get_chunk_nsamps());
         m_profile.postprocess_reserved_bytes = m_postprocess.memory_usage();
         m_profile.threads                    = m_exec.nthreads;
         m_profile.dm_trials = m_engine.get_plan().get_dm_grid_final().size();

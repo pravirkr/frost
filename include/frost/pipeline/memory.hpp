@@ -52,13 +52,21 @@ SizeType available_host_memory(const std::filesystem::path& proc_root,
                                const std::filesystem::path& cgroup_root);
 
 struct MemoryCheck {
-    MemoryEstimate estimate;
+    MemoryEstimate estimate; // the selected backend's pool
     SizeType requested_bytes = 0;
     SizeType available_bytes = 0; // 0: unknown, nothing was enforced
-    SizeType gulp_requested  = 0;
-    SizeType gulp_used       = 0;
-    bool lowered             = false;
-    bool device_memory       = false;
+    // GPU runs only: host memory of the run (raw input, host RFI, plan
+    // tables, candidates) and the host memory available (0: unknown).
+    MemoryEstimate host_estimate;
+    SizeType host_available_bytes = 0;
+    // GPU runs only: host_estimate exceeds 90% of host_available_bytes at
+    // gulp_used (an explicit gulp, or a default one already at its floor).
+    // Host memory never refuses a GPU run; the caller should warn.
+    bool host_exceeded      = false;
+    SizeType gulp_requested = 0;
+    SizeType gulp_used      = 0;
+    bool lowered            = false;
+    bool device_memory      = false;
 };
 
 /**
@@ -78,14 +86,31 @@ MemoryCheck check_host_memory(config::PipelineConfig& cfg,
                               bool gulp_is_default,
                               SizeType available_bytes = 0);
 
-/** Plans large buffers before allocating them. Enforces only the selected
- * backend's pool: host RAM on CPU, device memory on GPU. memory_limit_mib=0
- * uses available memory; an explicit limit is also capped by availability.
- * Plan metadata is constructed, but no FDMT engine/workspace is allocated. */
+/** Plans large buffers before allocating them. The selected backend's pool
+ * (host RAM on CPU, device memory on GPU) is checked against
+ * memory_limit_mib, or available memory when it is 0; an explicit limit is
+ * also capped by availability. A GPU run is also checked against available
+ * host memory (`available_host_bytes`, 0 queries `available_host_memory()`),
+ * which memory_limit_mib does not change. When the selected pool does not
+ * fit, the gulp is lowered or this throws, as for check_host_memory(). When
+ * only host memory of a GPU run does not fit, a default gulp is lowered as
+ * far as its floor; otherwise `host_exceeded` is set and nothing throws. Plan
+ * metadata is constructed, but no FDMT engine/workspace is allocated. */
 MemoryCheck check_memory(config::PipelineConfig& cfg,
                          const psrio::BlockSource& source,
                          bool gulp_is_default,
-                         SizeType available_bytes = 0);
+                         SizeType available_bytes      = 0,
+                         SizeType available_host_bytes = 0);
+
+/** `max_memory_bytes` for FDMTBoxcar: the selected pool (`available_bytes`,
+ * 0 queries it; capped by memory_limit_mib) less 10% headroom and frost's
+ * own buffers in that pool at cfg.nsamps_gulp (input, RFI work and, on the
+ * CPU, post-processing). dmt picks its fastest path inside it. dmt's default
+ * (10 GiB) when availability is unknown and no limit is set. Throws
+ * `std::runtime_error` when frost's buffers alone fill the pool. */
+SizeType engine_memory_budget(const config::PipelineConfig& cfg,
+                              const psrio::BlockSource& source,
+                              SizeType available_bytes = 0);
 
 SizeType available_device_memory(dmt::Exec exec);
 } // namespace frost::pipeline

@@ -109,7 +109,7 @@ TEST_CASE("PipelineConfig::from_toml loads every field", "[config]") {
     CHECK(cfg.nsamps_gulp == 4096);
     CHECK(cfg.baseline_length == 0.5F);
 
-    CHECK(cfg.input.sigproc_file == "foo.fil");
+    CHECK(cfg.input.files == std::vector<std::string>{"foo.fil"});
     CHECK(cfg.input.dada_key == "0xdada");
     CHECK(cfg.input.fswap);
     CHECK(cfg.input.beam == 2);
@@ -192,7 +192,7 @@ TEST_CASE("PipelineConfig::from_toml keeps struct defaults for omitted "
     const PipelineConfig defaults; // struct defaults, for comparison
     const auto cfg = PipelineConfig::from_toml(path);
 
-    CHECK(cfg.input.sigproc_file == "bar.fil");
+    CHECK(cfg.input.files == std::vector<std::string>{"bar.fil"});
     CHECK(cfg.input.dada_key.empty());
     CHECK(cfg.input.beam == 0);
     CHECK(cfg.async_io);

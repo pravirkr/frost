@@ -103,7 +103,7 @@ TEST_CASE("Pipeline runs a synthetic filterbank end to end and writes a "
                                                /*amplitude=*/60);
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file = fil_path;
+    cfg.input.files = {fil_path};
     // Isolate the boxcar/giant-finder/clustering wiring being tested here
     // from RFI cleaning, which is already covered by rfi_test.cpp.
     cfg.rfi.broad.enabled  = false;
@@ -222,7 +222,7 @@ TEST_CASE("FDMT pipeline merges peaks that close in different gulps",
     }
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file       = fil_path;
+    cfg.input.files              = {fil_path};
     cfg.rfi.broad.enabled        = false;
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
@@ -342,7 +342,7 @@ std::filesystem::path run_to_dir(frost::config::PipelineConfig cfg,
     std::filesystem::create_directories(dir);
     cfg.output.output_dir            = dir.string();
     frost::config::InputConfig input = cfg.input;
-    input.sigproc_file               = fil;
+    input.files                      = {fil};
     auto source                      = frost::pipeline::open_input(input);
     auto dedisperser                 = frost::dedisp::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
@@ -363,7 +363,7 @@ TEST_CASE("Pipeline writes every detection when clustering is off",
         /*baseline=*/100, /*amplitude=*/60, "pipeline_nocluster.fil");
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file       = fil;
+    cfg.input.files              = {fil};
     cfg.rfi.broad.enabled        = false;
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
@@ -412,7 +412,7 @@ TEST_CASE("trapezoid filters reach the fused search", "[pipeline]") {
         /*baseline=*/100, /*amplitude=*/60, "pipeline_trapezoid.fil");
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file    = fil;
+    cfg.input.files           = {fil};
     cfg.rfi.broad.enabled     = false;
     cfg.rfi.narrow.enabled    = false;
     cfg.dedisp.dm_min         = 0.0F;
@@ -455,7 +455,7 @@ TEST_CASE("Pipeline sub-band search collapses nested hits when clustering",
         /*baseline=*/100, /*amplitude=*/80, "pipeline_subband.fil");
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file       = fil;
+    cfg.input.files              = {fil};
     cfg.rfi.broad.enabled        = false;
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
@@ -565,7 +565,7 @@ TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
         "pipeline_subband_dm.fil", spec, {pulse});
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file       = fil;
+    cfg.input.files              = {fil};
     cfg.rfi.broad.enabled        = false;
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
@@ -585,9 +585,9 @@ TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
 
     {
         frost::config::InputConfig input;
-        input.sigproc_file = fil;
-        auto source        = frost::pipeline::open_input(input);
-        auto dedisperser   = frost::dedisp::make_dmt_fdmt_plan(
+        input.files      = {fil};
+        auto source      = frost::pipeline::open_input(input);
+        auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, source));
         REQUIRE(kNSamps > dedisperser.get_dt_max() + cfg.search.boxcar_max);
     }
@@ -670,7 +670,7 @@ TEST_CASE(
         "pipeline_uneven_subband.fil", spec, {pulse});
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file       = fil;
+    cfg.input.files              = {fil};
     cfg.rfi.broad.enabled        = false;
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
@@ -826,7 +826,7 @@ ColdPrefixRun run_cold_prefix_band(SizeType nsamps) {
         (root / "cold.fil").string(), spec, {});
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file    = fil;
+    cfg.input.files           = {fil};
     cfg.rfi.broad.enabled     = false;
     cfg.rfi.narrow.enabled    = false;
     cfg.dedisp.dm_min         = 0.0F;
@@ -1217,7 +1217,7 @@ TEST_CASE("pipeline flushes a peak at the exact final sample once",
     cfg.rfi.narrow.enabled = cfg.rfi.broad.enabled = false;
     cfg.output.output_dir                          = (dir / "out").string();
     auto source_cfg                                = cfg.input;
-    source_cfg.sigproc_file                        = fil;
+    source_cfg.files                               = {fil};
     auto source = frost::pipeline::open_input(source_cfg);
     frost::pipeline::Pipeline pipeline(cfg, source);
     CHECK(pipeline.execute() == 512);

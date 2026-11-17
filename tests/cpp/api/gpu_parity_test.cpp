@@ -95,7 +95,7 @@ TEST_CASE("device search reports the injected pulse sample", "[gpu][parity]") {
 
     auto run = [&](dmt::Backend which, const std::filesystem::path& out_dir) {
         frost::config::PipelineConfig cfg;
-        cfg.input.sigproc_file       = fil;
+        cfg.input.files              = {fil};
         cfg.dedisp.device            = which;
         cfg.dedisp.device_id         = 0;
         cfg.dedisp.dm_min            = 0.0F;
@@ -116,8 +116,8 @@ TEST_CASE("device search reports the injected pulse sample", "[gpu][parity]") {
         std::filesystem::create_directories(out_dir);
         std::filesystem::remove(out_dir / "candidates.cand");
         frost::config::InputConfig input;
-        input.sigproc_file = fil;
-        auto source        = frost::pipeline::open_input(input);
+        input.files = {fil};
+        auto source = frost::pipeline::open_input(input);
         frost::pipeline::Pipeline pipeline(cfg, source);
         while (pipeline.execute() != 0) {
         }
@@ -162,7 +162,7 @@ CandRows run_cand_file(const std::string& fil,
     frost::config::PipelineConfig cfg;
     cfg.rfi.broad.enabled     = rfi;
     cfg.rfi.narrow.enabled    = rfi;
-    cfg.input.sigproc_file    = fil;
+    cfg.input.files           = {fil};
     cfg.dedisp.device         = which;
     cfg.dedisp.device_id      = 0;
     cfg.dedisp.dm_min         = 0.0F;
@@ -181,8 +181,8 @@ CandRows run_cand_file(const std::string& fil,
     std::filesystem::create_directories(out_dir);
     std::filesystem::remove(out_dir / "candidates.cand");
     frost::config::InputConfig input;
-    input.sigproc_file = fil;
-    auto source        = frost::pipeline::open_input(input);
+    input.files = {fil};
+    auto source = frost::pipeline::open_input(input);
     {
         frost::pipeline::Pipeline pipeline(cfg, source);
         while (pipeline.execute() != 0) {
@@ -288,7 +288,7 @@ TEST_CASE("device search survives more giants than the per-DM cap",
         (root / "noise.fil").string(), spec, {});
 
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file    = fil;
+    cfg.input.files           = {fil};
     cfg.dedisp.device         = backend;
     cfg.dedisp.dm_min         = 0.0F;
     cfg.dedisp.dm_max         = 10.0F;
@@ -306,8 +306,8 @@ TEST_CASE("device search survives more giants than the per-DM cap",
     cfg.output.output_dir     = (root / "out").string();
     cfg.output.per_gulp_files = false;
     frost::config::InputConfig input;
-    input.sigproc_file = fil;
-    auto source        = frost::pipeline::open_input(input);
+    input.files = {fil};
+    auto source = frost::pipeline::open_input(input);
     frost::pipeline::Pipeline pipeline(cfg, source);
     // The cap must actually have fired (and been reported), or this test
     // proves nothing about truncation.

@@ -1,25 +1,51 @@
 # Inputs
 
-frost reads exactly one input per run: a file (`--file`) or a PSRDADA ring
-buffer (`--dada-key`). Readers come from
+frost reads one input per run: files (`--file`) or a PSRDADA ring buffer
+(`--dada-key`). Readers come from
 [psrio](https://github.com/pravirkr/psrio).
 
-## Filterbank files
+## Files
 
 ```bash
 frost --file obs.fil --dm-max 1000
 frost --file obs.h5 --dm-max 1000
+frost --file obs_0001.sf obs_0002.sf obs_0003.sf --dm-max 1000
 ```
 
 `--file` accepts:
 
 - **sigproc filterbank** (`.fil`), with 1, 2, 4, 8 or 16-bit integer
   samples or 32-bit float samples;
+- **search-mode PSRFITS** (`.sf`, `.fits`, `.sfits`), uncompressed;
 - **Breakthrough Listen HDF5 filterbank** (`.h5`, `.hdf5`). frost
   recognises it by name or by content.
 
 The sampling time, frequencies, start time and channel count come from the
 file's header. Nothing about the observation is set on the command line.
+
+### Several files
+
+An observation split over several sigproc or PSRFITS files is searched as
+one stream: give the files in time order, by repeating `--file` or listing
+them after it. Every file must have the same header as the first, and each
+must start one sample after the previous one ends; a gap, an overlap or a
+header mismatch is an error. Files of different formats do not join, and an
+HDF5 filterbank is always searched on its own.
+
+### PSRFITS
+
+frost decodes search-mode PSRFITS to calibrated Stokes I, applying
+`DAT_SCL`, `DAT_OFFS`, `ZERO_OFF` and the channel weights `DAT_WTS`. By
+default it then requantises the stream to 8 bits as it reads, as
+`psrio digifil -b 8` would: each channel is rescaled every 10 s to a fixed
+mean and spread. `--psrfits-rescale-clip X` leaves values more than X
+standard deviations from a channel's mean out of its next statistics, so
+bursts of RFI do not inflate the scale; the default, 0, uses the plain mean
+and variance, as dspsr does. 8-bit samples keep the default RFI excision on the GPU and
+take a quarter of the host memory of float32.
+
+`--psrfits-nbits 32` searches the calibrated float32 values instead. No
+intermediate file is written either way.
 
 ### Multi-beam HDF5 files
 

@@ -20,12 +20,18 @@ the total false-alarm rate, or a trials-corrected significance column.
   false-alarm rate when the RFI mask changes every gulp. dmt scores the first
   `S + W - 1` endpoints after a change with the OR-mask variance; a
   measurable loss there would justify exact transition variances in dmt.
-- **GPU validation** of the masked device path, and of `drain()` on a GPU
-  engine: on the skewed-window path it allocates dmt's host-input staging
-  block at end of input, outside the memory budget check.
-- **Pre-flight memory estimate** for dmt's mask noise tables and staging,
-  which dmt only charges at the first masked gulp. The current planner does
-  not include them.
+- **GPU validation** of the masked device path.
+- **`drain()` staging (dmt).** On the skewed-window path a sub-band search
+  drains by pushing float gulps of zeros through the host-memory
+  `execute()`: one gulp of zeros on the host and a device staging block of
+  the same size. frost plans for both whenever `--subband-levels > 0`, which
+  costs a whole gulp of device and host memory: on Parkes UWL it keeps
+  `--subband-levels 2` out of 10 GiB (3.5 GiB of drain block at the
+  shortest gulp) and shortens host-RFI gulps. A device-memory drain in dmt
+  would remove it.
+- **Pre-flight memory estimate** for dmt's per-call mask noise tables,
+  which `FDMTBoxcar::estimate_memory()` leaves out and dmt charges at the
+  first masked gulp.
 - Pending candidates can grow for as long as an excursion stays open;
   `max_pending_candidates` still fails explicitly. Decide whether long
   excursions need a splitting policy.
@@ -150,8 +156,9 @@ self-contained library prefix). frost also works as a CPM subproject. The
 user documentation is a Sphinx site for Read the Docs. Still to do:
 
 - **Reproducible pins.** `URL_HASH` on every downloaded dependency archive;
-  dmt pinned by commit like psrio; a more reliable source for PSRDADA than
-  SourceForge git.
+  a more reliable source for PSRDADA than SourceForge git. dmt is pinned to
+  a `main` commit after 0.8.0 (still `VERSION 0.8.0`); re-pin to the next
+  dmt release tag and raise `FROST_DMT_VERSION` with it.
 - **Read the Docs pull-request builds.** Enable them on the `frost` project,
   so documentation changes are checked without CI minutes.
 - **GitHub social preview.** Upload `social-preview.png` from
@@ -226,8 +233,9 @@ range, width in seconds and a per-candidate RFI score.
 
 ### Input and workflow
 
-- PSRFITS input.
 - A downsampling workflow.
+- Raw PSRFITS samples with their scales and offsets uploaded to the GPU, so
+  float32 PSRFITS needs neither host requantisation nor host RFI.
 
 ## Longer term
 
@@ -235,6 +243,3 @@ range, width in seconds and a per-candidate RFI score.
   a gulp (dmt extensions).
 - A noise model that accounts for time/channel covariance introduced by
   RFI transforms, replacement and red noise.
-- Allocation-free execution-memory estimates from dmt, replacing frost's
-  conservative public-metadata bounds. Until then, check frost's planning
-  estimates against dmt's reported memory usage.

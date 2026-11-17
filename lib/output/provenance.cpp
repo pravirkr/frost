@@ -56,6 +56,25 @@ public:
                     },
                     {"reserve_bytes", static_cast<int64_t>(e.reserve_bytes)},
                 });
+            if (memory->device_memory) {
+                const auto& h = memory->host_estimate;
+                m_record["memory_plan"].as_table()->insert(
+                    "host",
+                    toml::table{
+                        {
+                            "available_bytes",
+                            static_cast<int64_t>(memory->host_available_bytes),
+                        },
+                        {"estimated_bytes",
+                         static_cast<int64_t>(h.total_bytes)},
+                        {"input_bytes", static_cast<int64_t>(h.input_bytes)},
+                        {"rfi_bytes", static_cast<int64_t>(h.rfi_bytes)},
+                        {"plan_and_candidates_bytes",
+                         static_cast<int64_t>(h.fdmt_bytes)},
+                        {"postprocess_bytes",
+                         static_cast<int64_t>(h.postprocess_bytes)},
+                    });
+            }
         }
         m_record.insert("config_effective", toml::parse(cfg.to_toml_string()));
         toml::array command;

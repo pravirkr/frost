@@ -184,7 +184,7 @@ TEST_CASE("TOML rejects non-finite numeric tokens while preserving strings and "
     using frost::config::PipelineConfig;
     const auto cfg = PipelineConfig::from_toml_string(
         "# nan +inf -inf\n[input]\nsigproc_file = '''nan\ninf'''\n");
-    CHECK(cfg.input.sigproc_file == "nan\ninf");
+    CHECK(cfg.input.files == std::vector<std::string>{"nan\ninf"});
     for (const auto token : {"nan", "+nan", "-nan", "inf", "+inf", "-inf"}) {
         const auto text =
             std::string(

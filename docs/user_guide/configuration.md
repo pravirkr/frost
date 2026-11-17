@@ -14,8 +14,8 @@ frost --config survey.toml --file obs.fil --detect-thresh 7
 ```
 
 An input given on the command line replaces any input the file sets:
-`--file` clears a `dada_key` from the file, and `--dada-key` clears a
-`sigproc_file`.
+`--file` clears a `dada_key` from the file, and `--dada-key` clears
+`files`.
 
 ## Rules
 
@@ -32,6 +32,9 @@ An input given on the command line replaces any input the file sets:
 
 ## Every key and its default
 
+frost 0.1 named a single input file `sigproc_file = "obs.fil"`; that key is
+still read as `files = ["obs.fil"]`.
+
 ```toml
 # Top level
 nsamps_gulp      = 262144   # samples per gulp
@@ -42,10 +45,12 @@ async_io         = true     # read the next gulp while searching this one
 profile          = false    # print the stage profile at the end
 
 [input]
-sigproc_file = ""           # sigproc or HDF5 filterbank
-dada_key     = ""           # PSRDADA key (hex); exclusive with sigproc_file
+files        = []           # input files in time order (.fil, .sf/.fits or one .h5)
+dada_key     = ""           # PSRDADA key (hex); exclusive with files
 beam         = 0            # 0-based beam of a multi-beam HDF5 file
 fswap        = false        # reverse the channel order
+psrfits_nbits = 8           # PSRFITS: 8 requantises, 32 keeps float32
+psrfits_rescale_clip = 0.0  # PSRFITS: sigma clip of the 8-bit rescale; 0 off
 
 [dedisp]
 device         = "cpu"      # cpu | cuda | hip

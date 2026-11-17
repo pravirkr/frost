@@ -19,13 +19,13 @@ TEST_CASE("provenance records effective config and updates run outcome",
     spec.nchans = 16;
     spec.nsamps = 128;
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file = frost::testing::write_fake_filterbank(
-        (dir / "input.fil").string(), spec, {});
+    cfg.input.files          = {frost::testing::write_fake_filterbank(
+        (dir / "input.fil").string(), spec, {})};
     cfg.output.provenance    = true;
     cfg.search.detect_thresh = 9.5F;
     auto source              = frost::pipeline::open_input(cfg.input);
     const std::vector<std::string> command{
-        "frost",           "--file", cfg.input.sigproc_file,
+        "frost",           "--file", cfg.input.files.front(),
         "--detect-thresh", "9.5",    "--provenance"};
     const auto path = dir / "run.toml";
     frost::output::RunProvenancePlan writer(path, cfg, source, command);

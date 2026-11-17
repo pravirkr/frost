@@ -21,16 +21,28 @@ namespace frost::config {
 // trial-count clustering tolerances.
 
 struct InputConfig {
-    // Sigproc `.fil` or a Breakthrough Listen HDF5 filterbank
+    // Input files in time order: one or more contiguous sigproc `.fil`
+    // files, one or more contiguous search-mode PSRFITS files (`.sf`,
+    // `.fits`, `.sfits`), or one Breakthrough Listen HDF5 filterbank
     // (`.h5` / `.hdf5`). Empty when the input is a PSRDADA ring.
-    std::string sigproc_file;
+    std::vector<std::string> files;
     // Hex PSRDADA ring-buffer key (no 0x required). Empty when the input
-    // is a file. Mutually exclusive with `sigproc_file`.
+    // is a file. Mutually exclusive with `files`.
     std::string dada_key;
     bool fswap = false;
     // 0-based beam/IF index for a multi-beam HDF5 filterbank. Ignored
     // by sigproc and PSRDADA. 0 reads the first beam.
-    SizeType beam                             = 0;
+    SizeType beam = 0;
+    // Search-mode PSRFITS is decoded to calibrated Stokes I (DAT_SCL,
+    // DAT_OFFS, ZERO_OFF and DAT_WTS applied). 8 requantises it to 8 bits
+    // with psrio's digifil (rolling per-channel rescale every 10 s) so the
+    // default RFI path runs on a GPU; 32 searches the float32 values.
+    SizeType psrfits_nbits = 8;
+    // Robust rescale for the 8-bit requantisation: values more than this
+    // many standard deviations from a channel's mean are left out of its
+    // next statistics. 0 (default, as dspsr) uses the plain mean and
+    // variance.
+    float psrfits_rescale_clip                = 0.0F;
     bool operator==(const InputConfig&) const = default;
 };
 

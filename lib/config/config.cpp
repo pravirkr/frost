@@ -379,9 +379,34 @@ PipelineConfig parse_config(const toml::table& tbl) {
                         "async_io", "profile", "memory_limit_mib"});
 
     if (const auto in = root.table(
-            "input", {"sigproc_file", "dada_key", "fswap", "beam"})) {
-        cfg.input.sigproc_file =
-            in->get<std::string>("sigproc_file", cfg.input.sigproc_file);
+            "input", {"files", "sigproc_file", "dada_key", "fswap", "beam",
+                      "psrfits_nbits", "psrfits_rescale_clip"})) {
+        const auto* files = in->array("files");
+        const auto single = in->str("sigproc_file"); // 0.1 name, one file
+        if (files != nullptr && single) {
+            throw std::invalid_argument(
+                "[input] takes files or sigproc_file, not both");
+        }
+        if (files != nullptr) {
+            cfg.input.files.clear();
+            for (const auto& item : *files) {
+                const auto path = item.value<std::string>();
+                if (!path || path->empty()) {
+                    throw std::invalid_argument(
+                        "[input].files entries must be non-empty strings");
+                }
+                cfg.input.files.push_back(*path);
+            }
+        } else if (single) {
+            cfg.input.files.clear();
+            if (!single->empty()) {
+                cfg.input.files.push_back(*single);
+            }
+        }
+        cfg.input.psrfits_nbits =
+            in->size("psrfits_nbits", cfg.input.psrfits_nbits);
+        cfg.input.psrfits_rescale_clip =
+            in->get("psrfits_rescale_clip", cfg.input.psrfits_rescale_clip);
         cfg.input.dada_key =
             in->get<std::string>("dada_key", cfg.input.dada_key);
         if (!cfg.input.dada_key.empty()) {
@@ -515,10 +540,16 @@ std::string PipelineConfig::to_toml_string() const {
     root_table.insert("async_io", async_io);
     root_table.insert("profile", profile);
     toml::table input_table;
-    input_table.insert("sigproc_file", input.sigproc_file);
+    toml::array files;
+    for (const auto& file : input.files)
+        files.push_back(file);
+    input_table.insert("files", std::move(files));
     input_table.insert("dada_key", input.dada_key);
     input_table.insert("fswap", input.fswap);
     input_table.insert("beam", integer(input.beam));
+    input_table.insert("psrfits_nbits", integer(input.psrfits_nbits));
+    input_table.insert("psrfits_rescale_clip",
+                       static_cast<double>(input.psrfits_rescale_clip));
     toml::table dedisp_table;
     dedisp_table.insert("dm_min", dedisp.dm_min);
     dedisp_table.insert("dm_max", dedisp.dm_max);
@@ -636,6 +667,19 @@ void PipelineConfig::validate() const {
     // generate_dm_list never advances at dm_tol == 1 and returns NaN below.
     if (!is_finite(dedisp.dm_tol) || !(dedisp.dm_tol > 1.0F)) {
         throw std::invalid_argument("dm_tol must be a finite number > 1");
+    }
+    if (input.psrfits_nbits != 8 && input.psrfits_nbits != 32) {
+        throw std::invalid_argument("psrfits_nbits must be 8 or 32");
+    }
+    if (!is_finite(input.psrfits_rescale_clip) ||
+        input.psrfits_rescale_clip < 0.0F) {
+        throw std::invalid_argument(
+            "psrfits_rescale_clip must be a finite number >= 0");
+    }
+    for (const auto& file : input.files) {
+        if (file.empty()) {
+            throw std::invalid_argument("input file names must not be empty");
+        }
     }
     if (memory_limit_mib >
         std::numeric_limits<SizeType>::max() / (SizeType{1} << 20U))

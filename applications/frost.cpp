@@ -10,6 +10,7 @@
 #include <CLI/CLI.hpp>
 #include <dmt/common/backend.hpp>
 #include <fmt/core.h>
+#include <fmt/ranges.h>
 #include <spdlog/spdlog.h>
 
 #include <frost/common/version.hpp>
@@ -93,9 +94,19 @@ int main(int argc, char** argv) {
     app.add_option("--config", config_path,
                    "Path to a TOML pipeline config file");
     auto* file_opt =
-        app.add_option("--file", cfg.input.sigproc_file,
-                       "Sigproc (.fil) or Breakthrough Listen HDF5 (.h5/.hdf5) "
-                       "filterbank");
+        app.add_option("--file", cfg.input.files,
+                       "Input file; repeat, or list several, for contiguous "
+                       "files in time order: sigproc (.fil), search-mode "
+                       "PSRFITS (.sf/.fits) or one Breakthrough Listen HDF5 "
+                       "(.h5/.hdf5) filterbank")
+            ->expected(1, -1);
+    app.add_option("--psrfits-nbits", cfg.input.psrfits_nbits,
+                   "Bits searched from PSRFITS: 8 requantises the calibrated "
+                   "Stokes I (default), 32 keeps float32")
+        ->check(CLI::IsMember({8, 32}));
+    app.add_option("--psrfits-rescale-clip", cfg.input.psrfits_rescale_clip,
+                   "Sigma clip of the 8-bit PSRFITS rescale statistics; 0 "
+                   "uses the plain mean and variance (default)");
     app.add_option("--input-beam", cfg.input.beam,
                    "0-based beam index in a multi-beam HDF5 filterbank "
                    "(default 0). Ignored for sigproc and PSRDADA");
@@ -267,7 +278,7 @@ int main(int argc, char** argv) {
     if (file_opt->count() > 0 && dada_opt->count() == 0) {
         cfg.input.dada_key.clear();
     } else if (dada_opt->count() > 0 && file_opt->count() == 0) {
-        cfg.input.sigproc_file.clear();
+        cfg.input.files.clear();
     }
     if (verbose_count > 0) {
         cfg.verbosity = verbose_count;
@@ -317,7 +328,7 @@ int main(int argc, char** argv) {
     rfi.fill    = frost::config::fill_mode_from_string(fill_str);
     rfi.zero_dm = frost::config::zero_dm_from_string(zero_dm_str);
 
-    const bool have_file = !cfg.input.sigproc_file.empty();
+    const bool have_file = !cfg.input.files.empty();
     const bool have_dada = !cfg.input.dada_key.empty();
     const int n_sources =
         (have_file ? 1 : 0) + (have_dada ? 1 : 0) + (benchmark ? 1 : 0);
@@ -373,15 +384,34 @@ int main(int argc, char** argv) {
                 cfg.nsamps_gulp == frost::config::PipelineConfig{}.nsamps_gulp;
             memory =
                 frost::pipeline::check_memory(cfg, source, gulp_is_default);
+            const auto gib = [](frost::SizeType bytes) {
+                return static_cast<double>(bytes) / 1073741824.0;
+            };
             if (memory.lowered) {
                 spdlog::warn(
-                    "Default nsamps_gulp {} needs about {:.1f} GiB; "
-                    "using {} to fit {:.1f} GiB of available memory "
-                    "(set --nsamps-gulp to choose)",
-                    memory.gulp_requested,
-                    static_cast<double>(memory.requested_bytes) / 1073741824.0,
-                    memory.gulp_used,
-                    static_cast<double>(memory.available_bytes) / 1073741824.0);
+                    "Default nsamps_gulp {} does not fit; using {} ({} memory "
+                    "{:.1f} of {:.1f} GiB available{}; set --nsamps-gulp to "
+                    "choose)",
+                    memory.gulp_requested, memory.gulp_used,
+                    memory.device_memory ? "device" : "host",
+                    gib(memory.estimate.total_bytes),
+                    gib(memory.available_bytes),
+                    memory.device_memory
+                        ? fmt::format(", host memory {:.1f} of {:.1f} GiB",
+                                      gib(memory.host_estimate.total_bytes),
+                                      gib(memory.host_available_bytes))
+                        : std::string());
+            }
+            if (memory.host_exceeded) {
+                spdlog::warn(
+                    "Estimated host memory {:.1f} GiB at nsamps_gulp {} is "
+                    "over 90% of the {:.1f} GiB available (input {:.1f}, host "
+                    "RFI {:.1f} GiB); the job may be killed. A shorter "
+                    "--nsamps-gulp needs less",
+                    gib(memory.host_estimate.total_bytes), memory.gulp_used,
+                    gib(memory.host_available_bytes),
+                    gib(memory.host_estimate.input_bytes),
+                    gib(memory.host_estimate.rfi_bytes));
             }
             spdlog::info(
                 "Memory components (MiB): input {:.1f}, RFI {:.1f}, "
@@ -396,10 +426,25 @@ int main(int argc, char** argv) {
                          static_cast<double>(memory.estimate.total_bytes) /
                              1073741824.0,
                          cfg.nsamps_gulp);
+            if (memory.device_memory) {
+                spdlog::info(
+                    "Estimated host memory {:.2f} GiB of {:.2f} GiB available "
+                    "(input {:.1f}, host RFI {:.1f}, plan and candidates "
+                    "{:.1f}, postprocess {:.1f} MiB)",
+                    static_cast<double>(memory.host_estimate.total_bytes) /
+                        1073741824.0,
+                    static_cast<double>(memory.host_available_bytes) /
+                        1073741824.0,
+                    memory.host_estimate.input_bytes / 1048576.0,
+                    memory.host_estimate.rfi_bytes / 1048576.0,
+                    memory.host_estimate.fdmt_bytes / 1048576.0,
+                    memory.host_estimate.postprocess_bytes / 1048576.0);
+            }
         }
         // A component budget is computed without constructing an FDMT engine.
         const std::string label =
-            have_file ? cfg.input.sigproc_file : cfg.input.dada_key;
+            have_file ? fmt::format("{}", fmt::join(cfg.input.files, ", "))
+                      : cfg.input.dada_key;
         if (cfg.output.provenance) {
             provenance.emplace(std::filesystem::path(cfg.output.output_dir) /
                                    "run.toml",

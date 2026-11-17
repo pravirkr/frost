@@ -6,6 +6,7 @@
 #include <iterator>
 #include <regex>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -399,4 +400,31 @@ TEST_CASE("frost --kill-file zaps stored-order channels and checks the count",
     CHECK(short_run.status == 1);
     CHECK_THAT(short_run.output, ContainsSubstring("the input has 16"));
     std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("frost searches contiguous files listed after --file",
+          "[cli][input]") {
+    const auto dir = frost::test::unique_temp_dir("cli_files");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans        = 16;
+    spec.nsamps        = 4096;
+    spec.noise_sigma   = 5.0F;
+    const auto samples = frost::testing::fake_samples(spec, {});
+    const std::span<const uint8_t> all(samples);
+    const auto half = all.size() / 2;
+    auto second     = spec;
+    second.tstart   = spec.tstart + (2048.0 * spec.tsamp / 86400.0);
+    const auto a = frost::testing::write_sigproc((dir / "a.fil").string(), spec,
+                                                 all.first(half));
+    const auto b = frost::testing::write_sigproc((dir / "b.fil").string(),
+                                                 second, all.subspan(half));
+    const auto both = run_frost("--file " + a + " " + b + " " + kFast +
+                                " --output-dir " + (dir / "o").string());
+    CHECK(both.status == 0);
+    CHECK_THAT(both.output, ContainsSubstring("read 4096 sample"));
+    const auto repeated =
+        run_frost("--file " + a + " --file " + b + " " + kFast +
+                  " --output-dir " + (dir / "o2").string());
+    CHECK(repeated.status == 0);
+    CHECK_THAT(repeated.output, ContainsSubstring("read 4096 sample"));
 }

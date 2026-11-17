@@ -91,8 +91,8 @@ TEST_CASE("check_host_memory lowers a default gulp and refuses an explicit one",
     const auto fil   = frost::testing::write_fake_filterbank(
         (dir / "m.fil").string(), spec, {});
     frost::config::InputConfig in;
-    in.sigproc_file = fil;
-    auto source     = frost::pipeline::open_input(in);
+    in.files    = {fil};
+    auto source = frost::pipeline::open_input(in);
 
     PipelineConfig cfg; // default gulp 262144
     cfg.dedisp.dm_max     = 50.0F;
@@ -187,8 +187,8 @@ TEST_CASE("check_host_memory never lowers the gulp below max_delay + "
     const auto fil   = frost::testing::write_fake_filterbank(
         (dir / "d.fil").string(), spec, {});
     frost::config::InputConfig in;
-    in.sigproc_file = fil;
-    auto source     = frost::pipeline::open_input(in);
+    in.files    = {fil};
+    auto source = frost::pipeline::open_input(in);
 
     PipelineConfig cfg; // default gulp 262144
     cfg.dedisp.dm_max     = 2000.0F;
@@ -226,8 +226,8 @@ TEST_CASE("backend memory budget controls only the selected memory pool",
     spec.nchans = 16;
     spec.nsamps = 1024;
     PipelineConfig cfg;
-    cfg.input.sigproc_file = frost::testing::write_fake_filterbank(
-        (dir / "in.fil").string(), spec, {});
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
     cfg.nsamps_gulp       = 4096;
     cfg.search.boxcar_max = 16;
     cfg.dedisp.dm_max     = 40.0F;
@@ -261,7 +261,7 @@ TEST_CASE("synchronous input budgets one raw buffer", "[memory]") {
                                    async.reserve_bytes);
 }
 
-TEST_CASE("FDMT preflight bounds reported allocations at every sub-band depth",
+TEST_CASE("FDMT preflight equals reported allocations at every sub-band depth",
           "[memory][dedisp]") {
     const auto dir = frost::test::unique_temp_dir("fdmt_budget");
     struct RestoreThreads {
@@ -273,8 +273,8 @@ TEST_CASE("FDMT preflight bounds reported allocations at every sub-band depth",
         spec.nchans = nchans;
         spec.nsamps = 4096;
         PipelineConfig cfg;
-        cfg.input.sigproc_file = frost::testing::write_fake_filterbank(
-            (dir / "in.fil").string(), spec, {});
+        cfg.input.files           = {frost::testing::write_fake_filterbank(
+            (dir / "in.fil").string(), spec, {})};
         cfg.search.boxcar_max     = 16;
         cfg.search.max_candidates = 64;
         cfg.dedisp.dm_max         = 200.0F;
@@ -292,16 +292,131 @@ TEST_CASE("FDMT preflight bounds reported allocations at every sub-band depth",
                     dmt::BoxcarConfig search;
                     search.max_boxcar     = cfg.search.boxcar_max;
                     search.max_candidates = cfg.search.max_candidates;
+                    // Built as Pipeline builds it, with the budget frost
+                    // gives it: the plan is dmt's exact allocation, plus a
+                    // float gulp of zeros for the end-of-input drain of a
+                    // sub-band search.
                     const dmt::algorithms::FDMTBoxcar engine(
                         frost::dedisp::make_dmt_fdmt_plan(
                             frost::pipeline::make_dedisp_plan_config(cfg,
                                                                      source)),
-                        search, true, {.nthreads = threads});
-                    CHECK(engine.get_memory_usage().total() <=
+                        search, true, {.nthreads = threads}, 1,
+                        dmt::algorithms::kFDMTAutoFuse, 0,
+                        frost::pipeline::engine_memory_budget(cfg, source,
+                                                              4 * kGiB));
+                    const SizeType drain =
+                        depth == 0 ? 0 : sizeof(float) * nchans * gulp;
+                    CHECK(engine.get_memory_usage().total() + drain ==
                           budget.estimate.fdmt_bytes);
                 }
             }
         }
     }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("engine budget is the pool less headroom and frost's own buffers",
+          "[memory]") {
+    const auto dir = frost::test::unique_temp_dir("engine_budget");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 64;
+    spec.nsamps = 1024;
+    PipelineConfig cfg;
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.nsamps_gulp       = 8192;
+    cfg.search.boxcar_max = 16;
+    cfg.dedisp.dm_max     = 40.0F;
+    auto source           = frost::pipeline::open_input(cfg.input);
+
+    // GPU run with RFI on the host: frost's only device buffer is the float
+    // waterfall uploaded to FDMTBoxcar, plus the fixed 64 MiB base, all with
+    // 10% headroom. Planning only: no toolkit or engine is needed.
+    cfg.dedisp.device       = dmt::Backend::kCUDA;
+    cfg.rfi.moments.enabled = true;
+    const SizeType pool     = 4 * kGiB;
+    const SizeType upload   = sizeof(float) * spec.nchans * cfg.nsamps_gulp;
+    const SizeType owned    = (64 * kMiB) + upload;
+    const SizeType expected = pool - (pool / 10) - (owned + (owned / 10));
+    CHECK(frost::pipeline::engine_memory_budget(cfg, source, pool) == expected);
+
+    // An explicit limit caps the pool; it is no longer handed to the engine
+    // whole on top of frost's buffers.
+    cfg.memory_limit_mib  = 1024;
+    const SizeType limit  = 1024 * kMiB;
+    const SizeType capped = limit - (limit / 10) - (owned + (owned / 10));
+    CHECK(frost::pipeline::engine_memory_budget(cfg, source, pool) == capped);
+
+    // Device RFI keeps the raw bytes and its own work on the device too.
+    cfg.rfi.moments.enabled = false;
+    CHECK(frost::pipeline::engine_memory_budget(cfg, source, pool) < expected);
+
+    // frost's buffers alone fill a small pool: refuse, naming the gulp.
+    cfg.memory_limit_mib = 64;
+    CHECK_THROWS_WITH(frost::pipeline::engine_memory_budget(cfg, source, pool),
+                      ContainsSubstring("lower nsamps_gulp"));
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a GPU run is also checked against host memory", "[memory]") {
+    const auto dir = frost::test::unique_temp_dir("gpu_host_memory");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 512;
+    spec.nsamps = 4096;
+    PipelineConfig cfg; // default gulp 262144
+    cfg.input.files         = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.device       = dmt::Backend::kCUDA;
+    cfg.dedisp.dm_max       = 50.0F;
+    cfg.search.boxcar_max   = 64;
+    cfg.rfi.moments.enabled = true; // host RFI: float work on the host
+    auto source             = frost::pipeline::open_input(cfg.input);
+
+    // Ample device and host memory: unchanged, and the host estimate covers
+    // at least the host cleaner's normalized float waterfall.
+    auto roomy    = cfg;
+    const auto ok = frost::pipeline::check_memory(roomy, source, true,
+                                                  1024 * kGiB, 1024 * kGiB);
+    CHECK_FALSE(ok.lowered);
+    CHECK(ok.host_available_bytes == 1024 * kGiB);
+    CHECK(ok.host_estimate.rfi_bytes >=
+          sizeof(float) * spec.nchans * cfg.nsamps_gulp);
+    CHECK(ok.host_estimate.total_bytes > ok.host_estimate.rfi_bytes);
+
+    // Ample device memory but 1 GiB of host memory: the default gulp shrinks
+    // until the host part fits.
+    auto small = cfg;
+    const auto low =
+        frost::pipeline::check_memory(small, source, true, 1024 * kGiB, kGiB);
+    CHECK(low.lowered);
+    CHECK(small.nsamps_gulp < cfg.nsamps_gulp);
+    CHECK(low.host_estimate.total_bytes <= kGiB - (kGiB / 10));
+
+    // Host memory never refuses a GPU run: an explicit gulp is kept and
+    // reported for the caller to warn about.
+    auto fixed = cfg;
+    const auto over =
+        frost::pipeline::check_memory(fixed, source, false, 1024 * kGiB, kGiB);
+    CHECK(over.host_exceeded);
+    CHECK_FALSE(over.lowered);
+    CHECK(fixed.nsamps_gulp == cfg.nsamps_gulp);
+
+    // A default gulp stops at its floor (max_delay + boxcar_max, rounded up
+    // to 1024) when even that is over the host budget.
+    auto floor             = cfg;
+    const auto floor_check = frost::pipeline::check_memory(
+        floor, source, true, 1024 * kGiB, 64 * kMiB);
+    CHECK(floor_check.lowered);
+    CHECK(floor_check.host_exceeded);
+    CHECK(floor.nsamps_gulp % 1024 == 0);
+    CHECK(floor.nsamps_gulp < small.nsamps_gulp);
+
+    // With device RFI the host keeps only the raw input: far less.
+    auto device_rfi                = cfg;
+    device_rfi.rfi.moments.enabled = false;
+    const auto dev = frost::pipeline::check_memory(device_rfi, source, true,
+                                                   1024 * kGiB, 1024 * kGiB);
+    CHECK(dev.host_estimate.rfi_bytes == 0);
+    CHECK(dev.host_estimate.total_bytes < ok.host_estimate.total_bytes);
     std::filesystem::remove_all(dir);
 }

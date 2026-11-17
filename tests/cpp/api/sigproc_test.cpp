@@ -111,8 +111,8 @@ TEST_CASE("open_input reads 8-bit sigproc blocks unchanged", "[sigproc]") {
                                  make_filterbank(kNChans, 8, 0.001, data));
 
     frost::config::InputConfig input;
-    input.sigproc_file = path;
-    auto file          = frost::pipeline::open_input(input);
+    input.files = {path};
+    auto file   = frost::pipeline::open_input(input);
     CHECK(file.nchans() == kNChans);
     CHECK(frost::to_data_type(file.sample_type()) == DataType::kUInt8);
     CHECK(file.bytes_per_sample() == kNChans);
@@ -138,8 +138,8 @@ TEST_CASE("32-bit sigproc samples stay IEEE float", "[sigproc]") {
                                  make_filterbank(kNChans, 32, 0.001, data));
 
     frost::config::InputConfig input;
-    input.sigproc_file = path;
-    auto file          = frost::pipeline::open_input(input);
+    input.files = {path};
+    auto file   = frost::pipeline::open_input(input);
     CHECK(file.sample_type() == psrio::SampleType::kFloat32);
     CHECK(frost::to_data_type(file.sample_type()) == DataType::kFloat32);
 
@@ -158,9 +158,9 @@ TEST_CASE("fswap reverses 8-bit channels through open_input", "[sigproc]") {
     const auto path = write_temp("sigproc_test_fswap.fil",
                                  make_filterbank(4, 8, 0.001, data));
     frost::config::InputConfig input;
-    input.sigproc_file = path;
-    input.fswap        = true;
-    auto file          = frost::pipeline::open_input(input);
+    input.files = {path};
+    input.fswap = true;
+    auto file   = frost::pipeline::open_input(input);
     std::vector<uint8_t> gulp(4);
     CHECK(read_into(file, gulp, 1) == 1);
     CHECK(gulp == std::vector<uint8_t>{40, 30, 20, 10});
@@ -178,7 +178,7 @@ TEST_CASE("the RFI layout mirrors the frequency axis under fswap",
     const auto path = write_temp("sigproc_test_fswap_layout.fil",
                                  make_filterbank(4, 8, 0.001, data));
     frost::config::InputConfig input;
-    input.sigproc_file = path;
+    input.files = {path};
 
     auto plain    = frost::pipeline::open_input(input);
     const auto l0 = frost::pipeline::rfi_block_layout(plain, 16);
