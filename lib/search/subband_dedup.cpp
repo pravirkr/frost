@@ -139,10 +139,23 @@ bool on_same_curve(const Giant& a,
             return false;
         }
     }
-    const double shift =
+    // The DMs passed the gate above, so align the narrow row at every DM
+    // between the two rows' DMs: a pulse whose narrow-band emission fits a
+    // slightly different DM (spectro-temporal drift, intra-band smearing)
+    // projects a time off by the delay of that DM difference across the
+    // bands. The narrow row matches when that interval of aligned times
+    // comes within the window of the wide row's time.
+    const double shift_wide =
         subband_time_shift_samples(wide.dm, wide.f_low, narrow.f_low, tsamp);
-    const double aligned = static_cast<double>(narrow.samp_idx) + shift;
-    const double delta = std::abs(aligned - static_cast<double>(wide.samp_idx));
+    const double shift_narrow =
+        subband_time_shift_samples(narrow.dm, wide.f_low, narrow.f_low, tsamp);
+    const double narrow_time = static_cast<double>(narrow.samp_idx);
+    const double lo          = narrow_time + std::min(shift_wide, shift_narrow);
+    const double hi          = narrow_time + std::max(shift_wide, shift_narrow);
+    const double wide_time   = static_cast<double>(wide.samp_idx);
+    const double delta       = wide_time < lo
+                                   ? lo - wide_time
+                                   : (wide_time > hi ? wide_time - hi : 0.0);
     const double widest =
         static_cast<double>(std::max(boxcar_width(wide), boxcar_width(narrow)));
     const double time_window = static_cast<double>(tol.time_tol) * widest;

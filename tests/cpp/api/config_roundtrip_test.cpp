@@ -58,7 +58,8 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     r.zap_chans               = {{1, 3}, {11, 15}};
     r.zap_freqs               = {{1400.0, 1401.25}};
     r.fill                    = frost::prepare::rfi::FillMode::kNoise;
-    r.zero_dm                 = frost::prepare::rfi::ZeroDMMode::kZdot;
+    r.zero_dm                 = frost::prepare::rfi::ZeroDMMode::kPoly;
+    r.zero_dm_degree          = 12;
     r.seed                    = std::numeric_limits<uint64_t>::max();
     r.mask_grow               = 3;
     r.equalize                = true;

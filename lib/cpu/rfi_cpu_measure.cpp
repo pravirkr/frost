@@ -83,7 +83,164 @@ void flag_iqr_outliers(std::span<const double> stat,
     }
 }
 
+// Flags channels whose combined-window moments are IQR outliers.
+void flag_moment_outliers(const RfiConfig& cfg,
+                          SizeType n,
+                          SizeType nwin,
+                          std::span<const detail::MomentSums> moments,
+                          std::span<const uint8_t> mask,
+                          std::span<uint8_t> flags) {
+    const auto& mc = cfg.moments;
+    std::vector<double> mean(n, 0.0);
+    std::vector<double> stdev(n, 0.0);
+    std::vector<double> skew(n, 0.0);
+    std::vector<double> kurt(n, 0.0);
+    std::vector<double> acf(n, 0.0);
+    std::vector<uint8_t> good(n, 0U);
+    for (SizeType c = 0; c < n; ++c) {
+        if (mask[c] == 0) {
+            continue;
+        }
+        detail::MomentSums s;
+        double lag_pairs = 0.0;
+        for (SizeType w = 0; w < nwin; ++w) {
+            const auto& sw = moments[(w * n) + c];
+            s.n += sw.n;
+            s.s1 += sw.s1;
+            s.s2 += sw.s2;
+            s.s3 += sw.s3;
+            s.s4 += sw.s4;
+            s.lag += sw.lag;
+            lag_pairs += std::max(sw.n - 1.0, 0.0);
+        }
+        if (s.n < 2.0) {
+            continue;
+        }
+        const double m1  = s.s1 / s.n;
+        const double m2  = s.s2 / s.n;
+        const double m3  = s.s3 / s.n;
+        const double m4  = s.s4 / s.n;
+        const double var = m2 - (m1 * m1);
+        if (!(var > 0.0)) {
+            continue;
+        }
+        good[c]  = 1;
+        mean[c]  = m1;
+        stdev[c] = std::sqrt(var);
+        skew[c] =
+            (m3 - (3.0 * m1 * m2) + (2.0 * m1 * m1 * m1)) / (var * stdev[c]);
+        kurt[c] = ((m4 - (4.0 * m1 * m3) + (6.0 * m1 * m1 * m2) -
+                    (3.0 * m1 * m1 * m1 * m1)) /
+                   (var * var)) -
+                  3.0;
+        acf[c] =
+            lag_pairs > 0.0 ? ((s.lag / lag_pairs) - (m1 * m1)) / var : 0.0;
+    }
+    const double k = mc.threshold;
+    if (mc.mean) {
+        flag_iqr_outliers(mean, good, k, flags);
+    }
+    if (mc.std) {
+        flag_iqr_outliers(stdev, good, k, flags);
+    }
+    if (mc.skewness) {
+        flag_iqr_outliers(skew, good, k, flags);
+    }
+    if (mc.kurtosis) {
+        flag_iqr_outliers(kurt, good, k, flags);
+    }
+    if (mc.autocorr) {
+        flag_iqr_outliers(acf, good, k, flags);
+    }
+    if (mc.kurtosis_max > 0.0F) {
+        for (SizeType c = 0; c < n; ++c) {
+            if (good[c] != 0 && std::abs(kurt[c]) > mc.kurtosis_max) {
+                flags[c] = 1;
+            }
+        }
+    }
+}
+
 } // namespace
+
+namespace detail {
+
+void flag_channels_from_moments(const RfiConfig& cfg,
+                                SizeType n,
+                                SizeType nwin,
+                                std::span<const MomentSums> moments,
+                                std::span<const float> scale,
+                                std::span<const uint8_t> partly_unmeasured,
+                                std::span<uint8_t> mask,
+                                RfiReport& report) {
+    std::vector<uint8_t> dynamic(n, 0U);
+    if (cfg.moments.enabled) {
+        flag_moment_outliers(cfg, n, nwin, moments, mask, dynamic);
+        report.chans_moments = static_cast<SizeType>(
+            std::count(dynamic.begin(), dynamic.end(), 1U));
+    }
+    if (cfg.iqrm.enabled) {
+        std::vector<float> std_data(n, 0.0F);
+        std::vector<uint8_t> ignore(n, 0U);
+        for (SizeType c = 0; c < n; ++c) {
+            ignore[c] =
+                static_cast<uint8_t>(mask[c] == 0 || partly_unmeasured[c] != 0);
+            double weight = 0.0;
+            double acc    = 0.0;
+            for (SizeType w = 0; w < nwin; ++w) {
+                const auto& s = moments[(w * n) + c];
+                if (s.n > 1.0) {
+                    const double mean = s.s1 / s.n;
+                    const double var  = (s.s2 / s.n) - (mean * mean);
+                    const double sc   = scale[(w * n) + c];
+                    acc += s.n * std::max(var, 0.0) * sc * sc;
+                    weight += s.n;
+                }
+            }
+            std_data[c] = weight > 0.0
+                              ? static_cast<float>(std::sqrt(acc / weight))
+                              : 0.0F;
+        }
+        const SizeType radius = cfg.iqrm.radius > 0
+                                    ? cfg.iqrm.radius
+                                    : std::max<SizeType>(n / 10, 1);
+        const auto flags =
+            iqrm_mask(std_data, radius, cfg.iqrm.threshold, ignore);
+        for (SizeType c = 0; c < n; ++c) {
+            if (flags[c] != 0 && ignore[c] == 0 && dynamic[c] == 0) {
+                dynamic[c] = 1;
+                ++report.chans_iqrm;
+            }
+        }
+    }
+    if (cfg.mask_grow > 0) {
+        std::vector<uint8_t> grown = dynamic;
+        const auto g               = cfg.mask_grow;
+        for (SizeType c = 0; c < n; ++c) {
+            if (dynamic[c] == 0) {
+                continue;
+            }
+            const SizeType first = c > g ? c - g : 0;
+            const SizeType last  = c + std::min(g, n - 1 - c);
+            for (SizeType d = first; d <= last; ++d) {
+                grown[d] = 1;
+            }
+        }
+        for (SizeType c = 0; c < n; ++c) {
+            if (grown[c] != 0 && dynamic[c] == 0 && mask[c] != 0) {
+                ++report.chans_grown;
+            }
+        }
+        dynamic = std::move(grown);
+    }
+    for (SizeType c = 0; c < n; ++c) {
+        if (dynamic[c] != 0) {
+            mask[c] = 0;
+        }
+    }
+}
+
+} // namespace detail
 
 // Per window and channel, raw and clipped moments of the robustly
 // normalised samples z = (x - loc) / scale, in one pass parallel over
@@ -154,148 +311,16 @@ void RFICleaner::Impl::build_channel_mask() {
         }
     }
 
-    std::vector<uint8_t> dynamic(n, 0U);
-    if (m_cfg.moments.enabled) {
-        flag_moment_outliers(dynamic);
-        m_report.chans_moments = static_cast<SizeType>(
-            std::count(dynamic.begin(), dynamic.end(), 1U));
-    }
-    if (m_cfg.iqrm.enabled) {
-        std::vector<float> std_data(n, 0.0F);
-        std::vector<uint8_t> ignore(n, 0U);
-        for (SizeType c = 0; c < n; ++c) {
-            ignore[c] =
-                static_cast<uint8_t>(m_mask[c] == 0 || m_unmeasured[c] > 0);
-            double weight = 0.0;
-            double acc    = 0.0;
-            for (SizeType w = 0; w < m_nwin; ++w) {
-                const auto& s = m_moments[(w * n) + c];
-                if (s.n > 1.0) {
-                    const double mean = s.s1 / s.n;
-                    const double var  = (s.s2 / s.n) - (mean * mean);
-                    const double sc   = m_scale[(w * n) + c];
-                    acc += s.n * std::max(var, 0.0) * sc * sc;
-                    weight += s.n;
-                }
-            }
-            std_data[c] = weight > 0.0
-                              ? static_cast<float>(std::sqrt(acc / weight))
-                              : 0.0F;
-        }
-        const SizeType radius = m_cfg.iqrm.radius > 0
-                                    ? m_cfg.iqrm.radius
-                                    : std::max<SizeType>(n / 10, 1);
-        const auto flags =
-            iqrm_mask(std_data, radius, m_cfg.iqrm.threshold, ignore);
-        for (SizeType c = 0; c < n; ++c) {
-            if (flags[c] != 0 && ignore[c] == 0 && dynamic[c] == 0) {
-                dynamic[c] = 1;
-                ++m_report.chans_iqrm;
-            }
-        }
-    }
-    if (m_cfg.mask_grow > 0) {
-        std::vector<uint8_t> grown = dynamic;
-        const auto g               = m_cfg.mask_grow;
-        for (SizeType c = 0; c < n; ++c) {
-            if (dynamic[c] == 0) {
-                continue;
-            }
-            const SizeType first = c > g ? c - g : 0;
-            const SizeType last  = c + std::min(g, n - 1 - c);
-            for (SizeType d = first; d <= last; ++d) {
-                grown[d] = 1;
-            }
-        }
-        for (SizeType c = 0; c < n; ++c) {
-            if (grown[c] != 0 && dynamic[c] == 0 && m_mask[c] != 0) {
-                ++m_report.chans_grown;
-            }
-        }
-        dynamic = std::move(grown);
-    }
+    std::vector<uint8_t> partly_unmeasured(n, 0U);
     for (SizeType c = 0; c < n; ++c) {
-        if (dynamic[c] != 0) {
-            m_mask[c] = 0;
-        }
+        partly_unmeasured[c] = static_cast<uint8_t>(m_unmeasured[c] > 0);
     }
+    detail::flag_channels_from_moments(m_cfg, n, m_nwin, m_moments, m_scale,
+                                       partly_unmeasured, m_mask, m_report);
     m_report.chans_masked = detail::count_zeros(m_mask);
     m_good_prefix.assign(n + 1, 0);
     for (SizeType c = 0; c < n; ++c) {
         m_good_prefix[c + 1] = m_good_prefix[c] + (m_mask[c] != 0 ? 1 : 0);
-    }
-}
-
-void RFICleaner::Impl::flag_moment_outliers(std::span<uint8_t> flags) const {
-    const SizeType n = m_nchans;
-    const auto& mc   = m_cfg.moments;
-    std::vector<double> mean(n, 0.0);
-    std::vector<double> stdev(n, 0.0);
-    std::vector<double> skew(n, 0.0);
-    std::vector<double> kurt(n, 0.0);
-    std::vector<double> acf(n, 0.0);
-    std::vector<uint8_t> good(n, 0U);
-    for (SizeType c = 0; c < n; ++c) {
-        if (m_mask[c] == 0) {
-            continue;
-        }
-        detail::MomentSums s;
-        double lag_pairs = 0.0;
-        for (SizeType w = 0; w < m_nwin; ++w) {
-            const auto& sw = m_moments[(w * n) + c];
-            s.n += sw.n;
-            s.s1 += sw.s1;
-            s.s2 += sw.s2;
-            s.s3 += sw.s3;
-            s.s4 += sw.s4;
-            s.lag += sw.lag;
-            lag_pairs += std::max(sw.n - 1.0, 0.0);
-        }
-        if (s.n < 2.0) {
-            continue;
-        }
-        const double m1  = s.s1 / s.n;
-        const double m2  = s.s2 / s.n;
-        const double m3  = s.s3 / s.n;
-        const double m4  = s.s4 / s.n;
-        const double var = m2 - (m1 * m1);
-        if (!(var > 0.0)) {
-            continue;
-        }
-        good[c]  = 1;
-        mean[c]  = m1;
-        stdev[c] = std::sqrt(var);
-        skew[c] =
-            (m3 - (3.0 * m1 * m2) + (2.0 * m1 * m1 * m1)) / (var * stdev[c]);
-        kurt[c] = ((m4 - (4.0 * m1 * m3) + (6.0 * m1 * m1 * m2) -
-                    (3.0 * m1 * m1 * m1 * m1)) /
-                   (var * var)) -
-                  3.0;
-        acf[c] =
-            lag_pairs > 0.0 ? ((s.lag / lag_pairs) - (m1 * m1)) / var : 0.0;
-    }
-    const double k = mc.threshold;
-    if (mc.mean) {
-        flag_iqr_outliers(mean, good, k, flags);
-    }
-    if (mc.std) {
-        flag_iqr_outliers(stdev, good, k, flags);
-    }
-    if (mc.skewness) {
-        flag_iqr_outliers(skew, good, k, flags);
-    }
-    if (mc.kurtosis) {
-        flag_iqr_outliers(kurt, good, k, flags);
-    }
-    if (mc.autocorr) {
-        flag_iqr_outliers(acf, good, k, flags);
-    }
-    if (mc.kurtosis_max > 0.0F) {
-        for (SizeType c = 0; c < n; ++c) {
-            if (good[c] != 0 && std::abs(kurt[c]) > mc.kurtosis_max) {
-                flags[c] = 1;
-            }
-        }
     }
 }
 

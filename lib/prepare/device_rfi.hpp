@@ -21,9 +21,10 @@ namespace frost::pipeline::device {
 SizeType available_memory(dmt::Backend backend, int device_id);
 
 /**
- * Absolute margin for a future device comparison of `fill=noise`,
- * zero-DM, zdot and equalise. Those passes are not bit-exact under
- * `-ffast-math` / `-use_fast_math` and stay on `RFICleaner`.
+ * Absolute margin, in noise units, for device float passes that are not
+ * bit-exact with `RFICleaner` under `-ffast-math` / `-use_fast_math`:
+ * polynomial zero-DM now, and `fill=noise`, subtract, zdot and equalise
+ * if they move to the device.
  */
 inline constexpr float kFloatFillAbsTol = 1.0e-3F;
 
@@ -34,17 +35,16 @@ struct RfiDeviceOutput {
 };
 
 /**
- * Default integer neighbour excision on device: narrow + broad +
- * neighbour fill, bit-exact with `RFICleaner` (same counter hash, not
- * cuRAND). IQRM and spectral moments are not this path; they would
- * download per-channel stats and finish on the host. `fill=noise`,
- * zero-DM, zdot and equalise are tolerance-only (`kFloatFillAbsTol`)
- * and also stay on the host cleaner.
- *
- * Broadband flags are the host `BaselineFilterPlan` / MAD /
- * `MatchedFilterPlan` applied to a device `s_det` series, so the flag
- * vector matches the CPU cleaner. The cleaned bytes are written on
- * device. Unflagged samples are not rewritten.
+ * RFI excision on the device. The raw block is uploaded once and never
+ * modified or downloaded: the cleaned block is written, in float, into the
+ * FDMT-order waterfall FDMTBoxcar reads, as `RFICleaner::execute_normalized`
+ * does on the host. Only reductions come back to the host, where the
+ * decisions shared with `RFICleaner` are made: broad-band flags
+ * (`broadband_time_flags` on the device's zero-DM series), channel moments,
+ * IQRM and mask growth (lib/prepare/channel_stats.hpp), and the polynomial
+ * zero-DM basis. Masks, flags and counts match `RFICleaner`; the
+ * normalized output agrees within `kFloatFillAbsTol`. Neighbour draws use
+ * the same counter hash as the host, not cuRAND.
  */
 class DeviceRfi {
 public:
@@ -59,22 +59,15 @@ public:
     DeviceRfi& operator=(DeviceRfi&&) noexcept;
     ~DeviceRfi();
 
-    /**
-     * True for the default RFI configuration on an integer dtype: narrow and
-     * broad on, neighbour fill, no moments, IQRM, dropout, Kadane, mask
-     * growth, zero-DM or equalise. Static zaps are allowed. 4-bit and
-     * narrower data still qualifies; narrow excision is inactive there,
-     * as on the host.
-     */
     [[nodiscard]] SizeType memory_usage() const noexcept;
-    static bool default_integer_neighbour(const prepare::rfi::RfiConfig& cfg,
-                                          DataType dtype);
 
     /**
-     * Clean the first `nsamps` tightly packed rows of `host` (`stride`
-     * must equal the row size). The device buffer is `block` rows; the
-     * tail is zero. Synchronises `stream` before returning. `stream`
-     * must be the pipeline's explicit stream, not the null stream.
+     * Upload the first `nsamps` tightly packed rows of `host` (`stride`
+     * must equal the row size) and clean them on the device into a
+     * `block`-sample float waterfall; the raw block is not modified and
+     * never returns to the host. Synchronises `stream` before returning.
+     * `stream` must be the pipeline's explicit stream, not the null
+     * stream.
      */
     RfiDeviceOutput execute(std::span<const uint8_t> host,
                             SizeType stride,
@@ -82,14 +75,10 @@ public:
                             SizeType block,
                             dmt::Stream stream);
 
-    /** Copy the cleaned rows back. `host` is `nsamps * stride` bytes. */
-    void download(std::span<uint8_t> host,
-                  SizeType stride,
-                  SizeType nsamps,
-                  dmt::Stream stream) const;
-
-    /** Calibrated channel-major float waterfall, with masked channels and
-     * samples past valid_nsamps zeroed. The returned device view is reused. */
+    /** Calibrated channel-major float waterfall (FDMT order: `flip_chans`
+     * must be `df < 0`), with masked channels and samples past
+     * valid_nsamps zeroed. Matches `RFICleaner::execute_normalized`. The
+     * returned device view is reused. */
     dmt::DeviceSpan<const float> normalize_to_fdmt(SizeType nchans,
                                                    SizeType nsamps,
                                                    SizeType valid_nsamps,
@@ -100,30 +89,6 @@ private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };
-
-inline bool
-DeviceRfi::default_integer_neighbour(const prepare::rfi::RfiConfig& cfg,
-                                     DataType dtype) {
-    if (is_floating(dtype)) {
-        return false;
-    }
-    if (!cfg.narrow.enabled || !cfg.broad.enabled) {
-        return false;
-    }
-    if (cfg.fill != prepare::rfi::FillMode::kNeighbour) {
-        return false;
-    }
-    if (cfg.zero_dm != prepare::rfi::ZeroDMMode::kOff || cfg.equalize) {
-        return false;
-    }
-    if (cfg.moments.enabled || cfg.iqrm.enabled || cfg.dropout.enabled) {
-        return false;
-    }
-    if (cfg.kadane_channel.enabled || cfg.kadane_spectrum.enabled) {
-        return false;
-    }
-    return cfg.mask_grow == 0;
-}
 
 /** Owns the pipeline's device queue and the upload buffer for host RFI. */
 class WaterfallBuffer {

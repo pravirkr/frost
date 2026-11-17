@@ -10,6 +10,7 @@
 
 #include <frost/common/policies.hpp>
 
+#include "lib/prepare/rfi_decisions.hpp"
 #include "lib/prepare/sample_codec.hpp"
 
 namespace frost::prepare::rfi::kernels {
@@ -45,92 +46,6 @@ inline float normal(uint64_t h) {
     return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) *
                               std::cos(kTwoPi * u2));
 }
-
-/** A run [start, end] of a sequence and its sum; empty when end < start. */
-struct Run {
-    double sum      = 0.0;
-    IndexType start = 0;
-    IndexType end   = -1;
-
-    IndexType length() const { return end - start + 1; }
-};
-
-/**
- * Maximum-sum contiguous run (Kadane) over a sequence indexed by
- * increasing, not necessarily consecutive, positions. Built by appending
- * elements in order; states of adjacent pieces `combine` associatively,
- * so a long sequence can be split into chunks scanned independently.
- * Empty runs (sum 0) are allowed, so only positive runs are reported.
- */
-struct KadaneState {
-    double total    = 0.0;
-    IndexType first = 0;
-    IndexType last  = -1;
-    bool empty      = true;
-    Run prefix; // best run starting at `first`
-    Run suffix; // best run ending at `last`
-    Run best;
-
-    void append(IndexType i, double u) {
-        if (empty) {
-            empty  = false;
-            first  = i;
-            prefix = {0.0, i, i - 1};
-            suffix = {0.0, i, i - 1};
-            best   = suffix;
-        }
-        last = i;
-        total += u;
-        if (total > prefix.sum) {
-            prefix = {total, first, i};
-        }
-        if (suffix.sum + u > 0.0) {
-            if (suffix.length() <= 0) {
-                suffix.start = i;
-            }
-            suffix.sum += u;
-            suffix.end = i;
-        } else {
-            suffix = {0.0, i + 1, i};
-        }
-        if (suffix.sum > best.sum) {
-            best = suffix;
-        }
-    }
-
-    /** State of the concatenation `a` then `b`. */
-    static KadaneState combine(const KadaneState& a, const KadaneState& b) {
-        if (a.empty) {
-            return b;
-        }
-        if (b.empty) {
-            return a;
-        }
-        KadaneState r;
-        r.empty  = false;
-        r.first  = a.first;
-        r.last   = b.last;
-        r.total  = a.total + b.total;
-        r.prefix = a.prefix;
-        if (a.total + b.prefix.sum > r.prefix.sum) {
-            r.prefix = {a.total + b.prefix.sum, a.first, b.prefix.end};
-        }
-        const IndexType join = a.suffix.length() > 0 ? a.suffix.start : b.first;
-        r.suffix             = b.suffix;
-        if (b.total + a.suffix.sum > r.suffix.sum) {
-            r.suffix = {b.total + a.suffix.sum, join, b.last};
-        }
-        r.best = a.best;
-        if (b.best.sum > r.best.sum) {
-            r.best = b.best;
-        }
-        const double cross = a.suffix.sum + b.prefix.sum;
-        if (cross > r.best.sum) {
-            r.best = {cross, join, b.prefix.end};
-        }
-        return r;
-    }
-};
 
 /** numpy-style (linear interpolation) quantile of ascending `sorted`. */
 inline double quantile_sorted(std::span<const double> sorted, double q) {

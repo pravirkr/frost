@@ -18,8 +18,12 @@ row per event, in two passes:
    `members` counting the detections it holds.
 2. **Merging sub-bands.** With `--subband-levels` 1 or 2, rows from
    different planes are merged when their bands nest and they line up on
-   one dispersion curve in time, DM and width. The row keeps the widest
-   band's coordinates and adds those of the strongest member.
+   one dispersion curve in time, DM and width. Each sub-band's times refer
+   to its own lowest frequency, so they are shifted to the wider band's
+   before comparing, at any DM between the two rows' DMs: a burst whose
+   emission in part of the band fits a slightly different DM still merges.
+   The row keeps the widest band's coordinates and adds those of the
+   strongest member.
 
 `--subband-dedup` chooses how sub-band matches form groups:
 

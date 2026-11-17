@@ -6,8 +6,12 @@ The RFI stage sits between the data source and dedispersion. Every gulp,
 calibrates each channel/window, and returns channel-major float32 with
 contiguous time and low frequencies first, as required by FDMTBoxcar.
 Masked channels and padded samples are zero; padding never contributes
-to the calibration. The default integer GPU path performs cleaning and
-normalization on device; other configurations use the host cleaner.
+to the calibration. On a GPU, `DeviceRfi` does the same on the device for
+every strategy and sample type, writing straight into the waterfall the
+search reads; the raw block is uploaded once and never comes back. Only
+reductions are downloaded, for decisions made by the same host code as
+`RFICleaner` (`lib/prepare/channel_stats.hpp`,
+`lib/prepare/rfi_decisions.hpp`).
 
 Float32 input is validated as raw IEEE integer representations before it
 is decoded or any RFI statistics are measured. NaN/Inf throws an error
@@ -52,6 +56,7 @@ and baseline-to-sample conversion before allocation or integer casts.
 | Kadane across frequency | Men & Barr 2024 | cell span / time | off | `[rfi.kadane_spectrum]` |
 | Zero-DM subtraction | Eatough et al. 2009 | transform | off | `rfi.zero_dm = "subtract"` |
 | zdot | Men et al. 2019 | transform | off | `rfi.zero_dm = "zdot"` |
+| Polynomial zero-DM | — | transform | off | `rfi.zero_dm = "poly"` |
 | Equalisation | — | transform | off | `rfi.equalize` |
 
 Static zaps (channel ranges, frequency ranges or a kill file) are removed
@@ -101,12 +106,16 @@ skipped by dedispersion.
   running-median baseline of radius `baseline/(2 dt)` is removed, the
   series is normalised by its MAD, and samples with `|x| > threshold` are
   flagged at boxcar widths 1, 2, 4, ... up to `boxcar_max`, each detection
-  widened by its boxcar.
+  widened by its boxcar. Each width above 1 is normalised by the MAD of
+  its own boxcar series, not the width-1 MAD times `sqrt(width)`: the
+  zero-DM series of real data is red (gain fluctuations shared across
+  channels), and the `sqrt(width)` scaling flagged and replaced about a
+  third of every gulp of Parkes UWL data at `boxcar_max` 64.
 
   The MAD is the exact median absolute value over the entire
-  baseline-subtracted series, divided by 0.67448975; even lengths use the
-  midpoint of the two central values. The host cleaner and the host
-  flagging phase of device RFI share this estimator.
+  baseline-subtracted series (or boxcar series), divided by 0.67448975;
+  even lengths use the midpoint of the two central values. The host
+  cleaner and the host flagging phase of device RFI share this estimator.
 - **Dropouts.** Flags spectra whose spread across channels is below
   `min_std_fraction` of the block's median spread, plus the sample either
   side. These are blanked or dropped packets, and the rows a
@@ -142,12 +151,26 @@ skipped by dedispersion.
   `a_c s(t) + b_c` of that band-mean series `s(t)` instead. The fit is over
   non-outlier cells. zdot removes common-mode RFI properly when channels
   respond with different gains; plain subtraction leaves `(1 - gain_c)`
-  of it behind.
+  of it behind. Its spectral shape `a_c` is fitted once per block, so it
+  removes one fluctuation pattern scaled in time.
+- **Polynomial zero-DM** (`poly`) removes, at every time sample, the
+  least-squares fit of Legendre polynomials of degree 0 to
+  `zero_dm_degree` (default 8) in channel position across the active
+  channels; cells are clipped at the narrow-band threshold for the fit.
+  Unlike zdot it follows broadband fluctuations whose spectral shape
+  changes with time. On Parkes UWL (6656 channels, 704–4032 MHz) zdot
+  left noise that summed coherently along dispersion sweeps (the boxcar
+  S/N spread at 2 ms was 1.8 instead of 1); degree 8 brought it to 1.06 and
+  kept 89% of a 2 ms pulse at DM 150, raising the sensitivity at that width
+  from 0.56 to 0.85 of an ideal white-noise search. Higher degrees whiten
+  more and keep less signal. It runs on the normalized float output after
+  flagging and filling (`execute_normalized()`); the byte-cleaning
+  `execute()` rejects it.
 - **Equalisation** rewrites every channel to a common level and rms:
   0 and 1 for float data, and `2^(nbits-1)` and `2^nbits / 16` for
   integer data (128 and 16 for 8-bit).
 
-Both zero-DM modes remove the DM-0 signal by construction, so DM ≈ 0
+Every zero-DM mode removes the DM-0 signal by construction, so DM ≈ 0
 candidates become meaningless. They also cost S/N for low-DM, wide pulses
 whose sweep across the band is shorter than the pulse. Transforms need at
 least 8-bit data; this is rejected at construction.
@@ -248,7 +271,8 @@ default is none); every other value shown is the default:
 zap_chans = [[0, 10], [250, 255]]    # inclusive channel ranges
 zap_freqs = [[1420.0, 1421.0]]       # inclusive MHz ranges
 fill      = "neighbour"              # neighbour | mean | noise
-zero_dm   = "off"                    # off | subtract | zdot
+zero_dm   = "off"                    # off | subtract | zdot | poly
+zero_dm_degree = 8                   # degree of zero_dm = "poly"
 equalize  = false
 mask_grow = 0
 seed      = 24301                    # 0x5EED
@@ -331,9 +355,9 @@ Thresholds other than the narrow/broad pair are set through TOML.
   short block's own mean/std and skips transforms; a pulse can bias that
   fallback. Retained calibration assumes gain remains stable into the tail.
   Byte-cleaning calls invalidate the host normalized calibration cache.
-- Default integer neighbour cleaning and normalization run on CUDA/HIP;
-  the other strategies use the host cleaner. Runtime validation of the
-  FDMTBoxcar GPU path is pending (see the [roadmap](roadmap.md)).
+- Every strategy runs on CUDA/HIP as well (`DeviceRfi`), matching
+  `RFICleaner::execute_normalized` within `kFloatFillAbsTol`. HIP has not
+  been compiled yet (see the [roadmap](roadmap.md)).
 
 ## References
 

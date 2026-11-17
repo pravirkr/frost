@@ -412,12 +412,11 @@ public:
         if (m_exec.backend != dmt::Backend::kCPU) {
             m_device_buffer.emplace(m_exec.backend, m_exec.device,
                                     m_nchans * m_block);
-            if (device::DeviceRfi::default_integer_neighbour(m_cfg.rfi,
-                                                             m_dtype)) {
-                m_device_rfi.emplace(m_exec.backend, m_exec.device, m_cfg.rfi,
-                                     rfi_block_layout(source, m_block),
-                                     m_cfg.baseline_length);
-            }
+            // On a GPU every block is cleaned on the device and never
+            // returns to the host (docs/decisions.md).
+            m_device_rfi.emplace(m_exec.backend, m_exec.device, m_cfg.rfi,
+                                 rfi_block_layout(source, m_block),
+                                 m_cfg.baseline_length);
         }
 #endif
         spdlog::info("device {}; FDMTBoxcar search; rfi={}",
@@ -604,6 +603,19 @@ private:
                          m_device_buffer->memory_usage());
 #endif
         log_rfi_report(report);
+        // Replaced time samples carry data from elsewhere in every channel,
+        // so a pulse crossing them loses that part of its signal.
+        if (!m_rfi_flag_warned && nread > 0 &&
+            report.samps_flagged * 20 > nread) {
+            spdlog::warn("RFI excision replaced {:.1f}% of the time samples "
+                         "of a gulp ({} broad-band); pulses crossing them "
+                         "lose that signal. Check --rfi-broad-boxcar-max "
+                         "and --rfi-tol",
+                         100.0 * static_cast<double>(report.samps_flagged) /
+                             static_cast<double>(nread),
+                         report.samps_broad);
+            m_rfi_flag_warned = true;
+        }
         m_profile.rfi_s += seconds_since(t);
         m_profile.rfi_bandpass_s += report.t_bandpass;
         m_profile.rfi_moments_s += report.t_moments;
@@ -656,7 +668,8 @@ private:
     std::optional<output::FileLedger> m_file_ledger;
     RunProfile m_profile;
     SizeType m_max_delay = 0, m_last_nread = 0;
-    bool m_eof = false, m_flushed = false, m_overflow_warned = false;
+    bool m_eof = false, m_flushed = false, m_overflow_warned = false,
+         m_rfi_flag_warned = false;
     GulpPrefetch m_prefetch;
 };
 

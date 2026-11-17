@@ -23,6 +23,21 @@ deliberate decision recorded here in the same change.
   There is no global rescaling of active channels.
 - Unfinished candidates are held until dmt's candidate frontier minus
   `(cand_sep_time + 1) * boxcar_max`. End of input calls `drain()`.
+- FDMTBoxcar does no preprocessing: it takes a block and returns
+  candidates, and its S/N assumes white input. Making the input white is
+  frost's job, before FDMT.
+- The time baseline is frost's per-channel calibration in
+  `baseline_length` windows (2 s). Removing a linear baseline from every
+  channel equals removing it from every dedispersed series (Heimdall's
+  2 s baseline), and it is unaffected by a pulse, which is weak in any one
+  channel. There is no separate detrending stage: on Parkes UWL, extra
+  per-channel baselines of 0.5–4 s left the dedispersed noise unchanged
+  once polynomial zero-DM was on (the remaining excess is shared across
+  channels).
+- Noise shared across channels at millisecond timescales is removed with
+  zero-DM filtering. On wide bands, `--rfi-zero-dm poly` (a per-sample
+  polynomial across the band) is the mode for it; zdot fits one spectral
+  shape per block and leaves fluctuations whose shape changes with time.
 
 ## RFI and calibration
 
@@ -87,6 +102,14 @@ deliberate decision recorded here in the same change.
 
 - One helper derives the frequency axis for both dedispersion and band
   extents.
-- On GPU runs, `FDMTBoxcar` and the default RFI path run on the device;
-  other RFI strategies run on the host and upload; candidate processing and
-  output stay on the host.
+- On GPU runs, each raw block read by psrio is uploaded once, and RFI
+  excision, normalization and the search all run on the device; the data
+  block never comes back to the host. Only reductions (per-sample series,
+  per-channel sums, counts) are downloaded, for decisions made by the same
+  host code as `RFICleaner`. Candidate processing and output stay on the
+  host. Every RFI strategy, on every input sample type, runs on the
+  device.
+- Device RFI parity with `RFICleaner::execute_normalized` (the CPU
+  pipeline's path, which cleans in float): identical channel masks, time
+  flags and counts, normalized output within `kFloatFillAbsTol`, and the
+  same real-data candidates within 1% S/N.

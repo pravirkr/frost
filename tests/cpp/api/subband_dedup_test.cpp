@@ -420,3 +420,34 @@ TEST_CASE("Subband dedup merges one node searched as two planes",
     CHECK(plan.execute(std::vector<Giant>{a, b}, kUwlTol, kUwlTsamp).size() ==
           2);
 }
+
+TEST_CASE("Subband dedup aligns a narrow row at any DM between the rows' DMs",
+          "[clustering][subband]") {
+    // FRB 20201124A on Parkes UWL (64 us): full band 56.7 at DM 411.135,
+    // sample 172795; its 1536-3200 MHz emission fits DM 414.728 and peaks
+    // at sample 130009. Shifted with the full band's DM it lands 306
+    // samples early (outside 3 x 64); with its own DM, 62 samples late.
+    constexpr float kTs = 64.0e-6F;
+    const ClusterTolerances tol{3, 3, 200, /*dm_smear=*/8.0,
+                                static_cast<double>(kTs)};
+    const auto wide =
+        uwl(56.7F, 172795, 411.135F, 704.0F, 4032.0F, 0, 6655, 32);
+    const auto narrow =
+        uwl(31.6F, 130009, 414.728F, 1536.0F, 3200.0F, 1664, 4991, 64);
+    const double at_wide_dm =
+        130009.0 + subband_time_shift_samples(411.135F, 704.0F, 1536.0F, kTs);
+    REQUIRE(172795.0 - at_wide_dm > 3.0 * 64.0);
+
+    SubbandDedupPlan plan;
+    const auto merged =
+        plan.execute(std::vector<Giant>{wide, narrow}, tol, kTs);
+    REQUIRE(merged.size() == 1);
+    CHECK(merged[0].chan_end == 6655);
+    CHECK(merged[0].n_extents == 2);
+
+    // At the full band's DM the same time offset is a different event.
+    const auto same_dm =
+        uwl(31.6F, 130009, 411.135F, 1536.0F, 3200.0F, 1664, 4991, 64);
+    CHECK(plan.execute(std::vector<Giant>{wide, same_dm}, tol, kTs).size() ==
+          2);
+}

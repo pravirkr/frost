@@ -27,7 +27,9 @@
 #include <frost/search/postprocess.hpp>
 
 #include "lib/pipeline/engine_config.hpp"
+#include "lib/prepare/channel_stats.hpp"
 #include "lib/prepare/device_rfi.hpp"
+#include "lib/prepare/rfi_decisions.hpp"
 
 namespace frost::pipeline {
 
@@ -218,9 +220,8 @@ HostOwned host_owned(const config::PipelineConfig& cfg,
     return out;
 }
 
-// frost's own device buffers on a GPU run at `gulp`: the float waterfall
-// handed to FDMTBoxcar (the host-RFI upload buffer or DeviceRfi's
-// normalized output) and, with device RFI, its byte buffers and tables.
+// frost's own device buffers on a GPU run at `gulp`: DeviceRfi's float
+// waterfall handed to FDMTBoxcar, the raw block and its tables.
 struct DeviceOwned {
     SizeType per_sample  = 0;
     SizeType input_bytes = 0;
@@ -228,31 +229,58 @@ struct DeviceOwned {
     SizeType rfi_tables  = 0;
 };
 
+// Device RFI's chunk tables (per chunk of the row scan and channel):
+// zdot sums and the two Kadane-channel states.
+SizeType device_rfi_chunk_bytes(const config::PipelineConfig& cfg,
+                                SizeType nchans,
+                                SizeType gulp) {
+    SizeType per_cell = 0;
+    if (cfg.rfi.zero_dm == prepare::rfi::ZeroDMMode::kZdot) {
+        per_cell += sizeof(prepare::rfi::detail::ZdotSums);
+    }
+    if (cfg.rfi.kadane_channel.enabled) {
+        per_cell += 2 * sizeof(prepare::rfi::kernels::KadaneState);
+    }
+    return saturating_mul(
+        saturating_mul(prepare::rfi::detail::chunk_count(gulp), nchans),
+        per_cell);
+}
+
 DeviceOwned device_owned(const config::PipelineConfig& cfg,
                          const psrio::BlockSource& source,
                          SizeType gulp) {
     DeviceOwned out;
-    const bool device_rfi = device::DeviceRfi::default_integer_neighbour(
-        cfg.rfi, to_data_type(source.sample_type()));
     const auto nchans = static_cast<SizeType>(source.nchans());
-    const SizeType rfi_per_sample =
-        device_rfi
-            ? saturating_add(saturating_mul(2, source.bytes_per_sample()), 32)
+    // Per sample: the raw row, the series of the row scan (zero-DM
+    // detector, kept band mean, spread, Kadane-spectrum spans, time flags)
+    // and, with polynomial zero-DM, one double coefficient per term.
+    const SizeType poly_per_sample =
+        cfg.rfi.zero_dm == prepare::rfi::ZeroDMMode::kPoly
+            ? (cfg.rfi.zero_dm_degree + 1) * sizeof(double)
             : 0;
+    const SizeType rfi_per_sample =
+        saturating_add(source.bytes_per_sample(), 48 + poly_per_sample);
     out.per_sample =
         saturating_add(saturating_mul(sizeof(float), nchans), rfi_per_sample);
-    // Device RFI has three sampled-bandpass work arrays.
+    // Three sampled-bandpass work arrays.
     const auto window = std::max<SizeType>(
         5, static_cast<SizeType>(std::min(
                static_cast<double>(gulp),
                static_cast<double>(cfg.baseline_length) / source.tsamp())));
     const auto windows = std::max<SizeType>(1, gulp / window);
-    out.rfi_tables =
-        device_rfi ? saturating_add(
-                         saturating_mul(nchans, 3 * 3125 * sizeof(float) + 64),
-                         saturating_mul(saturating_mul(windows, nchans),
-                                        3 * sizeof(float)))
-                   : 0;
+    // Per window and channel: bandpass loc, scale and inverse scale, the
+    // output calibration, the clipped moments and, when channel statistics
+    // are on, the moment sums.
+    const bool moments = cfg.rfi.moments.enabled || cfg.rfi.iqrm.enabled ||
+                         cfg.rfi.kadane_channel.enabled;
+    const SizeType per_cell =
+        (7 * sizeof(float)) +
+        (moments ? sizeof(prepare::rfi::detail::MomentSums) : 0);
+    out.rfi_tables = saturating_add(
+        saturating_add(
+            saturating_mul(nchans, 3 * 3125 * sizeof(float) + 64),
+            saturating_mul(saturating_mul(windows, nchans), per_cell)),
+        device_rfi_chunk_bytes(cfg, nchans, gulp));
     out.input_bytes =
         saturating_mul(saturating_mul(sizeof(float), nchans), gulp);
     out.rfi_bytes =
@@ -260,24 +288,25 @@ DeviceOwned device_owned(const config::PipelineConfig& cfg,
     return out;
 }
 
-// Host memory of a GPU run at `gulp`: raw input buffers, the host cleaner
-// when RFI runs on the host (its float work and normalized output),
-// FDMTBoxcar's host side (`engine_bytes`) and post-processing.
+// Host memory of a GPU run at `gulp`: raw input buffers, device RFI's
+// downloaded reductions, FDMTBoxcar's host side (`engine_bytes`) and
+// post-processing.
 MemoryEstimate gpu_host_estimate(const config::PipelineConfig& cfg,
                                  const psrio::BlockSource& source,
                                  SizeType gulp,
                                  SizeType threads,
                                  SizeType engine_bytes) {
     MemoryEstimate est;
-    const bool device_rfi = device::DeviceRfi::default_integer_neighbour(
-        cfg.rfi, to_data_type(source.sample_type()));
+    (void)threads;
     const SizeType raw_per_sample =
         saturating_mul(cfg.async_io ? 2 : 1, source.bytes_per_sample());
     est.input_bytes = saturating_mul(raw_per_sample, gulp);
-    est.rfi_bytes   = device_rfi ? 0
-                                 : prepare::rfi::RFICleaner::estimate_memory(
-                                       cfg.rfi, rfi_block_layout(source, gulp),
-                                       cfg.baseline_length, threads);
+    // RFI runs on the device; the host keeps only the downloaded reductions
+    // (per-sample series and flags, chunk tables).
+    est.rfi_bytes =
+        saturating_add(saturating_mul(gulp, 16),
+                       device_rfi_chunk_bytes(
+                           cfg, static_cast<SizeType>(source.nchans()), gulp));
     // dmt's host bytes (plan copies, result storage), plan tables and the
     // drain block, from the caller.
     est.fdmt_bytes = engine_bytes;

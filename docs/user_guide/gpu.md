@@ -57,10 +57,12 @@ frost --file obs.fil --dm-max 1000 --device cuda --device-id 0
 
 `--device` is `cpu` (default), `cuda` or `hip`; `--device-id` picks the GPU.
 
-On a GPU, dedispersion and the search run on the device, and so does the
-default RFI excision for integer data. The opt-in RFI strategies run on the
-host and upload the cleaned data. Clustering and output always run on the
-host.
+On a GPU, each block read from the input is copied to the device once,
+and RFI excision (every strategy, on any input sample type, float32
+included), normalization and the search all run there; the data never
+come back to the host. Only small summaries of each block (per-sample and
+per-channel statistics) are copied back, for the masking decisions, which
+use the same code as a CPU run. Clustering and output run on the host.
 
 `--memory-mib` limits device memory on a GPU run, not host memory; host
 memory is still checked against what the job may use (see

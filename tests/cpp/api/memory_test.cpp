@@ -284,7 +284,7 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
             omp_set_num_threads(threads);
             for (const auto gulp : {128U, 4096U}) {
                 cfg.nsamps_gulp = gulp;
-                for (const auto [depth, coherent] :
+                for (const auto& [depth, coherent] :
                      {std::pair{0U, false}, std::pair{1U, false},
                       std::pair{2U, false}, std::pair{0U, true},
                       std::pair{2U, true}}) {
@@ -340,27 +340,32 @@ TEST_CASE("engine budget is the pool less headroom and frost's own buffers",
     cfg.dedisp.dm_max     = 40.0F;
     auto source           = frost::pipeline::open_input(cfg.input);
 
-    // GPU run with RFI on the host: frost's only device buffer is the float
-    // waterfall uploaded to FDMTBoxcar, plus the fixed 64 MiB base, all with
-    // 10% headroom. Planning only: no toolkit or engine is needed.
-    cfg.dedisp.device       = dmt::Backend::kCUDA;
-    cfg.rfi.moments.enabled = true;
-    const SizeType pool     = 4 * kGiB;
-    const SizeType upload   = sizeof(float) * spec.nchans * cfg.nsamps_gulp;
-    const SizeType owned    = (64 * kMiB) + upload;
-    const SizeType expected = pool - (pool / 10) - (owned + (owned / 10));
-    CHECK(frost::pipeline::engine_memory_budget(cfg, source, pool) == expected);
+    // GPU run: RFI runs on the device, so frost's device buffers are at
+    // least the float waterfall handed to FDMTBoxcar and the raw block,
+    // plus the fixed 64 MiB base, all with 10% headroom. Planning only: no
+    // toolkit or engine is needed.
+    cfg.dedisp.device     = dmt::Backend::kCUDA;
+    const SizeType pool   = 4 * kGiB;
+    const SizeType upload = sizeof(float) * spec.nchans * cfg.nsamps_gulp;
+    const SizeType raw    = source.bytes_per_sample() * cfg.nsamps_gulp;
+    const SizeType least  = (64 * kMiB) + upload + raw;
+    const SizeType budget =
+        frost::pipeline::engine_memory_budget(cfg, source, pool);
+    CHECK(budget <= pool - (pool / 10) - (least + (least / 10)));
+    CHECK(budget > pool / 2);
 
     // An explicit limit caps the pool; it is no longer handed to the engine
     // whole on top of frost's buffers.
-    cfg.memory_limit_mib  = 1024;
-    const SizeType limit  = 1024 * kMiB;
-    const SizeType capped = limit - (limit / 10) - (owned + (owned / 10));
-    CHECK(frost::pipeline::engine_memory_budget(cfg, source, pool) == capped);
+    cfg.memory_limit_mib = 1024;
+    const SizeType capped =
+        frost::pipeline::engine_memory_budget(cfg, source, pool);
+    CHECK(capped ==
+          budget - (pool - (pool / 10)) + (1024 * kMiB - (1024 * kMiB / 10)));
 
-    // Device RFI keeps the raw bytes and its own work on the device too.
-    cfg.rfi.moments.enabled = false;
-    CHECK(frost::pipeline::engine_memory_budget(cfg, source, pool) < expected);
+    // Strategies with chunk tables (zdot, Kadane channel) take more.
+    cfg.rfi.zero_dm                = frost::prepare::rfi::ZeroDMMode::kZdot;
+    cfg.rfi.kadane_channel.enabled = true;
+    CHECK(frost::pipeline::engine_memory_budget(cfg, source, pool) < capped);
 
     // frost's buffers alone fill a small pool: refuse, naming the gulp.
     cfg.memory_limit_mib = 64;
@@ -375,39 +380,45 @@ TEST_CASE("a GPU run is also checked against host memory", "[memory]") {
     spec.nchans = 512;
     spec.nsamps = 4096;
     PipelineConfig cfg; // default gulp 262144
-    cfg.input.files         = {frost::testing::write_fake_filterbank(
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
         (dir / "in.fil").string(), spec, {})};
-    cfg.dedisp.device       = dmt::Backend::kCUDA;
-    cfg.dedisp.dm_max       = 50.0F;
-    cfg.search.boxcar_max   = 64;
-    cfg.rfi.moments.enabled = true; // host RFI: float work on the host
-    auto source             = frost::pipeline::open_input(cfg.input);
+    cfg.dedisp.device     = dmt::Backend::kCUDA;
+    cfg.dedisp.dm_max     = 50.0F;
+    cfg.search.boxcar_max = 64;
+    auto source           = frost::pipeline::open_input(cfg.input);
 
-    // Ample device and host memory: unchanged, and the host estimate covers
-    // at least the host cleaner's normalized float waterfall.
+    // Ample device and host memory: unchanged. RFI runs on the device, so
+    // the host keeps the raw input and small reductions, not a float
+    // waterfall.
     auto roomy    = cfg;
     const auto ok = frost::pipeline::check_memory(roomy, source, true,
                                                   1024 * kGiB, 1024 * kGiB);
     CHECK_FALSE(ok.lowered);
     CHECK(ok.host_available_bytes == 1024 * kGiB);
-    CHECK(ok.host_estimate.rfi_bytes >=
-          sizeof(float) * spec.nchans * cfg.nsamps_gulp);
-    CHECK(ok.host_estimate.total_bytes > ok.host_estimate.rfi_bytes);
+    CHECK(ok.host_estimate.rfi_bytes > 0);
+    CHECK(ok.host_estimate.rfi_bytes <
+          sizeof(float) * spec.nchans * cfg.nsamps_gulp / 4);
+    CHECK(ok.host_estimate.input_bytes >=
+          source.bytes_per_sample() * cfg.nsamps_gulp);
 
-    // Ample device memory but 1 GiB of host memory: the default gulp shrinks
-    // until the host part fits.
+    // Ample device memory but too little host memory for the default gulp's
+    // raw input: the gulp shrinks until the host part fits (the budget is
+    // 90% of what is available).
+    const SizeType tight =
+        ((ok.host_estimate.total_bytes - (ok.host_estimate.input_bytes / 2)) /
+         9 * 10);
     auto small = cfg;
     const auto low =
-        frost::pipeline::check_memory(small, source, true, 1024 * kGiB, kGiB);
+        frost::pipeline::check_memory(small, source, true, 1024 * kGiB, tight);
     CHECK(low.lowered);
     CHECK(small.nsamps_gulp < cfg.nsamps_gulp);
-    CHECK(low.host_estimate.total_bytes <= kGiB - (kGiB / 10));
+    CHECK(low.host_estimate.total_bytes <= tight - (tight / 10));
 
     // Host memory never refuses a GPU run: an explicit gulp is kept and
     // reported for the caller to warn about.
     auto fixed = cfg;
     const auto over =
-        frost::pipeline::check_memory(fixed, source, false, 1024 * kGiB, kGiB);
+        frost::pipeline::check_memory(fixed, source, false, 1024 * kGiB, tight);
     CHECK(over.host_exceeded);
     CHECK_FALSE(over.lowered);
     CHECK(fixed.nsamps_gulp == cfg.nsamps_gulp);
@@ -422,12 +433,5 @@ TEST_CASE("a GPU run is also checked against host memory", "[memory]") {
     CHECK(floor.nsamps_gulp % 1024 == 0);
     CHECK(floor.nsamps_gulp < small.nsamps_gulp);
 
-    // With device RFI the host keeps only the raw input: far less.
-    auto device_rfi                = cfg;
-    device_rfi.rfi.moments.enabled = false;
-    const auto dev = frost::pipeline::check_memory(device_rfi, source, true,
-                                                   1024 * kGiB, 1024 * kGiB);
-    CHECK(dev.host_estimate.rfi_bytes == 0);
-    CHECK(dev.host_estimate.total_bytes < ok.host_estimate.total_bytes);
     std::filesystem::remove_all(dir);
 }

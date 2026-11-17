@@ -93,7 +93,8 @@ provenance     = false      # write run.toml
 zap_chans = []              # inclusive channel ranges, e.g. [[0, 10], [250, 255]]
 zap_freqs = []              # inclusive MHz ranges, e.g. [[1420.0, 1421.0]]
 fill      = "neighbour"     # neighbour | mean | noise
-zero_dm   = "off"           # off | subtract | zdot
+zero_dm   = "off"           # off | subtract | zdot | poly
+zero_dm_degree = 8          # degree in frequency of zero_dm = "poly"
 equalize  = false
 mask_grow = 0               # widen moments/IQRM masks by N channels
 seed      = 24301           # seed for random replacement

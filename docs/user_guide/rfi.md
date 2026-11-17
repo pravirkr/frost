@@ -17,6 +17,7 @@ opt-in, each with its own switch.
 | Kadane across frequency | wide-band bursts of RFI in one spectrum (Men & Barr 2024) | off | `--rfi-kadane-spectrum` |
 | Zero-DM subtraction | common-mode RFI (Eatough et al. 2009) | off | `--rfi-zero-dm subtract` |
 | zdot | common-mode RFI with per-channel gain (Men et al. 2019) | off | `--rfi-zero-dm zdot` |
+| Polynomial zero-DM | broadband fluctuations of changing spectral shape | off | `--rfi-zero-dm poly` |
 | Equalisation | uneven channel levels | off | `--rfi-equalize` |
 
 For dirty data a good first step beyond the default is channel masking:
@@ -45,7 +46,13 @@ meaningless.
 running baseline, and flags time samples whose band average is more than
 `--rfi-tol` standard deviations out. `--rfi-broad-boxcar-max N` also
 searches that series with boxcars up to `N` samples wide, to catch wider
-broad-band RFI (default 1, single samples only).
+broad-band RFI (default 1, single samples only). Each width is compared with
+its own measured noise, so slow gain fluctuations shared across the band do
+not trip the wider boxcars.
+
+Every flagged time sample is replaced in every channel, so a pulse that
+crosses it loses that part of its signal. frost warns when a gulp has more
+than 5% of its time samples replaced; `-vv` logs the counts of every gulp.
 
 `--rfi-tol` sets the threshold of both.
 
@@ -123,10 +130,16 @@ spans at least `min_bandwidth` MHz. When the run covers more than
 subtracts the band average from every channel at each time. **zdot**
 (`--rfi-zero-dm zdot`, Men et al. 2019) subtracts a per-channel fit of the
 band average instead, which also removes common-mode RFI that reaches
-channels with different gains.
+channels with different gains. **Polynomial zero-DM** (`--rfi-zero-dm poly`)
+subtracts, at each time, a smooth polynomial fit across the band (degree
+`--rfi-zero-dm-degree`, default 8). It also removes broadband gain
+fluctuations whose spectral shape changes with time, which zdot cannot. On
+wide bands such as Parkes UWL these otherwise add up along dispersion
+sweeps and make wide-width S/N too high; higher degrees remove more of
+them, and more of low-DM pulses.
 
 ```{warning}
-Both remove all signal at DM 0, so candidates near DM 0 become
+All of them remove all signal at DM 0, so candidates near DM 0 become
 meaningless. They also cost S/N for low-DM, wide pulses that sweep the band
 in less than their own width.
 ```

@@ -76,6 +76,16 @@ the total false-alarm rate, or a trials-corrected significance column.
   more real data before revisiting the default.
 - `.cand` has no absolute arrival-time column. Run provenance (`run.toml`)
   records the start time but is not a substitute.
+- **Wide-width noise calibration.** dmt's S/N assumes white noise. On
+  Parkes UWL with `--rfi-zero-dm poly` (degree 8) the boxcar S/N spread is
+  1.06 at width 32 but 1.6–2.3 at widths 512–4096 (correlated noise finer
+  in frequency than the polynomial), so wide-width candidates are less
+  significant than their S/N says. Heimdall divides each width by its
+  measured RMS; FDMTBoxcar does not expose its dedispersed data. frost
+  could measure the spread per width itself, by dedispersing a few DMs of
+  the cleaned waterfall it already holds, or from the per-width count of
+  noise candidates, and then rescale or annotate wide-width S/N. Changing
+  the reported S/N or adding a `.cand` column needs a decision first.
 
 ### Short-input summary and capacity
 
@@ -132,9 +142,9 @@ acceptance bounds before running.
 
 ## GPU validation
 
-`FROST_GPU=AUTO|CUDA|HIP|OFF` selects the toolchain. FDMTBoxcar and the
-default integer RFI path run on the device; other RFI strategies calibrate
-on the host; candidate processing and output stay on the host.
+`FROST_GPU=AUTO|CUDA|HIP|OFF` selects the toolchain. FDMTBoxcar and every
+RFI strategy, on every input sample type, run on the device; candidate
+processing and output stay on the host.
 
 - Run the `[gpu][parity]` pipeline and normalization tests on CUDA hardware
   for the current FDMTBoxcar path, including warm tails, masks and `drain()`.
@@ -143,9 +153,9 @@ on the host; candidate processing and output stay on the host.
   stays CPU-only, see `decisions.md`); HIP has not been compiled yet.
 - Share CPU/GPU behaviour fixtures so parity tests exercise the same
   contracts on both backends.
-- Move toward a shared RFI execution core for host and device, so that
-  strategies beyond the default integer path do not need a separate device
-  implementation each.
+- Move toward a shared RFI execution core for host and device: the
+  decisions are shared, but each strategy's per-sample work is still
+  written twice (lib/cpu and lib/cuda).
 - Re-measure GPU throughput on the fused engine.
 
 ## Performance

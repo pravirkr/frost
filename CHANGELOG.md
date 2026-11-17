@@ -23,8 +23,29 @@ the library API.
   records the input's reference DM and the coherent DM used.
 - `--overflow-policy keep_brightest|drop_new`: which detections are kept
   when a candidate capacity is reached.
+- `--rfi-zero-dm poly` (`--rfi-zero-dm-degree`, default 8): removes, at
+  every time sample, a smooth polynomial fit across the band. It also
+  removes broadband fluctuations whose spectral shape changes with time,
+  which zdot cannot; on Parkes UWL these made noise add up along
+  dispersion sweeps.
+
+### Changed
+
+- On a GPU, every RFI strategy now runs on the device, on every input
+  sample type including float32: each block is copied to the device once
+  and never comes back to the host. Device RFI masks and flags the same
+  channels and samples as the CPU cleaner and cleans in float like it. On
+  a Parkes UWL file with the recommended options a GPU run takes half the
+  time and 2.8 GB of host memory instead of 16 GB, with the same
+  candidates.
 
 ### Fixed
+
+- Broad-band excision with `--rfi-broad-boxcar-max` above 1 normalises each
+  boxcar width by its own measured noise. It assumed white noise, and on
+  Parkes UWL data at width 64 it replaced about a third of every gulp,
+  halving an FRB's S/N (27.4σ, now 52.4σ). frost now warns when RFI
+  excision replaces more than 5% of a gulp's time samples.
 
 - A CUDA build no longer links the bundled `libpsrdada` against the CUDA
   runtime, so an installed `frost` starts without the CUDA library path.
@@ -54,6 +75,10 @@ the library API.
   available, or `--memory-mib`, less frost's own buffers. It was a fixed
   10 GiB without `--memory-mib`, and the whole limit on top of frost's
   buffers with it. `-v` logs what the engine allocated.
+- Sub-band rows are aligned in time at any DM between the two rows' DMs
+  before merging, instead of the wider row's DM only. A Parkes UWL FRB
+  whose 1536–3200 MHz emission fits a DM 3.6 higher was written as two
+  rows; it is now one.
 - Memory planning uses dmt's exact estimate of the dedispersion engine
   instead of a conservative bound (8.0 GiB against 1.1 GiB used on Parkes
   UWL). A full-band UWL search now runs within `--memory-mib 10240`.

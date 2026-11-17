@@ -42,9 +42,12 @@ RFICleaner::Impl::Impl(RfiConfig cfg,
     m_clip             = m_cfg.narrow.threshold;
     m_narrow_active = m_cfg.narrow.enabled &&
                       (is_floating(layout.dtype) || bits_of(layout.dtype) > 4);
-    m_transform     = m_cfg.zero_dm != ZeroDMMode::kOff || m_cfg.equalize;
-    m_need_moments  = m_cfg.moments.enabled || m_cfg.iqrm.enabled ||
-                      m_cfg.kadane_channel.enabled;
+    // kPoly runs on the normalized output instead (remove_polynomial).
+    m_transform    = (m_cfg.zero_dm != ZeroDMMode::kOff &&
+                      m_cfg.zero_dm != ZeroDMMode::kPoly) ||
+                     m_cfg.equalize;
+    m_need_moments = m_cfg.moments.enabled || m_cfg.iqrm.enabled ||
+                     m_cfg.kadane_channel.enabled;
     if (is_floating(layout.dtype)) {
         m_eq_loc   = 0.0F;
         m_eq_scale = 1.0F;
@@ -186,6 +189,7 @@ RFICleaner::Impl::execute_normalized(std::span<uint8_t> block, SizeType valid) {
         valid < std::max(detail::kMinWindow, detail::kMinBlockSamps);
     if (short_block && m_tail_ready) {
         normalize_short(capacity, valid);
+        remove_polynomial(capacity, valid);
         return m_normalized;
     }
     // Reuse the full suite on float samples so fills and transforms are
@@ -256,7 +260,109 @@ RFICleaner::Impl::execute_normalized(std::span<uint8_t> block, SizeType valid) {
         }
     }
     m_tail_ready = !short_block;
+    remove_polynomial(capacity, valid);
     return m_normalized;
+}
+
+namespace detail {
+
+std::vector<float> poly_zero_dm_basis(std::span<const uint8_t> active,
+                                      SizeType degree) {
+    const SizeType n    = active.size();
+    const SizeType ndeg = degree + 1;
+    std::vector<double> basis;
+    basis.reserve(ndeg * n);
+    std::vector<double> v(n);
+    for (SizeType d = 0; d < ndeg; ++d) {
+        for (SizeType c = 0; c < n; ++c) {
+            const double x = (2.0 * (static_cast<double>(c) + 0.5) /
+                              static_cast<double>(n)) -
+                             1.0;
+            double p0 = 1.0, p1 = x;
+            for (SizeType m = 2; m <= d; ++m) {
+                const auto md = static_cast<double>(m);
+                const double p2 =
+                    (((2.0 * md) - 1.0) * x * p1 - (md - 1.0) * p0) / md;
+                p0 = p1;
+                p1 = p2;
+            }
+            v[c] = active[c] != 0 ? (d == 0 ? 1.0 : p1) : 0.0;
+        }
+        const SizeType have = basis.size() / n;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (SizeType k = 0; k < have; ++k) {
+                const double* u = basis.data() + (k * n);
+                double dot      = 0.0;
+                for (SizeType c = 0; c < n; ++c)
+                    dot += u[c] * v[c];
+                for (SizeType c = 0; c < n; ++c)
+                    v[c] -= dot * u[c];
+            }
+        }
+        double norm = 0.0;
+        for (SizeType c = 0; c < n; ++c)
+            norm += v[c] * v[c];
+        if (!(norm > 1e-9))
+            continue; // fewer active channels than polynomial terms
+        norm = 1.0 / std::sqrt(norm);
+        for (SizeType c = 0; c < n; ++c)
+            basis.push_back(v[c] * norm);
+    }
+    return {basis.begin(), basis.end()};
+}
+
+} // namespace detail
+
+void RFICleaner::Impl::remove_polynomial(SizeType capacity, SizeType valid) {
+    if (m_cfg.zero_dm != ZeroDMMode::kPoly || valid == 0)
+        return;
+    const SizeType n = m_nchans;
+    // Active channels in FDMT order (low frequency first).
+    std::vector<uint8_t> active(n, 0);
+    for (SizeType c = 0; c < n; ++c) {
+        const SizeType dst = m_layout.df < 0.0 ? n - 1 - c : c;
+        active[dst]        = m_mask[c] != 0 ? 1 : 0;
+    }
+    const std::vector<float> fbasis =
+        detail::poly_zero_dm_basis(active, m_cfg.zero_dm_degree);
+    const SizeType nb = fbasis.size() / n;
+    const float clip  = m_clip;
+    // Per block of time samples: fit every term from the clipped samples,
+    // then subtract the fit from the samples.
+    constexpr SizeType kChunk = 1024;
+    const SizeType nchunks    = (valid + kChunk - 1) / kChunk;
+#pragma omp parallel
+    {
+        std::vector<double> coef(nb * kChunk);
+#pragma omp for schedule(static)
+        for (SizeType k = 0; k < nchunks; ++k) {
+            const SizeType t0  = k * kChunk;
+            const SizeType len = std::min(kChunk, valid - t0);
+            std::fill(coef.begin(), coef.end(), 0.0);
+            for (SizeType c = 0; c < n; ++c) {
+                if (active[c] == 0)
+                    continue;
+                const float* x = m_normalized.data() + (c * capacity) + t0;
+                for (SizeType j = 0; j < nb; ++j) {
+                    const double u = fbasis[(j * n) + c];
+                    double* a      = coef.data() + (j * kChunk);
+                    for (SizeType t = 0; t < len; ++t)
+                        a[t] += u * std::clamp(x[t], -clip, clip);
+                }
+            }
+            for (SizeType c = 0; c < n; ++c) {
+                if (active[c] == 0)
+                    continue;
+                float* x = m_normalized.data() + (c * capacity) + t0;
+                for (SizeType j = 0; j < nb; ++j) {
+                    const auto u    = static_cast<double>(fbasis[(j * n) + c]);
+                    const double* a = coef.data() + (j * kChunk);
+                    for (SizeType t = 0; t < len; ++t)
+                        x[t] -= static_cast<float>(u * a[t]);
+                }
+            }
+        }
+    }
 }
 
 void RFICleaner::Impl::normalize_short(SizeType capacity, SizeType valid) {
@@ -376,28 +482,8 @@ void RFICleaner::Impl::build_flags() {
             m_cfg.broad.boxcar_max, m_time_flags);
     }
     if (m_cfg.dropout.enabled) {
-        std::vector<float> spread = m_row_std;
-        const auto mid = spread.begin() + static_cast<IndexType>(m_nsamps / 2);
-        std::nth_element(spread.begin(), mid, spread.end());
-        const float cut = m_cfg.dropout.min_std_fraction * *mid;
-        std::vector<uint8_t> drop(m_nsamps, 0U);
-        for (SizeType t = 0; t < m_nsamps; ++t) {
-            if (m_row_std[t] < cut) {
-                drop[t] = 1;
-                if (t > 0) {
-                    drop[t - 1] = 1;
-                }
-                if (t + 1 < m_nsamps) {
-                    drop[t + 1] = 1;
-                }
-            }
-        }
-        for (SizeType t = 0; t < m_nsamps; ++t) {
-            if (drop[t] != 0 && m_time_flags[t] == 0) {
-                m_time_flags[t] = 1;
-                ++m_report.samps_dropout;
-            }
-        }
+        m_report.samps_dropout = detail::dropout_time_flags(
+            m_row_std, m_cfg.dropout.min_std_fraction, m_time_flags);
     }
     if (m_cfg.kadane_spectrum.enabled) {
         for (SizeType t = 0; t < m_nsamps; ++t) {
@@ -413,57 +499,14 @@ void RFICleaner::Impl::build_flags() {
     if (m_cfg.zero_dm == ZeroDMMode::kZdot) {
         m_zdot_a.assign(n, 0.0F);
         m_zdot_b.assign(n, 0.0F);
-        for (SizeType c = 0; c < n; ++c) {
-            detail::ZdotSums s;
-            for (SizeType k = 0; k < nchunks; ++k) {
-                const auto& p = m_zdot_sums[(k * n) + c];
-                s.n += p.n;
-                s.sz += p.sz;
-                s.ss += p.ss;
-                s.sss += p.sss;
-                s.szs += p.szs;
-            }
-            if (s.n < 2.0) {
-                continue;
-            }
-            const double mz    = s.sz / s.n;
-            const double ms    = s.ss / s.n;
-            const double var_s = (s.sss / s.n) - (ms * ms);
-            const double cov   = (s.szs / s.n) - (mz * ms);
-            const double a     = var_s > 0.0 ? cov / var_s : 0.0;
-            m_zdot_a[c]        = static_cast<float>(a);
-            m_zdot_b[c]        = static_cast<float>(mz - (a * ms));
-        }
+        detail::fit_zdot(m_zdot_sums, nchunks, n, m_zdot_a, m_zdot_b);
     }
     if (m_cfg.kadane_channel.enabled) {
-        const auto& kc = m_cfg.kadane_channel;
-        const double min_len =
-            static_cast<double>(kc.min_duration) / m_layout.tsamp;
         m_kchan_pos.assign(n, detail::Segment{});
         m_kchan_neg.assign(n, detail::Segment{});
-        const auto accept = [&](const kernels::Run& r, detail::Segment& out) {
-            const auto len = static_cast<double>(r.length());
-            if (len > 0.0 && len >= min_len &&
-                r.sum / std::sqrt(len) > kc.threshold) {
-                out = {r.start, r.end};
-            }
-        };
-#pragma omp parallel for schedule(static)
-        for (SizeType c = 0; c < n; ++c) {
-            if (m_mask[c] == 0) {
-                continue;
-            }
-            kernels::KadaneState pos;
-            kernels::KadaneState neg;
-            for (SizeType k = 0; k < nchunks; ++k) {
-                pos = kernels::KadaneState::combine(
-                    pos, m_kchan_state_pos[(k * n) + c]);
-                neg = kernels::KadaneState::combine(
-                    neg, m_kchan_state_neg[(k * n) + c]);
-            }
-            accept(pos.best, m_kchan_pos[c]);
-            accept(neg.best, m_kchan_neg[c]);
-        }
+        detail::kadane_channel_segments(
+            m_cfg.kadane_channel, m_layout.tsamp, nchunks, n, m_kchan_state_pos,
+            m_kchan_state_neg, m_mask, m_kchan_pos, m_kchan_neg);
     }
 }
 
@@ -474,6 +517,7 @@ float RFICleaner::Impl::zero_dm_term(SizeType c, SizeType t) const {
     case ZeroDMMode::kZdot:
         return (m_zdot_a[c] * m_s_keep[t]) + m_zdot_b[c];
     case ZeroDMMode::kOff:
+    case ZeroDMMode::kPoly: // applied to the normalized output instead
         break;
     }
     return 0.0F;
@@ -634,8 +678,9 @@ template <typename C> void RFICleaner::Impl::apply() {
     // has its band mean removed too; otherwise its channels, drawn from
     // different times, would not cancel like every kept spectrum's do
     // and it would stand out in the (now flat) zero-DM series.
-    const bool rezero = m_cfg.zero_dm != ZeroDMMode::kOff;
-    const auto nf     = static_cast<IndexType>(flagged.size());
+    const bool rezero =
+        m_cfg.zero_dm != ZeroDMMode::kOff && m_cfg.zero_dm != ZeroDMMode::kPoly;
+    const auto nf = static_cast<IndexType>(flagged.size());
 #pragma omp parallel reduction(+ : fallbacks)
     {
         std::vector<float> v(n);
@@ -728,9 +773,22 @@ RFICleaner::~RFICleaner()                                = default;
 RFICleaner::RFICleaner(RFICleaner&&) noexcept            = default;
 RFICleaner& RFICleaner::operator=(RFICleaner&&) noexcept = default;
 
-void RFICleaner::execute(std::span<uint8_t> block) { m_impl->execute(block); }
+namespace {
+void require_byte_zero_dm(const RfiConfig& cfg) {
+    if (cfg.zero_dm == ZeroDMMode::kPoly) {
+        throw std::invalid_argument("RFICleaner: zero_dm poly applies to "
+                                    "execute_normalized() only");
+    }
+}
+} // namespace
+
+void RFICleaner::execute(std::span<uint8_t> block) {
+    require_byte_zero_dm(m_impl->config());
+    m_impl->execute(block);
+}
 
 void RFICleaner::execute(std::span<const uint8_t> in, std::span<uint8_t> out) {
+    require_byte_zero_dm(m_impl->config());
     if (out.size() < in.size()) {
         throw std::invalid_argument("RFICleaner: out smaller than in");
     }

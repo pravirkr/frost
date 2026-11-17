@@ -179,8 +179,10 @@ int main(int argc, char** argv) {
     app.add_option("--rfi-seed", rfi.seed, "Seed for random RFI replacement");
     std::string zero_dm_str = frost::config::to_string(rfi.zero_dm);
     app.add_option("--rfi-zero-dm", zero_dm_str,
-                   "Zero-DM filter (off|subtract|zdot)")
-        ->check(CLI::IsMember({"off", "subtract", "zdot"}));
+                   "Zero-DM filter (off|subtract|zdot|poly)")
+        ->check(CLI::IsMember({"off", "subtract", "zdot", "poly"}));
+    app.add_option("--rfi-zero-dm-degree", rfi.zero_dm_degree,
+                   "Polynomial degree in frequency of --rfi-zero-dm poly");
     app.add_flag("--rfi-equalize,!--no-rfi-equalize", rfi.equalize,
                  "Rewrite every channel to a common level and rms");
     app.add_flag("--rfi-dropout,!--no-rfi-dropout", rfi.dropout.enabled,

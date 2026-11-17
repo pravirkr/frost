@@ -81,7 +81,8 @@ See [GPU runs](../user_guide/gpu.md).
 | `--kill-file FILE` | | | Sigproc kill file: one `1` (keep) or `0` (kill) per channel, in stored order. Merged into `rfi.zap_chans`. |
 | `--rfi-fill MODE` | `neighbour` | `rfi.fill` | Replacement for flagged data: `neighbour`, `mean` or `noise`. |
 | `--rfi-seed N` | `24301` | `rfi.seed` | Seed for random replacement. |
-| `--rfi-zero-dm MODE` | `off` | `rfi.zero_dm` | Zero-DM filter: `off`, `subtract` or `zdot`. |
+| `--rfi-zero-dm MODE` | `off` | `rfi.zero_dm` | Zero-DM filter: `off`, `subtract`, `zdot` or `poly`. |
+| `--rfi-zero-dm-degree K` | `8` | `rfi.zero_dm_degree` | Polynomial degree in frequency of `--rfi-zero-dm poly`, at most 64. |
 | `--rfi-equalize`, `--no-rfi-equalize` | off | `rfi.equalize` | Rewrite every channel to a common level and noise. |
 | `--rfi-dropout`, `--no-rfi-dropout` | off | `rfi.dropout.enabled` | Flag blanked or dropped spectra. |
 | `--rfi-moments`, `--no-rfi-moments` | off | `rfi.moments.enabled` | Mask channels with outlying mean, noise, skewness, kurtosis or autocorrelation. |

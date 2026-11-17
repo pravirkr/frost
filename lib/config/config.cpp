@@ -235,6 +235,7 @@ void parse_rfi(const Section& rfi, RfiConfig& cfg) {
     if (const auto s = rfi.str("fill")) {
         cfg.fill = fill_mode_from_string(*s);
     }
+    cfg.zero_dm_degree = rfi.size("zero_dm_degree", cfg.zero_dm_degree);
     if (const auto s = rfi.str("zero_dm")) {
         cfg.zero_dm = zero_dm_from_string(*s);
     }
@@ -323,8 +324,11 @@ prepare::rfi::ZeroDMMode zero_dm_from_string(std::string_view s) {
     if (s == "zdot") {
         return ZeroDMMode::kZdot;
     }
+    if (s == "poly") {
+        return ZeroDMMode::kPoly;
+    }
     throw std::invalid_argument("Unknown zero-DM mode: " + std::string(s) +
-                                " (off|subtract|zdot)");
+                                " (off|subtract|zdot|poly)");
 }
 
 std::string to_string(prepare::rfi::FillMode mode) {
@@ -345,6 +349,8 @@ std::string to_string(prepare::rfi::ZeroDMMode mode) {
         return "subtract";
     case prepare::rfi::ZeroDMMode::kZdot:
         return "zdot";
+    case prepare::rfi::ZeroDMMode::kPoly:
+        return "poly";
     case prepare::rfi::ZeroDMMode::kOff:
         break;
     }
@@ -432,9 +438,10 @@ PipelineConfig parse_config(const toml::table& tbl) {
         cfg.input.beam  = in->size("beam", cfg.input.beam);
     }
     if (const auto rfi = root.table(
-            "rfi", {"zap_chans", "zap_freqs", "fill", "zero_dm", "seed",
-                    "mask_grow", "equalize", "narrow", "broad", "dropout",
-                    "moments", "iqrm", "kadane_channel", "kadane_spectrum"})) {
+            "rfi",
+            {"zap_chans", "zap_freqs", "fill", "zero_dm", "zero_dm_degree",
+             "seed", "mask_grow", "equalize", "narrow", "broad", "dropout",
+             "moments", "iqrm", "kadane_channel", "kadane_spectrum"})) {
         parse_rfi(*rfi, cfg.rfi);
     }
     if (const auto d = root.table(
@@ -624,6 +631,7 @@ std::string PipelineConfig::to_toml_string() const {
     toml::table rfi_table;
     rfi_table.insert("fill", config::to_string(rfi.fill));
     rfi_table.insert("zero_dm", config::to_string(rfi.zero_dm));
+    rfi_table.insert("zero_dm_degree", integer(rfi.zero_dm_degree));
     rfi_table.insert("seed", std::bit_cast<int64_t>(rfi.seed));
     rfi_table.insert("mask_grow", integer(rfi.mask_grow));
     rfi_table.insert("equalize", rfi.equalize);
