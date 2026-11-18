@@ -286,3 +286,80 @@ TEST_CASE("postprocessor releases groups at the engine candidate frontier",
     CHECK(released.candidates[0].samp_idx == 100);
     CHECK(released.pending_candidates == 0);
 }
+
+TEST_CASE("sub-band dedup merges a narrow row with a wide row of a later call",
+          "[postprocess][streaming][subband]") {
+    // A narrow band is timed at its own bottom edge, so the wide band
+    // reports the same pulse later by the delay between the edges
+    // (about 203 samples here) and often in the next call.
+    frost::config::SearchConfig cfg;
+    cfg.boxcar_max     = 16;
+    cfg.cand_sep_time  = 1;
+    cfg.subband_levels = 1;
+    frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, 1.0, 1000.0});
+    auto narrow          = peak();
+    narrow.peak_sample   = 1000;
+    narrow.begin_sample  = 999;
+    narrow.end_sample    = 1001;
+    narrow.dm            = 100.0F;
+    narrow.chan_begin    = 4;
+    narrow.chan_end      = 8;
+    narrow.f_low_mhz     = 1400.0F;
+    narrow.f_high_mhz    = 1600.0F;
+    narrow.subband_level = 1;
+    narrow.subband_idx   = 1;
+    auto wide            = narrow;
+    wide.peak_sample     = 1203;
+    wide.begin_sample    = 1202;
+    wide.end_sample      = 1204;
+    wide.chan_begin      = 0;
+    wide.f_low_mhz       = 1000.0F;
+    wide.subband_level   = 0;
+    wide.subband_idx     = 0;
+    // Pass 1 has finished with the narrow row, but the wide row of the
+    // same pulse can still come.
+    auto first = plan.execute(view({narrow}), 1100, 1100, false, 1100);
+    CHECK(first.candidates.empty());
+    CHECK(first.pending_candidates == 1);
+    auto second = plan.execute(view({wide}), 5000, 3900, false, 5000);
+    REQUIRE(second.candidates.size() == 1);
+    CHECK(second.candidates[0].samp_idx == 1203);
+    CHECK(second.candidates[0].chan_begin == 0);
+    CHECK(second.candidates[0].members == 2);
+    CHECK(second.pending_candidates == 0);
+}
+
+TEST_CASE("sub-band dedup releases a narrow row no wider row can join",
+          "[postprocess][streaming][subband]") {
+    frost::config::SearchConfig cfg;
+    cfg.boxcar_max     = 16;
+    cfg.cand_sep_time  = 1;
+    cfg.subband_levels = 1;
+    frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, 1.0, 1000.0});
+    auto narrow          = peak();
+    narrow.dm            = 100.0F;
+    narrow.chan_begin    = 4;
+    narrow.chan_end      = 8;
+    narrow.f_low_mhz     = 1400.0F;
+    narrow.f_high_mhz    = 1600.0F;
+    narrow.subband_level = 1;
+    narrow.subband_idx   = 1;
+    // The frontier is past the delay to the bottom edge plus the window.
+    const auto released = plan.execute(view({narrow}), 2000, 2000, false, 2000);
+    REQUIRE(released.candidates.size() == 1);
+    CHECK(released.pending_candidates == 0);
+    CHECK_THROWS(frost::search::CandidatePostprocessPlan(cfg, {8, 0.001, 1.0}));
+}
+
+TEST_CASE("the post-processing estimate covers what the plan reserves",
+          "[postprocess][memory]") {
+    frost::config::SearchConfig cfg;
+    cfg.max_candidates = 100'000;
+    for (const frost::SizeType levels : {0, 4}) {
+        cfg.subband_levels = levels;
+        const frost::search::CandidatePostprocessPlan plan(
+            cfg, {8, 0.001, 1.0, 1000.0});
+        CHECK(plan.memory_usage() <=
+              frost::search::CandidatePostprocessPlan::estimate_memory(cfg));
+    }
+}

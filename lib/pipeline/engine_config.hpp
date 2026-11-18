@@ -48,6 +48,21 @@ inline SizeType plan_lag(const dmt::plans::FDMTPlan& plan) {
            static_cast<SizeType>(plan.get_level0_causal_delay());
 }
 
+// DM rows FDMTBoxcar scores over every searched plane: each sub-band's
+// own trials (fewer in narrow bands), or the plan's pruned selection.
+inline SizeType searched_rows(const dmt::plans::FDMTPlan& plan) {
+    const auto& pc       = plan.get_container();
+    const SizeType root  = plan.get_niters();
+    const SizeType depth = plan.get_subband_depth();
+    SizeType rows        = 0;
+    for (SizeType l = root - depth; l <= root; ++l) {
+        for (const auto& grid : pc.grids[l])
+            rows +=
+                grid.search_rows.empty() ? grid.ndt : grid.search_rows.size();
+    }
+    return rows;
+}
+
 // FDMT order (low frequency first) for an RFI mask in input channel order.
 // Empty when it matches `same`, so dmt keeps its constructor-mask path.
 inline std::span<const uint8_t> fdmt_kill_mask(std::span<const uint8_t> mask,

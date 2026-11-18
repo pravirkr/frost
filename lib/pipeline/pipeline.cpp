@@ -272,6 +272,14 @@ FrequencyAxis data_frequency_axis(const psrio::BlockSource& ds) {
     return axis;
 }
 
+// Lower edge of the lowest channel: no candidate's band starts below it.
+double band_bottom_mhz(const psrio::BlockSource& ds) {
+    const auto axis   = data_frequency_axis(ds);
+    const auto nchans = static_cast<double>(ds.nchans());
+    const double last = axis.f0 + ((nchans - 1.0) * axis.df);
+    return std::min(axis.f0, last) - (0.5 * std::abs(axis.df));
+}
+
 prepare::rfi::BlockLayout rfi_block_layout(const psrio::BlockSource& ds,
                                            SizeType capacity) {
     prepare::rfi::BlockLayout layout;
@@ -290,6 +298,34 @@ double resolve_coherent_dm(const config::DedispConfig& cfg,
     if (cfg.coherent_dm)
         return *cfg.coherent_dm;
     return data_source.refdm().value_or(0.0);
+}
+
+SizeType subband_plane_count(SizeType levels) {
+    SizeType planes = 0;
+    for (SizeType k = 0; k <= levels; ++k) {
+        planes += (SizeType{2} << k) - 1;
+    }
+    return planes;
+}
+
+SizeType search_call_capacity(const config::SearchConfig& cfg, SizeType rows) {
+    if (cfg.subband_levels == 0 ||
+        cfg.overflow_policy != dmt::OverflowPolicy::kKeepBrightest) {
+        return cfg.max_candidates;
+    }
+    return std::max(cfg.max_candidates, rows * cfg.max_cands_per_dm);
+}
+
+SizeType resolve_search_capacity(config::PipelineConfig& cfg,
+                                 const psrio::BlockSource& data_source) {
+    if (cfg.search.subband_levels == 0 ||
+        cfg.search.overflow_policy != dmt::OverflowPolicy::kKeepBrightest)
+        return cfg.search.max_candidates;
+    const auto plan =
+        dedisp::make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, data_source));
+    cfg.search.max_candidates =
+        search_call_capacity(cfg.search, engine::searched_rows(plan));
+    return cfg.search.max_candidates;
 }
 
 dedisp::DedispPlanConfig
@@ -318,6 +354,7 @@ make_dedisp_plan_config(const config::PipelineConfig& cfg,
 config::PipelineConfig validated(config::PipelineConfig cfg,
                                  const psrio::BlockSource& source) {
     cfg.validate();
+    (void)resolve_search_capacity(cfg, source);
     if (cfg.memory_limit_mib)
         (void)check_memory(cfg, source, false);
     return cfg;
@@ -403,7 +440,8 @@ public:
                                          std::vector<uint8_t>(m_nchans, 1U),
                                          m_df < 0.0,
                                          m_fdmt_mask))),
-          m_postprocess(m_cfg.search, {m_nchans, m_dt, m_df}),
+          m_postprocess(m_cfg.search,
+                        {m_nchans, m_dt, m_df, band_bottom_mhz(source)}),
           m_prefetch(source, m_block, m_stride, m_cfg.async_io) {
         require_searchable(source);
         set_log_level(m_cfg.verbosity);

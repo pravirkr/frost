@@ -33,7 +33,7 @@ automatically; `--zap-freqs` is unaffected.
 
 ## More sub-bands, more false positives
 
-`--subband-levels 2` searches 11 planes at one threshold, so pure noise
+`--subband-levels 2` searches 11 planes (4 searches 57) at one threshold, so pure noise
 crosses it more often than in a full-band search. Expect more weak
 candidates, and raise `--detect-thresh` if they are a problem.
 

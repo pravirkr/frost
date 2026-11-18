@@ -64,6 +64,23 @@ dedisp::DedispPlanConfig
 make_dedisp_plan_config(const config::PipelineConfig& cfg,
                         const psrio::BlockSource& data_source);
 
+/** Planes a sub-band search of depth `levels` covers: every depth k <= levels
+ * with 2^k tree bands and 2^k - 1 staggered ones (1, 4, 11, 26, 57, ...). */
+SizeType subband_plane_count(SizeType levels);
+
+/** Global per-call candidate capacity for a search scoring `rows` DM rows
+ * over all its planes. With keep_brightest, a sub-band search keeps at most
+ * max_cands_per_dm per row of every plane, so the global limit is raised to
+ * that bound (rows x max_cands_per_dm): no plane's brightest detections are
+ * dropped globally. Never below max_candidates. */
+SizeType search_call_capacity(const config::SearchConfig& cfg, SizeType rows);
+
+/** Sets cfg.search.max_candidates to `search_call_capacity` for the rows of
+ * the plan `cfg` builds against `data_source` (each sub-band's own trials);
+ * returns the value. Idempotent. */
+SizeType resolve_search_capacity(config::PipelineConfig& cfg,
+                                 const psrio::BlockSource& data_source);
+
 /** Shape and frequency axis of the blocks the RFI stage will see. With
  * `fswap` the reader hands over channels in reverse order, so channel 0 holds
  * the last header channel: the axis is mirrored so that `zap_freqs` in MHz

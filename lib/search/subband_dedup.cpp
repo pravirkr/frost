@@ -207,6 +207,13 @@ double subband_dm_step(float f_low, float f_high, float tsamp) noexcept {
 std::vector<Giant> SubbandDedupPlan::execute(std::span<const Giant> candidates,
                                              const ClusterTolerances& tol,
                                              float tsamp) const {
+    return merge(candidates, groups(candidates, tol, tsamp));
+}
+
+std::vector<SizeType>
+SubbandDedupPlan::groups(std::span<const Giant> candidates,
+                         const ClusterTolerances& tol,
+                         float tsamp) const {
     const SizeType n = candidates.size();
     if (n == 0) {
         return {};
@@ -271,7 +278,18 @@ std::vector<Giant> SubbandDedupPlan::execute(std::span<const Giant> candidates,
         SizeType& first = first_member[group_of[i]];
         first           = std::min(first, i);
     }
+    for (SizeType i = 0; i < n; ++i) {
+        group_of[i] = first_member[group_of[i]];
+    }
+    return group_of;
+}
 
+std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
+                                           std::span<const SizeType> labels) {
+    if (labels.size() != candidates.size()) {
+        throw std::invalid_argument("sub-band dedup labels do not match");
+    }
+    const SizeType n = candidates.size();
     struct Group {
         Giant winner;
         float best_snr      = 0.0F;
@@ -283,7 +301,7 @@ std::vector<Giant> SubbandDedupPlan::execute(std::span<const Giant> candidates,
     std::map<SizeType, Group> best;
     for (SizeType i = 0; i < n; ++i) {
         const auto& cand      = candidates[i];
-        const SizeType label  = first_member[group_of[i]];
+        const SizeType label  = labels[i];
         auto [it, inserted]   = best.try_emplace(label);
         Group& group          = it->second;
         const float cand_best = cand.best_snr();

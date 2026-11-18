@@ -290,10 +290,12 @@ int main(int argc, char** argv) {
                  "DM curve. --no-cluster writes every detection");
     int subband_levels = static_cast<int>(cfg.search.subband_levels);
     app.add_option("--subband-levels", subband_levels,
-                   "FDMT sub-band search depth: 0 full band only, "
-                   "1 searches full band and 3 half bands, "
-                   "2 also searches 7 quarter bands (including overlaps)")
-        ->check(CLI::Range(0, 2));
+                   "FDMT sub-band search depth d: every depth k <= d, "
+                   "each with 2^k bands and 2^k - 1 staggered bands "
+                   "(1: 4 planes, 2: 11, 3: 26, 4: 57)")
+        ->check(CLI::Range(
+            0,
+            static_cast<int>(frost::config::SearchConfig::kMaxSubbandLevels)));
 
     CLI11_PARSE(app, argc, argv);
     // An input given on the command line replaces the other kind of input
@@ -425,6 +427,21 @@ int main(int argc, char** argv) {
             spdlog::info("Kill file {}: {} of {} channels killed", kill_file,
                          count, nchans);
         }
+        {
+            const auto requested = cfg.search.max_candidates;
+            const auto capacity =
+                frost::pipeline::resolve_search_capacity(cfg, source);
+            if (capacity != requested) {
+                spdlog::info(
+                    "Sub-band search: global candidate capacity {} (the DM "
+                    "rows of {} planes x {} per DM), so no plane's brightest "
+                    "detections are dropped globally",
+                    capacity,
+                    frost::pipeline::subband_plane_count(
+                        cfg.search.subband_levels),
+                    cfg.search.max_cands_per_dm);
+            }
+        }
         frost::pipeline::MemoryCheck memory;
         {
             // The default gulp (262144 samples) needs tens of GB at
@@ -438,6 +455,12 @@ int main(int argc, char** argv) {
             const auto gib = [](frost::SizeType bytes) {
                 return static_cast<double>(bytes) / 1073741824.0;
             };
+            if (memory.subband_floor) {
+                spdlog::info("Sub-band search: nsamps_gulp {} (the shortest "
+                             "the dispersion delay allows) instead of {}; set "
+                             "--nsamps-gulp for a longer, slightly faster one",
+                             cfg.nsamps_gulp, memory.gulp_requested);
+            }
             if (memory.lowered) {
                 spdlog::warn(
                     "Default nsamps_gulp {} does not fit; using {} ({} memory "

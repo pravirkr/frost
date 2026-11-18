@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -142,6 +143,16 @@ std::vector<float> generate_dm_list(const DedispPlanConfig& cfg) {
 }
 
 dmt::plans::FDMTPlan make_dmt_fdmt_plan(const DedispPlanConfig& cfg) {
+    // The FDMT tree has bit_width(nchans - 1) levels; sub-bands stop one
+    // level short of single channels.
+    const auto levels = static_cast<SizeType>(
+        std::bit_width(static_cast<std::size_t>(cfg.nchans - 1)));
+    if (cfg.subband_depth > 0 && cfg.subband_depth >= levels) {
+        throw std::invalid_argument(
+            "subband_levels " + std::to_string(cfg.subband_depth) +
+            " is too deep for " + std::to_string(cfg.nchans) +
+            " channels: at most " + std::to_string(levels - 1));
+    }
     const auto edges = band_edges(cfg);
     return dmt::plans::FDMTPlan(edges.f_min, edges.f_max, cfg.nchans,
                                 cfg.block_nsamps, cfg.dt, generate_dm_list(cfg),

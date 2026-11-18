@@ -31,6 +31,15 @@ the library API.
 
 ### Changed
 
+- `--subband-levels` accepts any depth the channel count allows (it was
+  limited to 2): depth 4 searches 57 planes, down to sixteenths of the band.
+- A sub-band search with `--overflow-policy keep_brightest` raises
+  `--max-candidates` to `--max-cands-per-dm` detections for every DM row
+  each plane searches, so the call-wide limit no longer drops detections the
+  per-trial stores kept (depth 4 on Parkes UWL dropped up to 591k per
+  call). With the default gulp, a sub-band search starts at the shortest
+  gulp the dispersion delay allows, which keeps a depth-4 Parkes UWL search
+  to 14.9 GB of device memory.
 - On a GPU, every RFI strategy now runs on the device, on every input
   sample type including float32: each block is copied to the device once
   and never comes back to the host. Device RFI masks and flags the same
@@ -41,6 +50,11 @@ the library API.
 
 ### Fixed
 
+- Sub-band rows of one pulse are merged when the engine reports them in
+  different gulps. A narrow sub-band times a pulse at its own lowest
+  frequency, up to one dispersion delay before the full band, and was
+  written as a separate row, such as a 95σ row 2.3 s before a UWL FRB.
+  Rows that a later detection could join are held until it cannot.
 - Broad-band excision with `--rfi-broad-boxcar-max` above 1 normalises each
   boxcar width by its own measured noise. It assumed white noise, and on
   Parkes UWL data at width 64 it replaced about a third of every gulp,

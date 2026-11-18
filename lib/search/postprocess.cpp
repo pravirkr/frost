@@ -3,6 +3,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -57,12 +58,18 @@ public:
             throw std::invalid_argument(
                 "Invalid candidate post-processing layout");
         }
+        if (holds_for_dedup() && !is_positive_finite(layout.f_bottom_mhz)) {
+            throw std::invalid_argument(
+                "Sub-band post-processing needs the band's bottom edge");
+        }
         const auto total = combined_limit(cfg);
         m_incoming.reserve(cfg.max_candidates);
         m_work.reserve(total);
         m_ready.reserve(total);
         m_pending.reserve(pending_limit(cfg));
         m_next_pending.reserve(pending_limit(cfg));
+        if (holds_for_dedup())
+            m_held.reserve(pending_limit(cfg));
     }
     CandidatePostprocessResult execute(dmt::CandidateResultView result,
                                        SizeType samples_read,
@@ -167,24 +174,94 @@ public:
         }
         m_pending.swap(m_next_pending);
         if (m_cfg.cluster) {
-            const auto start   = Clock::now();
-            const auto deduped = m_dedup.execute(
-                m_ready, tolerances(), static_cast<float>(m_layout.tsamp));
-            m_ready.assign(deduped.begin(), deduped.end());
+            const auto start = Clock::now();
+            dedup(final, candidate_frontier);
             dedup_s = seconds_since(start);
         }
         return {.candidates         = m_ready,
                 .cluster_s          = cluster_s,
                 .dedup_s            = dedup_s,
-                .pending_candidates = m_pending.size()};
+                .pending_candidates = m_pending.size() + m_held.size()};
     }
     SizeType memory_usage() const noexcept {
         return (m_incoming.capacity() + m_work.capacity() + m_ready.capacity() +
-                m_pending.capacity() + m_next_pending.capacity()) *
+                m_pending.capacity() + m_next_pending.capacity() +
+                m_held.capacity()) *
                sizeof(Giant);
     }
 
 private:
+    bool holds_for_dedup() const noexcept {
+        return m_cfg.cluster && m_cfg.subband_levels > 0;
+    }
+
+    // Latest sample at which a row still meeting `g` could be reported:
+    // a wider band times the same pulse later, by the delay between the
+    // bottom edges at any DM the dedup gate accepts, plus the time window.
+    double dedup_horizon(const Giant& g) const noexcept {
+        const auto tsamp = static_cast<float>(m_layout.tsamp);
+        const double smear =
+            m_cfg.cand_sep_dm_smear > 0.0 ? m_cfg.cand_sep_dm_smear : 1.0;
+        const double widest = static_cast<double>(m_cfg.boxcar_max);
+        const double dm_max = static_cast<double>(g.dm) +
+                              (smear * std::max(2.0, widest) *
+                               subband_dm_step(g.f_low, g.f_high, tsamp));
+        const double shift  = subband_time_shift_samples(
+            static_cast<float>(dm_max),
+            static_cast<float>(m_layout.f_bottom_mhz), g.f_low, tsamp);
+        return static_cast<double>(g.samp_idx) + std::max(shift, 0.0) +
+               (static_cast<double>(m_cfg.cand_sep_time) * widest) + 1.0;
+    }
+
+    // Sub-band dedup of the rows pass 1 finalised. Narrow sub-bands are
+    // timed at their own bottom edge, so the wide row of the same pulse
+    // can arrive in a later call. Groups that a later row could still
+    // join are carried, member by member, and deduplicated again then.
+    void dedup(bool final, SizeType candidate_frontier) {
+        const auto tol   = tolerances();
+        const auto tsamp = static_cast<float>(m_layout.tsamp);
+        if (!m_held.empty()) {
+            m_ready.insert(m_ready.begin(), m_held.begin(), m_held.end());
+            m_held.clear();
+        }
+        if (final || !holds_for_dedup()) {
+            const auto deduped = m_dedup.execute(m_ready, tol, tsamp);
+            m_ready.assign(deduped.begin(), deduped.end());
+            return;
+        }
+        // Later rows peak at or after the frontier; rows of groups pass 1
+        // still holds can be reported earlier, at their members' peaks.
+        auto bound = static_cast<double>(candidate_frontier);
+        for (const auto& g : m_pending)
+            bound = std::min(bound, static_cast<double>(g.samp_idx));
+        const auto labels = m_dedup.groups(m_ready, tol, tsamp);
+        std::vector<uint8_t> open(m_ready.size(), 0);
+        for (SizeType i = 0; i < m_ready.size(); ++i) {
+            if (dedup_horizon(m_ready[i]) >= bound)
+                open[labels[i]] = 1;
+        }
+        // Compact released rows to the front of m_ready, in order.
+        std::vector<SizeType> released_labels;
+        SizeType kept = 0;
+        for (SizeType i = 0; i < m_ready.size(); ++i) {
+            if (open[labels[i]] != 0) {
+                if (m_held.size() + m_pending.size() >= pending_limit(m_cfg)) {
+                    throw std::runtime_error(
+                        "Pending candidate capacity exceeded; increase "
+                        "max_pending_candidates or reduce candidate "
+                        "production");
+                }
+                m_held.push_back(m_ready[i]);
+            } else {
+                m_ready[kept++] = m_ready[i];
+                released_labels.push_back(labels[i]);
+            }
+        }
+        const auto deduped = SubbandDedupPlan::merge(
+            std::span<const Giant>(m_ready.data(), kept), released_labels);
+        m_ready.assign(deduped.begin(), deduped.end());
+    }
+
     void reduce_plane(SizeType watermark, bool final) {
         auto tol          = tolerances();
         tol.snr_floor     = 0;
@@ -256,7 +333,8 @@ private:
     ClusterLabelPlan m_wings{ClusterMode::kSeeded};
     MergeCandidatesPlan m_merge;
     SubbandDedupPlan m_dedup;
-    std::vector<Giant> m_incoming, m_work, m_ready, m_pending, m_next_pending;
+    std::vector<Giant> m_incoming, m_work, m_ready, m_pending, m_next_pending,
+        m_held;
 };
 CandidatePostprocessPlan::CandidatePostprocessPlan(
     const config::SearchConfig& cfg, CandidatePostprocessLayout layout)

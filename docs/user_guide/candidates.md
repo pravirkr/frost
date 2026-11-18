@@ -44,6 +44,13 @@ them. `--max-pending-candidates` bounds how many detections are held
 (default 0, meaning the same as `--max-candidates`); exceeding it stops the
 run with an error rather than dropping candidates.
 
+Sub-band rows wait longer. A narrow sub-band times a pulse at its own
+lowest frequency, up to one dispersion delay before the full band does,
+so the full-band row of the same pulse can come a gulp later. In a
+sub-band search, rows are held until no wider band can still report a
+match, so narrow-band candidates are written up to that delay later.
+These held rows count towards `--max-pending-candidates`.
+
 ## Output files
 
 By default frost writes all candidates of a run to

@@ -4,6 +4,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <dmt/algorithms/fdmt_boxcar.hpp>
 #include <dmt/common/dm_grids.hpp>
 
@@ -32,16 +33,23 @@ DedispPlanConfig make_config() {
 TEST_CASE("FDMT search depth includes staggered bands in the plan",
           "[dedisp][subband]") {
     auto cfg         = make_config();
+    cfg.nchans       = 64; // six tree levels: depths up to 5
     cfg.block_nsamps = 1024;
-    for (const auto depth : {0U, 1U, 2U}) {
+    for (const auto depth : {0U, 1U, 2U, 3U, 4U}) {
         cfg.subband_depth = depth;
         auto plan         = frost::dedisp::make_dmt_fdmt_plan(cfg);
         CHECK(plan.get_subband_depth() == depth);
         dmt::BoxcarConfig search;
         search.max_boxcar = 16;
         const dmt::algorithms::FDMTBoxcar engine(std::move(plan), search);
-        const auto& planes         = engine.get_search_plans();
-        const std::size_t expected = depth == 0 ? 1 : depth == 1 ? 4 : 11;
+        const auto& planes = engine.get_search_plans();
+        // Depth k adds 2^k tree bands and 2^k - 1 staggered ones.
+        std::size_t expected  = 0;
+        std::size_t staggered = 0;
+        for (unsigned k = 0; k <= depth; ++k) {
+            expected += (std::size_t{2} << k) - 1;
+            staggered += (std::size_t{1} << k) - 1;
+        }
         CHECK(planes.size() == expected);
         std::size_t overlapping = 0;
         for (const auto& plane : planes) {
@@ -51,8 +59,13 @@ TEST_CASE("FDMT search depth includes staggered bands in the plan",
                 CHECK(plane.chan_end < cfg.nchans);
             }
         }
-        CHECK(overlapping == (depth == 0 ? 0 : depth == 1 ? 1 : 4));
+        CHECK(overlapping == staggered);
     }
+    // Sub-bands stop one level short of single channels.
+    cfg.subband_depth = 6;
+    CHECK_THROWS_WITH(frost::dedisp::make_dmt_fdmt_plan(cfg),
+                      Catch::Matchers::ContainsSubstring(
+                          "too deep for 64 channels: at most 5"));
 }
 
 TEST_CASE("generate_dm_list spans [dm_min, dm_max] with increasing trials",

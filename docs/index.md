@@ -59,7 +59,8 @@ sub-band, and writes one row per candidate to `out/candidates.cand`.
 
 - Streaming FDMT (Zackay & Ofek 2017) through [dmt](https://github.com/pravirkr/dmt).
 - Boxcar or trapezoid matched filters with an exact noise model.
-- The full band, or also its halves and quarters, for band-limited bursts.
+- The full band, or also its halves, quarters and finer sub-bands, for
+  band-limited bursts.
 :::
 
 :::{grid-item-card} Candidates

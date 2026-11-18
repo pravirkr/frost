@@ -311,12 +311,17 @@ TEST_CASE("PipelineConfig::from_toml parses the FDMT device", "[config]") {
     std::remove(path.c_str());
 }
 
-TEST_CASE("PipelineConfig::from_toml rejects subband_levels above 2",
+TEST_CASE("PipelineConfig::from_toml accepts deep sub-band searches",
           "[config]") {
     const std::string path = "config_test_bad_subband.toml";
     {
         std::ofstream out(path);
-        out << "[search]\nsubband_levels = 3\n";
+        out << "[search]\nsubband_levels = 4\n";
+    }
+    CHECK(PipelineConfig::from_toml(path).search.subband_levels == 4);
+    {
+        std::ofstream out(path);
+        out << "[search]\nsubband_levels = 17\n";
     }
     CHECK_THROWS_AS(PipelineConfig::from_toml(path), std::invalid_argument);
     std::remove(path.c_str());

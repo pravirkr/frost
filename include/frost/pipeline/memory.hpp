@@ -67,6 +67,10 @@ struct MemoryCheck {
     SizeType gulp_used      = 0;
     bool lowered            = false;
     bool device_memory      = false;
+    // A default gulp of a sub-band search starts at its floor (max_delay +
+    // boxcar_max, rounded up to 1024): frost's buffers grow with the gulp
+    // and dmt streams the blocks, so a longer gulp only buys a little speed.
+    bool subband_floor = false;
 };
 
 /**
@@ -96,6 +100,11 @@ MemoryCheck check_host_memory(config::PipelineConfig& cfg,
  * only host memory of a GPU run does not fit, a default gulp is lowered as
  * far as its floor; otherwise `host_exceeded` is set and nothing throws. Plan
  * metadata is constructed, but no FDMT engine/workspace is allocated. */
+/** The smallest gulp `cfg` accepts: the plan's max_delay (with the
+ * coherent causal delay) plus boxcar_max, rounded up to 1024 samples. */
+SizeType floor_gulp(const config::PipelineConfig& cfg,
+                    const psrio::BlockSource& source);
+
 MemoryCheck check_memory(config::PipelineConfig& cfg,
                          const psrio::BlockSource& source,
                          bool gulp_is_default,

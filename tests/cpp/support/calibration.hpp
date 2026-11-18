@@ -403,7 +403,8 @@ inline RecoveryRun run_recovery(
     dmt::algorithms::FDMTBoxcar engine(fdmt_plan, search);
     RFICleaner cleaner(scenario.config, layout(), 2.0F);
     frost::search::CandidatePostprocessPlan postprocess(
-        cfg, {kChannels, kTsamp, kChannelStep});
+        cfg, {kChannels, kTsamp, kChannelStep,
+              kFirstFrequency - (kChannelStep / 2)});
     std::vector<Recovery> recovered(std::size(kPulses));
     SizeType raw_count = 0, final_count = 0, masked = 0, broad = 0;
     auto consume = [&](dmt::CandidateResultView found, SizeType end,

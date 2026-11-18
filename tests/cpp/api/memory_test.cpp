@@ -435,3 +435,68 @@ TEST_CASE("a GPU run is also checked against host memory", "[memory]") {
 
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("sub-band searches size the global capacity to every plane",
+          "[memory][subband]") {
+    using frost::pipeline::search_call_capacity;
+    using frost::pipeline::subband_plane_count;
+    CHECK(subband_plane_count(0) == 1);
+    CHECK(subband_plane_count(1) == 4);
+    CHECK(subband_plane_count(2) == 11);
+    CHECK(subband_plane_count(3) == 26);
+    CHECK(subband_plane_count(4) == 57);
+
+    frost::config::SearchConfig search; // keep_brightest, 16 per DM
+    REQUIRE(search.overflow_policy == dmt::OverflowPolicy::kKeepBrightest);
+    const SizeType rows = 60'000; // DM rows over every plane
+    // Full band: the configured capacity.
+    CHECK(search_call_capacity(search, rows) == search.max_candidates);
+    // Sub-bands: every plane may keep 16 per DM row.
+    search.subband_levels = 4;
+    CHECK(search_call_capacity(search, rows) == rows * 16);
+    // Never below an explicit, larger capacity.
+    search.max_candidates = 10'000'000;
+    CHECK(search_call_capacity(search, rows) == 10'000'000);
+    // drop_new has no per-DM bound to size from.
+    search.max_candidates  = 131'072;
+    search.overflow_policy = dmt::OverflowPolicy::kDropNew;
+    CHECK(search_call_capacity(search, rows) == 131'072);
+}
+
+TEST_CASE("a default gulp of a sub-band search starts at its floor",
+          "[memory][subband]") {
+    const auto dir = frost::test::unique_temp_dir("subband_floor");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 256;
+    spec.nsamps = 4096;
+    PipelineConfig cfg; // default gulp 262144
+    cfg.input.files           = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.dm_max         = 200.0F;
+    cfg.search.subband_levels = 4;
+    auto source               = frost::pipeline::open_input(cfg.input);
+    const SizeType floor      = frost::pipeline::floor_gulp(cfg, source);
+    REQUIRE(floor < cfg.nsamps_gulp);
+    CHECK(floor % 1024 == 0);
+
+    auto chosen      = cfg;
+    const auto check = frost::pipeline::check_memory(chosen, source, true,
+                                                     1024 * kGiB, 1024 * kGiB);
+    CHECK(check.subband_floor);
+    CHECK_FALSE(check.lowered);
+    CHECK(chosen.nsamps_gulp == floor);
+
+    // An explicit gulp is kept, and a full-band search keeps the default.
+    auto explicit_gulp = cfg;
+    CHECK_FALSE(frost::pipeline::check_memory(explicit_gulp, source, false,
+                                              1024 * kGiB, 1024 * kGiB)
+                    .subband_floor);
+    CHECK(explicit_gulp.nsamps_gulp == cfg.nsamps_gulp);
+    auto full_band                  = cfg;
+    full_band.search.subband_levels = 0;
+    CHECK_FALSE(frost::pipeline::check_memory(full_band, source, true,
+                                              1024 * kGiB, 1024 * kGiB)
+                    .subband_floor);
+    CHECK(full_band.nsamps_gulp == cfg.nsamps_gulp);
+    std::filesystem::remove_all(dir);
+}

@@ -8,8 +8,10 @@ deliberate decision recorded here in the same change.
 - dmt's `FDMTBoxcar` does streaming FDMT (Zackay & Ofek 2017), analytical
   matched filtering and peak finding. Candidates keep dmt's absolute sample
   indices.
-- `--subband-levels 0|1|2` searches 1, 4 or 11 planes: the full band, then
-  the halves and quarters with staggered bands across their boundaries.
+- `--subband-levels d` searches every depth up to `d`, each halving the
+  bands of the one before, with staggered bands across their boundaries
+  (1, 4, 11, 26, 57 planes for d = 0..4). Any depth dmt's plan allows is
+  accepted (one short of the FDMT tree's depth).
   Non-power-of-two channel counts split top-down into balanced halves.
 - One user-provided `--detect-thresh` applies to every plane at every depth.
 - Peaks are reduced per excursion per width (`per_width`) by default.
@@ -58,6 +60,10 @@ deliberate decision recorded here in the same change.
   order, `#` comments allowed, any other token or a channel-count mismatch
   is an error. They merge into `zap_chans` and are mirrored under `--fswap`.
 - Non-finite input is rejected, never repaired.
+- Search-mode PSRFITS is decoded to Stokes I and requantised to 8 bits by
+  default, for real-time and offline searches alike: it keeps a quarter of
+  the float32 input memory and I/O, worth the few percent of S/N the second
+  quantisation costs. `--psrfits-nbits 32` stays available.
 
 ## Candidates
 
@@ -72,6 +78,16 @@ deliberate decision recorded here in the same change.
 - Sub-band association is transitive by default (`--subband-dedup
   seeded` is selectable). The written row keeps the widest band's
   coordinates and appends the strongest member's.
+- Sub-band rows are deduplicated across gulps: a row is held, with its
+  dedup group, until the engine frontier passes its time plus the delay
+  from its band's bottom edge to the searched band's at the largest DM the
+  dedup gate accepts. Narrow-band candidates are written up to one
+  dispersion delay late; one pulse is never split into rows by a gulp
+  boundary.
+- A sub-band search sizes `max_candidates` to the per-trial stores of
+  every DM row each plane searches (from the plan) under `keep_brightest`, and with the default gulp starts at the
+  shortest gulp the dispersion delay allows: device memory grows with the
+  plane count, and a longer gulp gains little speed there.
 - `.cand` files have 23 tab-separated columns; the first nine follow the
   common single-pulse layout.
 

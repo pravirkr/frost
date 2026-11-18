@@ -118,9 +118,12 @@ struct SearchConfig {
     // extents along the DM curve (widest channel extent). false: write
     // every detection, with neither pass.
     bool cluster = true;
-    // Depth 0 is full band only; higher depths include tree and staggered
-    // bands across their boundaries (depth 1: 4 planes; depth 2: 11).
-    SizeType subband_levels = 0;
+    // Depth 0 is full band only; depth d also searches every depth up to d,
+    // each with 2^k tree bands and the 2^k - 1 staggered bands across their
+    // boundaries (depth 1: 4 planes; 2: 11; 3: 26; 4: 57). The deepest
+    // allowed depth depends on the channel count (checked with the plan).
+    SizeType subband_levels                     = 0;
+    static constexpr SizeType kMaxSubbandLevels = 16;
     // How the sub-band dedup groups matches ("transitive" or "seeded"; see
     // `search::SubbandDedupMode`).
     search::SubbandDedupMode subband_dedup =

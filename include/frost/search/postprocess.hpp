@@ -13,6 +13,11 @@ struct CandidatePostprocessLayout {
     SizeType nchans       = 0;
     double tsamp          = 0.0;
     double frequency_step = 0.0;
+    // Bottom edge (MHz) of the searched band. Sub-band candidates are
+    // timed at their own bottom edge, so a narrow row can match a wider
+    // row the engine reports up to this band's delay later; sub-band
+    // dedup holds rows until then. Required when subband_levels > 0.
+    double f_bottom_mhz = 0.0;
 };
 
 /** Plan-owned output, valid until the next execute(). All members of recent

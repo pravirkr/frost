@@ -7,9 +7,9 @@ Open issues and planned work for frost. Settled choices are in
 
 ### Sub-band trials factor from pure noise
 
-`--subband-levels` 1 and 2 search 4 and 11 planes at one `--detect-thresh`.
+`--subband-levels` 1, 2 and 4 search 4, 11 and 57 planes at one `--detect-thresh`.
 Run signal-free observations (the controlled blank controls first, then real
-off-source data) at depths 0, 1 and 2, and measure raw and final candidate
+off-source data) at depths 0 to 4, and measure raw and final candidate
 rates per plane and in total as a function of threshold. Use the result to
 choose between a documented single threshold, per-depth thresholds that hold
 the total false-alarm rate, or a trials-corrected significance column.
@@ -32,6 +32,13 @@ the total false-alarm rate, or a trials-corrected significance column.
 - **Pre-flight memory estimate** for dmt's per-call mask noise tables,
   which `FDMTBoxcar::estimate_memory()` leaves out and dmt charges at the
   first masked gulp.
+- **Post-processing estimate for sub-band searches.** The estimate charges
+  about 1.8 KB per `max_candidates` + `max_pending_candidates` slot, and a
+  depth-4 search raises `max_candidates` to 2.94M on Parkes UWL: 10.4 GB
+  estimated, against 2.3 GB peak host memory measured (527k raw rows in
+  the busiest call, 69k pending). The pending limit follows the raised
+  `max_candidates` and is the largest term; a separate default needs
+  measurements on longer, RFI-heavy data, since overflow is an error.
 - Pending candidates can grow for as long as an excursion stays open;
   `max_pending_candidates` still fails explicitly. Decide whether long
   excursions need a splitting policy.

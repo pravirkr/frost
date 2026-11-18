@@ -93,6 +93,12 @@ band is summed. `--subband-levels` also searches parts of the band:
 | `0` (default) | the full band | 1 |
 | `1` | the full band, both halves, and the half straddling the middle | 4 |
 | `2` | also the four quarters and the three quarters straddling their boundaries | 11 |
+| `3` | also the eighths and the seven eighths straddling their boundaries | 26 |
+| `4` | also the sixteenths and the fifteen straddling their boundaries | 57 |
+
+Each further level `d` adds `2^d` bands and the `2^d - 1` bands straddling
+their boundaries. The deepest level is one short of the FDMT tree's depth:
+12 for 6656 channels, 9 for 1024; frost says so if a level is too deep.
 
 All planes use the same `--detect-thresh`. Searching more planes also means
 more trials, and so more false detections from noise at a given threshold;
@@ -126,6 +132,11 @@ Two limits bound the memory used for detections:
 
 - `--max-candidates` (default 131072) per engine call, over all planes;
 - `--max-cands-per-dm` (default 16) per plane and DM trial.
+
+With `keep_brightest` (below) and `--subband-levels` above 0, frost raises
+`--max-candidates` to the DM rows searched over all planes (narrow
+sub-bands search fewer) times `--max-cands-per-dm`, and logs it, so the call-wide limit does not drop
+detections the per-trial stores kept. A larger value you set is kept.
 
 When a gulp produces more, the extra detections are dropped and frost warns
 once with the counts. `--overflow-policy` chooses which survive:

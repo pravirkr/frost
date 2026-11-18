@@ -116,7 +116,7 @@ See [RFI excision](../user_guide/rfi.md).
 | `--trapezoid`, `--no-trapezoid` | off | `search.use_trapezoid` | Use trapezoids (half-weight edges) for widths of 3 and more. |
 | `--detect-thresh SNR` | `6.0` | `search.detect_thresh` | Detection threshold, S/N. |
 | `--peak-mode MODE` | `per_width` | `search.peak_mode` | Peaks per above-threshold run: `per_width`, `across_widths` or `all`. |
-| `--subband-levels N` | `0` | `search.subband_levels` | `0` full band; `1` also the halves (4 planes); `2` also the quarters (11 planes). |
+| `--subband-levels N` | `0` | `search.subband_levels` | `0` full band; `1` also the halves (4 planes); `2` also the quarters (11 planes); each further level halves the bands again (3: 26 planes, 4: 57). |
 | `--max-candidates N` | `131072` | `search.max_candidates` | Detections kept per engine call. |
 | `--max-cands-per-dm N` | `16` | `search.max_cands_per_dm` | Detections kept per plane and DM trial. |
 | `--overflow-policy P` | `keep_brightest` | `search.overflow_policy` | Detections kept when a capacity is reached: `drop_new` (the first ones, unspecified which) or `keep_brightest` (the brightest per plane and DM trial, then per call; needs `--max-cands-per-dm` of at most 1024). |

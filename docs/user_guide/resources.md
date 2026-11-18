@@ -13,6 +13,10 @@ what is available:
   gulp until it does and logs a warning with both sizes.
 - A gulp you set with `--nsamps-gulp` is never shortened: if it does not
   fit, frost stops with an error before allocating anything.
+- A sub-band search (`--subband-levels` above 0) with the default gulp
+  starts at the shortest gulp allowed (below), and logs it. Its memory
+  grows with the number of planes, and a longer gulp is only slightly
+  faster. Set `--nsamps-gulp` for a longer one.
 
 The gulp is always kept longer than the largest dispersion delay plus the
 widest filter. `-v` logs the estimate by component (input, RFI, FDMT and

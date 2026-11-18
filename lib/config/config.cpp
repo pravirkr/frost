@@ -515,9 +515,10 @@ PipelineConfig parse_config(const toml::table& tbl) {
         cfg.search.cluster = s->get("cluster", cfg.search.cluster);
         cfg.search.subband_levels =
             s->size("subband_levels", cfg.search.subband_levels);
-        if (cfg.search.subband_levels > 2) {
+        if (cfg.search.subband_levels > SearchConfig::kMaxSubbandLevels) {
             throw std::invalid_argument(
-                "[search].subband_levels must be 0, 1 or 2");
+                "[search].subband_levels must be at most " +
+                std::to_string(SearchConfig::kMaxSubbandLevels));
         }
         if (const auto mode = s->str("subband_dedup")) {
             cfg.search.subband_dedup = parse_subband_dedup(*mode);
@@ -772,8 +773,10 @@ void PipelineConfig::validate() const {
     if (!is_finite(search.max_giant_rate)) {
         throw std::invalid_argument("max_giant_rate must be finite");
     }
-    if (search.subband_levels > 2) {
-        throw std::invalid_argument("subband_levels must be 0, 1 or 2");
+    if (search.subband_levels > SearchConfig::kMaxSubbandLevels) {
+        throw std::invalid_argument(
+            "subband_levels must be at most " +
+            std::to_string(SearchConfig::kMaxSubbandLevels));
     }
     if (nsamps_gulp == 0 || nsamps_gulp > kMaxGulp) {
         throw std::invalid_argument("nsamps_gulp must be in [1, " +

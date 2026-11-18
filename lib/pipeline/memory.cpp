@@ -56,6 +56,17 @@ SizeType saturating_add(SizeType a, SizeType b) {
                : a + b;
 }
 
+// The smallest gulp the Pipeline accepts (it must exceed max_delay +
+// boxcar_max), rounded up to kGulpRounding.
+SizeType round_floor_gulp(SizeType delay, SizeType boxcar_max) {
+    const SizeType needed =
+        saturating_add(saturating_add(delay, boxcar_max), 1);
+    return std::max<SizeType>(
+        saturating_mul((needed + kGulpRounding - 1) / kGulpRounding,
+                       kGulpRounding),
+        kGulpRounding);
+}
+
 namespace fs = std::filesystem;
 
 constexpr SizeType kNoLimit = std::numeric_limits<SizeType>::max();
@@ -644,6 +655,13 @@ private:
 
 } // namespace
 
+SizeType floor_gulp(const config::PipelineConfig& cfg,
+                    const psrio::BlockSource& source) {
+    const auto fdmt =
+        dedisp::make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
+    return round_floor_gulp(engine::plan_lag(fdmt), cfg.search.boxcar_max);
+}
+
 MemoryCheck check_memory(config::PipelineConfig& cfg,
                          const psrio::BlockSource& source,
                          bool gulp_is_default,
@@ -651,8 +669,15 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
                          SizeType available_host_bytes) {
     MemoryCheck out;
     cfg.validate();
-    out.device_memory   = cfg.dedisp.device != dmt::Backend::kCPU;
-    out.gulp_requested  = cfg.nsamps_gulp;
+    out.device_memory  = cfg.dedisp.device != dmt::Backend::kCPU;
+    out.gulp_requested = cfg.nsamps_gulp;
+    if (gulp_is_default && cfg.search.subband_levels > 0) {
+        const SizeType floor = floor_gulp(cfg, source);
+        if (floor < cfg.nsamps_gulp) {
+            cfg.nsamps_gulp   = floor;
+            out.subband_floor = true;
+        }
+    }
     out.gulp_used       = cfg.nsamps_gulp;
     out.available_bytes = pool_bytes(cfg, available_bytes);
     if (out.device_memory) {
@@ -694,14 +719,9 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
     // refuses anything smaller), so never lower it below that.
     const auto fdmt =
         dedisp::make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
-    const SizeType ndm   = fdmt.get_dm_grid_final().size();
-    const SizeType delay = engine::plan_lag(fdmt);
-    const SizeType needed =
-        saturating_add(saturating_add(delay, cfg.search.boxcar_max), 1);
-    const SizeType floor_gulp = std::max<SizeType>(
-        saturating_mul((needed + kGulpRounding - 1) / kGulpRounding,
-                       kGulpRounding),
-        kGulpRounding);
+    const SizeType ndm      = fdmt.get_dm_grid_final().size();
+    const SizeType delay    = engine::plan_lag(fdmt);
+    const SizeType min_gulp = round_floor_gulp(delay, cfg.search.boxcar_max);
     const std::string pool_name = out.device_memory ? "device" : "host";
     const std::string what =
         "estimated " + pool_name + " memory " +
@@ -715,10 +735,10 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
     // FDMTBoxcar's own memory barely depends on the gulp, frost's grows in
     // proportion to it: plan the floor once, solve for the gulp that fills
     // each pool, then confirm (shortening by 10% while it does not fit).
-    const auto at_floor = planner.plan(floor_gulp);
+    const auto at_floor = planner.plan(min_gulp);
     if (out.available_bytes != 0 && !at_floor.fits) {
         throw std::runtime_error(
-            what + "; not even nsamps_gulp " + std::to_string(floor_gulp) +
+            what + "; not even nsamps_gulp " + std::to_string(min_gulp) +
             " (about max_delay " + std::to_string(delay) + " + boxcar_max " +
             std::to_string(cfg.search.boxcar_max) +
             ") fits. Reduce dm_max, use fewer channels, or use a larger "
@@ -726,7 +746,7 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
     }
     const auto solve = [&](const MemoryEstimate& e, SizeType room) {
         if (room <= e.fixed_bytes || e.per_sample_bytes == 0)
-            return floor_gulp;
+            return min_gulp;
         return (room - e.fixed_bytes) / e.per_sample_bytes;
     };
     SizeType guess = cfg.nsamps_gulp;
@@ -736,7 +756,7 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
         out.device_memory && out.host_available_bytes != 0 && gulp_is_default;
     if (host_limited)
         guess = std::min(guess, solve(at_floor.host, host_room));
-    guess = std::max(floor_gulp, (guess / kGulpRounding) * kGulpRounding);
+    guess = std::max(min_gulp, (guess / kGulpRounding) * kGulpRounding);
 
     if (!gulp_is_default) {
         throw std::runtime_error(what +
@@ -745,8 +765,8 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
                                  std::to_string(guess) + " (or reduce dm_max)");
     }
     GulpPlan chosen = at_floor;
-    SizeType used   = floor_gulp;
-    for (int attempt = 0; attempt < 6 && guess > floor_gulp; ++attempt) {
+    SizeType used   = min_gulp;
+    for (int attempt = 0; attempt < 6 && guess > min_gulp; ++attempt) {
         auto trial = planner.plan(guess);
         if ((out.available_bytes == 0 || trial.fits) &&
             (!host_limited || host_ok(trial))) {
@@ -754,8 +774,8 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
             used   = guess;
             break;
         }
-        guess = std::max(floor_gulp, ((guess - (guess / 10)) / kGulpRounding) *
-                                         kGulpRounding);
+        guess = std::max(min_gulp, ((guess - (guess / 10)) / kGulpRounding) *
+                                       kGulpRounding);
     }
     // The device fits at the floor; host memory may still not.
     out.host_exceeded = !host_ok(chosen);
