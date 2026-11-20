@@ -217,6 +217,12 @@ HostOwned host_owned(const config::PipelineConfig& cfg,
     out.input_bytes =
         saturating_mul(saturating_mul(cfg.async_io ? 2 : 1, bytes_per_sample),
                        cfg.nsamps_gulp);
+    // --waterfall-nbits 8: the codes FDMTBoxcar reads, next to the float.
+    if (cfg.search.waterfall_nbits == 8) {
+        out.per_sample  = saturating_add(out.per_sample, nchans);
+        out.input_bytes = saturating_add(
+            out.input_bytes, saturating_mul(nchans, cfg.nsamps_gulp));
+    }
     const SizeType float_and_rows = saturating_mul(
         saturating_add(saturating_mul(2 * sizeof(float), nchans), 128),
         cfg.nsamps_gulp);
@@ -262,17 +268,25 @@ DeviceOwned device_owned(const config::PipelineConfig& cfg,
                          SizeType gulp) {
     DeviceOwned out;
     const auto nchans = static_cast<SizeType>(source.nchans());
+    // With --waterfall-nbits 8 the device cleans the block into codes chunk
+    // by chunk (below), unless a transform needs the whole float block.
+    const bool codes = cfg.search.waterfall_nbits == 8;
+    const auto chunk =
+        device::codes_chunk(cfg.rfi, cfg.baseline_length, source.tsamp());
+    const bool chunked = codes && chunk.chunk > 0;
     // Per sample: the raw row, the series of the row scan (zero-DM
     // detector, kept band mean, spread, Kadane-spectrum spans, time flags)
-    // and, with polynomial zero-DM, one double coefficient per term.
+    // and, with polynomial zero-DM, one double coefficient per term (for
+    // one chunk at a time when chunked).
     const SizeType poly_per_sample =
         cfg.rfi.zero_dm == prepare::rfi::ZeroDMMode::kPoly
             ? (cfg.rfi.zero_dm_degree + 1) * sizeof(double)
             : 0;
-    const SizeType rfi_per_sample =
-        saturating_add(source.bytes_per_sample(), 48 + poly_per_sample);
-    out.per_sample =
-        saturating_add(saturating_mul(sizeof(float), nchans), rfi_per_sample);
+    const SizeType poly_fixed =
+        chunked ? saturating_mul(poly_per_sample, std::min(gulp, chunk.chunk))
+                : 0;
+    const SizeType rfi_per_sample = saturating_add(
+        source.bytes_per_sample(), 48 + (chunked ? 0 : poly_per_sample));
     // Three sampled-bandpass work arrays.
     const auto window = std::max<SizeType>(
         5, static_cast<SizeType>(std::min(
@@ -291,9 +305,22 @@ DeviceOwned device_owned(const config::PipelineConfig& cfg,
         saturating_add(
             saturating_mul(nchans, 3 * 3125 * sizeof(float) + 64),
             saturating_mul(saturating_mul(windows, nchans), per_cell)),
-        device_rfi_chunk_bytes(cfg, nchans, gulp));
-    out.input_bytes =
-        saturating_mul(saturating_mul(sizeof(float), nchans), gulp);
+        saturating_add(device_rfi_chunk_bytes(cfg, nchans, gulp), poly_fixed));
+    // The waterfall FDMTBoxcar reads: float, or with --waterfall-nbits 8
+    // the codes, cleaned chunk by chunk through a float scratch of one chunk
+    // and its halo. Zero-DM subtract, zdot and equalise clean the whole
+    // float block first and keep it beside the codes.
+    const SizeType cell =
+        codes ? (chunked ? 1 : sizeof(float) + 1) : sizeof(float);
+    const SizeType scratch =
+        chunked ? saturating_mul(saturating_mul(nchans, sizeof(float)),
+                                 std::min(gulp, saturating_add(chunk.chunk,
+                                                               2 * chunk.halo)))
+                : 0;
+    out.per_sample =
+        saturating_add(saturating_mul(cell, nchans), rfi_per_sample);
+    out.input_bytes = saturating_add(
+        saturating_mul(saturating_mul(cell, nchans), gulp), scratch);
     out.rfi_bytes =
         saturating_add(out.rfi_tables, saturating_mul(rfi_per_sample, gulp));
     return out;
@@ -318,8 +345,8 @@ MemoryEstimate gpu_host_estimate(const config::PipelineConfig& cfg,
         saturating_add(saturating_mul(gulp, 16),
                        device_rfi_chunk_bytes(
                            cfg, static_cast<SizeType>(source.nchans()), gulp));
-    // dmt's host bytes (plan copies, result storage), plan tables and the
-    // drain block, from the caller.
+    // dmt's host bytes (plan copies, result storage) and plan tables, from
+    // the caller.
     est.fdmt_bytes = engine_bytes;
     est.postprocess_bytes =
         search::CandidatePostprocessPlan::estimate_memory(cfg.search);
@@ -467,6 +494,9 @@ struct GulpPlan {
     std::string why; // why it does not fit, when it does not
     MemoryEstimate estimate;
     MemoryEstimate host; // GPU runs: host memory of the run
+    std::string search_path;
+    SizeType search_chunk   = 0;
+    SizeType search_latency = 0;
 };
 
 // Sizes gulps for one configuration and input. Each plan() builds an FDMT
@@ -511,24 +541,12 @@ public:
         return saturating_add(bytes, bytes / 10);
     }
 
-    // At end of input, a sub-band search on dmt's skewed path pushes zero
-    // blocks through FDMTBoxcar's host-memory execute(): one float gulp of
-    // zeros on the host and, on a GPU, the device staging block it is
-    // copied into. Counted for every sub-band search, since the path is
-    // dmt's choice.
-    [[nodiscard]] SizeType drain_block(SizeType gulp) const {
-        return m_cfg.search.subband_levels == 0
-                   ? 0
-                   : saturating_mul(saturating_mul(sizeof(float), m_nchans),
-                                    gulp);
-    }
-
     // max_memory_bytes for FDMTBoxcar at `gulp`; 0 when frost's own
     // buffers leave nothing.
     [[nodiscard]] SizeType dmt_budget(SizeType gulp) const {
         if (m_pool == 0)
             return dmt::algorithms::kFDMTDefaultMaxMemory; // unknown
-        const SizeType taken = saturating_add(owned(gulp), drain_block(gulp));
+        const SizeType taken = owned(gulp);
         return m_room > taken ? m_room - taken : 0;
     }
 
@@ -540,14 +558,10 @@ public:
         if (room == 0) {
             out.why = std::string("frost's own ") +
                       (m_device ? "device" : "host") + " buffers need about " +
-                      gib(owned(gulp)) +
-                      (drain_block(gulp) != 0
-                           ? " and FDMTBoxcar's end-of-input drain block " +
-                                 gib(drain_block(gulp))
-                           : std::string()) +
-                      " at nsamps_gulp " + std::to_string(gulp) +
-                      ", leaving nothing of the " + gib(m_room) +
-                      " available (90% of " + gib(m_pool) + ") for FDMTBoxcar";
+                      gib(owned(gulp)) + " at nsamps_gulp " +
+                      std::to_string(gulp) + ", leaving nothing of the " +
+                      gib(m_room) + " available (90% of " + gib(m_pool) +
+                      ") for FDMTBoxcar";
             finish(out, gulp, own, 0, 0);
             return out;
         }
@@ -555,11 +569,9 @@ public:
         trial.nsamps_gulp = gulp;
         const auto fdmt   = dedisp::make_dmt_fdmt_plan(
             make_dedisp_plan_config(trial, m_source));
-        auto exec = engine::execution(m_cfg.dedisp);
         // A build without this GPU backend (CPU-only tests planning a GPU
         // run) sizes the CPU engine instead: same plan, comparable memory.
-        if (!dmt::is_available(exec.backend))
-            exec.backend = dmt::Backend::kCPU;
+        const auto exec = engine_exec();
         try {
             const auto est = dmt::algorithms::FDMTBoxcar::estimate_memory(
                 fdmt, engine::boxcar_config(m_cfg.search), true, exec, 1,
@@ -569,19 +581,63 @@ public:
                                           : est.usage.budgeted();
             const SizeType host_side =
                 exec.backend == dmt::Backend::kCPU ? 0 : est.usage.host;
-            out.fits = true;
+            out.fits           = true;
+            out.search_path    = path_name(est.search_path);
+            out.search_chunk   = est.chunk_nsamps;
+            out.search_latency = static_cast<SizeType>(est.search_latency);
             finish(out, gulp, own, selected,
                    saturating_add(host_side,
                                   fdmt.get_container().get_memory_usage()));
         } catch (const std::invalid_argument& e) {
-            out.why = std::string("FDMTBoxcar does not fit the ") + gib(room) +
-                      " left for it: " + e.what();
+            out.why = std::string("frost's own ") +
+                      (m_device ? "device" : "host") + " buffers take " +
+                      gib(owned(gulp)) + " and FDMTBoxcar does not fit the " +
+                      gib(room) + " left for it: " + e.what();
             finish(out, gulp, own, 0, fdmt.get_container().get_memory_usage());
         }
         return out;
     }
 
+    // The smallest pool that plans at `gulp`: frost's buffers plus
+    // FDMTBoxcar's minimum, over the 90% handed out (pool - pool / 10).
+    [[nodiscard]] MinimumMemory minimum(SizeType gulp) const {
+        MinimumMemory out;
+        auto trial        = m_cfg;
+        trial.nsamps_gulp = gulp;
+        const auto fdmt   = dedisp::make_dmt_fdmt_plan(
+            make_dedisp_plan_config(trial, m_source));
+        const auto exec = engine_exec();
+        const auto est  = dmt::algorithms::FDMTBoxcar::estimate_minimum_memory(
+            fdmt, engine::boxcar_config(m_cfg.search), true, exec, 1,
+            dmt::algorithms::kFDMTAutoFuse, 0, m_kill_mask);
+        out.owned_bytes     = owned(gulp);
+        out.engine_bytes    = est.max_memory_bytes;
+        out.search_path     = path_name(est.search_path);
+        out.search_chunk    = est.chunk_nsamps;
+        const SizeType need = saturating_add(out.owned_bytes, out.engine_bytes);
+        // Smallest pool with pool - pool / 10 >= need.
+        SizeType pool = need / 9 * 10;
+        while (pool - (pool / 10) < need)
+            ++pool;
+        while (pool > 0 && (pool - 1) - ((pool - 1) / 10) >= need)
+            --pool;
+        out.memory_mib = (pool + kMiB - 1) / kMiB;
+        return out;
+    }
+
 private:
+    // The engine's execution, as plan() sizes it.
+    [[nodiscard]] dmt::Exec engine_exec() const {
+        auto exec = engine::execution(m_cfg.dedisp);
+        if (!dmt::is_available(exec.backend))
+            exec.backend = dmt::Backend::kCPU;
+        return exec;
+    }
+
+    static std::string path_name(const std::string& path) {
+        return path.empty() ? std::string("tree") : path;
+    }
+
     // frost's own components in the selected pool (no FDMTBoxcar).
     [[nodiscard]] MemoryEstimate own_estimate(SizeType gulp) const {
         MemoryEstimate e;
@@ -606,8 +662,9 @@ private:
     }
 
     // Totals: frost's components with 10% headroom plus FDMTBoxcar's exact
-    // bytes (`engine`, in the selected pool) and the drain block. On a GPU
-    // also the host side (`engine_host`: dmt's host bytes and plan tables).
+    // bytes (`engine`, in the selected pool; drain() allocates nothing
+    // beyond them). On a GPU also the host side (`engine_host`: dmt's host
+    // bytes and plan tables).
     void finish(GulpPlan& out,
                 SizeType gulp,
                 const MemoryEstimate& own,
@@ -615,7 +672,7 @@ private:
                 SizeType engine_host) const {
         auto& e         = out.estimate;
         e               = own;
-        e.fdmt_bytes    = saturating_add(engine, drain_block(gulp));
+        e.fdmt_bytes    = engine;
         const auto mine = owned(gulp);
         e.total_bytes   = saturating_add(mine, e.fdmt_bytes);
         const auto components =
@@ -623,18 +680,17 @@ private:
                            saturating_add(e.fdmt_bytes, e.postprocess_bytes));
         e.reserve_bytes =
             e.total_bytes >= components ? e.total_bytes - components : 0;
-        // Bytes per gulp sample (frost's buffers and the drain block, from
-        // the slope between this gulp and half of it) and the rest.
+        // Bytes per gulp sample (frost's buffers, from the slope between
+        // this gulp and half of it) and the rest.
         const SizeType half = gulp / 2;
         const SizeType slope =
             gulp > 1 ? saturating_sub(mine, owned(half)) / (gulp - half) : 0;
-        e.per_sample_bytes = saturating_add(slope, drain_block(1));
+        e.per_sample_bytes = slope;
         e.fixed_bytes      = saturating_sub(
             e.total_bytes, saturating_mul(e.per_sample_bytes, gulp));
         if (m_device) {
-            out.host = gpu_host_estimate(
-                m_cfg, m_source, gulp, m_threads,
-                saturating_add(engine_host, drain_block(gulp)));
+            out.host = gpu_host_estimate(m_cfg, m_source, gulp, m_threads,
+                                         engine_host);
         }
     }
 
@@ -696,8 +752,24 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
                p.host.total_bytes <= host_room;
     };
     const auto record = [&](const GulpPlan& p) {
-        out.estimate      = p.estimate;
-        out.host_estimate = p.host;
+        out.estimate       = p.estimate;
+        out.host_estimate  = p.host;
+        out.search_path    = p.search_path;
+        out.search_chunk   = p.search_chunk;
+        out.search_latency = p.search_latency;
+    };
+    // Only on the refusal path: a few seconds on wide bands.
+    const auto smallest = [&](SizeType gulp) {
+        try {
+            const auto m = planner.minimum(gulp);
+            return "; the smallest --memory-mib for nsamps_gulp " +
+                   std::to_string(gulp) + " is " +
+                   std::to_string(m.memory_mib) + " (frost " +
+                   gib(m.owned_bytes) + ", FDMTBoxcar " + gib(m.engine_bytes) +
+                   ")";
+        } catch (const std::exception&) {
+            return std::string();
+        }
     };
 
     const auto requested = planner.plan(cfg.nsamps_gulp);
@@ -723,14 +795,17 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
     const SizeType delay    = engine::plan_lag(fdmt);
     const SizeType min_gulp = round_floor_gulp(delay, cfg.search.boxcar_max);
     const std::string pool_name = out.device_memory ? "device" : "host";
+    // Without FDMTBoxcar (it did not fit) the total is frost's share only,
+    // so name no total then: the reason gives both shares.
     const std::string what =
-        "estimated " + pool_name + " memory " +
-        gib(requested.estimate.total_bytes) + " for " +
-        std::to_string(source.nchans()) + " channels, " + std::to_string(ndm) +
-        " DM trials and nsamps_gulp " + std::to_string(cfg.nsamps_gulp) +
-        " does not fit the " + gib(planner.room()) + " available (90% of " +
-        gib(out.available_bytes) + ")" +
-        (requested.why.empty() ? "" : ": " + requested.why);
+        (requested.fits ? "estimated " + pool_name + " memory " +
+                              gib(requested.estimate.total_bytes)
+                        : pool_name + " memory") +
+        " for " + std::to_string(source.nchans()) + " channels, " +
+        std::to_string(ndm) + " DM trials and nsamps_gulp " +
+        std::to_string(cfg.nsamps_gulp) + " does not fit the " +
+        gib(planner.room()) + " available (90% of " + gib(out.available_bytes) +
+        ")" + (requested.why.empty() ? "" : ": " + requested.why);
 
     // FDMTBoxcar's own memory barely depends on the gulp, frost's grows in
     // proportion to it: plan the floor once, solve for the gulp that fills
@@ -740,9 +815,10 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
         throw std::runtime_error(
             what + "; not even nsamps_gulp " + std::to_string(min_gulp) +
             " (about max_delay " + std::to_string(delay) + " + boxcar_max " +
-            std::to_string(cfg.search.boxcar_max) +
-            ") fits. Reduce dm_max, use fewer channels, or use a larger "
-            "machine (or raise --memory-mib)");
+            std::to_string(cfg.search.boxcar_max) + ") fits" +
+            smallest(gulp_is_default ? min_gulp : cfg.nsamps_gulp) +
+            ". Reduce dm_max or boxcar_max, use fewer channels, or use a "
+            "larger machine (or raise --memory-mib)");
     }
     const auto solve = [&](const MemoryEstimate& e, SizeType room) {
         if (room <= e.fixed_bytes || e.per_sample_bytes == 0)
@@ -759,10 +835,10 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
     guess = std::max(min_gulp, (guess / kGulpRounding) * kGulpRounding);
 
     if (!gulp_is_default) {
-        throw std::runtime_error(what +
-                                 "; the largest nsamps_gulp that fits "
-                                 "is about " +
-                                 std::to_string(guess) + " (or reduce dm_max)");
+        throw std::runtime_error(
+            what + "; the largest nsamps_gulp that fits is about " +
+            std::to_string(guess) + smallest(cfg.nsamps_gulp) +
+            " (or reduce dm_max)");
     }
     GulpPlan chosen = at_floor;
     SizeType used   = min_gulp;
@@ -784,6 +860,14 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
     out.lowered       = true;
     record(chosen);
     return out;
+}
+
+MinimumMemory minimum_memory(const config::PipelineConfig& cfg,
+                             const psrio::BlockSource& source) {
+    cfg.validate();
+    // The pool size does not change frost's buffers or dmt's minimum.
+    const Planner planner(cfg, source, 0);
+    return planner.minimum(cfg.nsamps_gulp);
 }
 
 SizeType engine_memory_budget(const config::PipelineConfig& cfg,

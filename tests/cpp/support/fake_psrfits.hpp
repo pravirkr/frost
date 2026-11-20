@@ -89,13 +89,15 @@ inline std::string quoted(std::string_view text) {
  * Writes `samples` (time-major, `spec.nchans` per spectrum, as
  * fake_samples()) as an uncompressed search-mode PSRFITS file with
  * `nsblk` spectra per subint. The sample count must be a multiple of
- * `nsblk`. `chan_dm` is written as CHAN_DM. Returns `path`.
+ * `nsblk`. `chan_dm` is written as CHAN_DM, and a non-zero `nstot` as
+ * NSTOT. Returns `path`.
  */
 inline std::string write_fake_psrfits(const std::string& path,
                                       const FakeFilterbankSpec& spec,
                                       std::span<const uint8_t> samples,
                                       SizeType nsblk = 256,
-                                      double chan_dm = 0.0) {
+                                      double chan_dm = 0.0,
+                                      SizeType nstot = 0) {
     const SizeType nchan  = spec.nchans;
     const SizeType nsamps = samples.size() / nchan;
     if (nsamps % nsblk != 0) {
@@ -155,6 +157,9 @@ inline std::string write_fake_psrfits(const std::string& path,
     fits.card("NCHAN", std::to_string(nchan));
     fits.card("NBITS", "8");
     fits.card("NSBLK", std::to_string(nsblk));
+    if (nstot != 0) {
+        fits.card("NSTOT", std::to_string(nstot));
+    }
     fits.card("TBIN", std::to_string(spec.tsamp));
     fits.card("POL_TYPE", psrfits_detail::quoted("AA+BB"));
     fits.card("ZERO_OFF", "0");

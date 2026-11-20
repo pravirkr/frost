@@ -28,6 +28,22 @@ the library API.
   removes broadband fluctuations whose spectral shape changes with time,
   which zdot cannot; on Parkes UWL these made noise add up along
   dispersion sweeps.
+- `--waterfall-nbits 8` hands the search the cleaned waterfall as 8-bit
+  codes (8 per noise sigma, clipped beyond 16 sigma) instead of float32,
+  for small GPUs. On a GPU each block is cleaned straight into codes, a
+  chunk at a time. A depth-4 Parkes UWL search then runs with
+  `--memory-mib 7168` (5.7 GiB of device memory; float32 needs at least
+  10308), and at 10240 it is twice as fast as float32 near its minimum. Each detection's S/N
+  moves by about 0.04 sigma (the UWL FRB: 53.97 instead of 54.02), so
+  rows near the threshold can differ. The default stays float32.
+- `-v` logs the FDMT path FDMTBoxcar planned (chunk and search latency)
+  and the smallest `--memory-mib` that plans at the gulp; a refused memory
+  limit names it too. `--profile` adds a table of detections and drops per
+  searched plane for a sub-band search.
+- A PSRFITS file whose `NSTOT` is shorter than its rows is reported:
+  frost reads only `NSTOT` samples, as the standard says, and now warns how
+  much of the file it leaves out (CryoPAF files with `NSTOT` 65536 held
+  20 times more).
 
 ### Changed
 
@@ -47,6 +63,14 @@ the library API.
   a Parkes UWL file with the recommended options a GPU run takes half the
   time and 2.8 GB of host memory instead of 16 GB, with the same
   candidates.
+- Sub-band searches need a gulp less memory: the end of input no longer
+  stages a gulp of zeros on the host and the device. A depth-4 Parkes UWL
+  search now runs with `--memory-mib 12288` (10.0 GB of device memory,
+  2.3 GB of host memory; it needed 16 GiB, with 5.9 GB of host memory at
+  the end of input). Startup is faster too: about 2 s instead of 12 s
+  before the first gulp.
+- A refused memory limit names frost's own share and what FDMTBoxcar
+  needs, instead of a total that left FDMTBoxcar out.
 
 ### Fixed
 
@@ -60,6 +84,19 @@ the library API.
   Parkes UWL data at width 64 it replaced about a third of every gulp,
   halving an FRB's S/N (27.4σ, now 52.4σ). frost now warns when RFI
   excision replaces more than 5% of a gulp's time samples.
+
+- A run no longer fails at the first gulp whose RFI mask changes ("per-call
+  kill masks need ... more, over max_memory_bytes"): the memory each
+  changed mask needs is planned and reserved before the search starts.
+
+- Channels railed at one value with rare excursions (2-bit PSRFITS after
+  requantisation, such as GPS bands) no longer reach S/N 1e14: the
+  bandpass scale stopped at the rounding residue of identical samples.
+  Its estimate now stops at the last clip with a real spread.
+- A flagged time sample refilled from a sample in another calibration
+  window is carried over in noise units. It copied the raw level, which
+  input with per-row scales (PSRFITS `DAT_SCL`) turned into cells of
+  hundreds of sigma.
 
 - A CUDA build no longer links the bundled `libpsrdada` against the CUDA
   runtime, so an installed `frost` starts without the CUDA library path.

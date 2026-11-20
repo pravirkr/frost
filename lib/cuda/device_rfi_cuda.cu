@@ -15,10 +15,12 @@ DeviceRfi::Impl::Impl(dmt::Backend backend,
                       int device_id,
                       prepare::rfi::RfiConfig cfg,
                       const prepare::rfi::BlockLayout& layout,
-                      float baseline_length)
+                      float baseline_length,
+                      bool waterfall_codes)
     : m_device_id(device_id),
       m_cfg(std::move(cfg)),
-      m_layout(layout) {
+      m_layout(layout),
+      m_codes(waterfall_codes) {
 #if defined(FROST_ENABLE_CUDA)
     if (backend != dmt::Backend::kCUDA) {
         throw std::invalid_argument(
@@ -51,6 +53,13 @@ DeviceRfi::Impl::Impl(dmt::Backend backend,
     m_rezero      = m_cfg.zero_dm == prepare::rfi::ZeroDMMode::kSubtract ||
                     m_cfg.zero_dm == prepare::rfi::ZeroDMMode::kZdot;
     m_transform   = m_rezero || m_cfg.equalize;
+    if (m_codes) {
+        m_chunk = codes_chunk(m_cfg, baseline_length, layout.tsamp);
+        // The chunk halo must cover the time-fill radius exactly.
+        if (m_chunk.halo != m_time_radius) {
+            throw std::logic_error("DeviceRfi: codes chunk halo mismatch");
+        }
+    }
     // Equalised output level and noise, from the input's sample depth, as
     // RFICleaner sets them.
     if (!is_floating(layout.dtype)) {
@@ -136,6 +145,8 @@ RfiDeviceOutput DeviceRfi::Impl::execute(std::span<const uint8_t> host,
 SizeType DeviceRfi::Impl::memory_usage() const noexcept {
     return m_bytes.capacity() * sizeof(uint8_t) +
            m_normalized.capacity() * sizeof(float) +
+           m_codes_out.capacity() * sizeof(uint8_t) +
+           m_scratch.capacity() * sizeof(float) +
            m_samples.capacity() * sizeof(float) +
            m_work.capacity() * sizeof(float) +
            m_work2.capacity() * sizeof(float) +
@@ -315,9 +326,14 @@ DeviceRfi::DeviceRfi(dmt::Backend backend,
                      int device_id,
                      prepare::rfi::RfiConfig cfg,
                      const prepare::rfi::BlockLayout& layout,
-                     float baseline_length)
-    : m_impl(std::make_unique<Impl>(
-          backend, device_id, std::move(cfg), layout, baseline_length)) {}
+                     float baseline_length,
+                     bool waterfall_codes)
+    : m_impl(std::make_unique<Impl>(backend,
+                                    device_id,
+                                    std::move(cfg),
+                                    layout,
+                                    baseline_length,
+                                    waterfall_codes)) {}
 
 DeviceRfi::~DeviceRfi()                               = default;
 DeviceRfi::DeviceRfi(DeviceRfi&&) noexcept            = default;
@@ -338,6 +354,17 @@ dmt::DeviceSpan<const float> DeviceRfi::normalize_to_fdmt(SizeType nchans,
                                                           dmt::Stream stream) {
     return m_impl->normalize_to_fdmt(nchans, nsamps, valid_nsamps, flip_chans,
                                      stream);
+}
+
+dmt::DeviceSpan<const uint8_t>
+DeviceRfi::codes_to_fdmt(SizeType nchans,
+                         SizeType nsamps,
+                         SizeType valid_nsamps,
+                         bool flip_chans,
+                         dmt::Stream stream,
+                         prepare::rfi::RfiReport& report) {
+    return m_impl->codes_to_fdmt(nchans, nsamps, valid_nsamps, flip_chans,
+                                 stream, report);
 }
 
 SizeType available_memory(dmt::Backend backend, int device_id) {
@@ -372,6 +399,7 @@ public:
     SizeType capacity;
     cudaStream_t queue{};
     gpu::DeviceVector<float> buffer;
+    gpu::DeviceVector<uint8_t> codes;
 };
 WaterfallBuffer::WaterfallBuffer(dmt::Backend backend,
                                  int device_id,
@@ -382,7 +410,8 @@ WaterfallBuffer::WaterfallBuffer(WaterfallBuffer&&) noexcept = default;
 WaterfallBuffer&
 WaterfallBuffer::operator=(WaterfallBuffer&&) noexcept = default;
 SizeType WaterfallBuffer::memory_usage() const noexcept {
-    return m_impl->buffer.capacity() * sizeof(float);
+    return (m_impl->buffer.capacity() * sizeof(float)) +
+           m_impl->codes.capacity();
 }
 dmt::Stream WaterfallBuffer::stream() const { return {m_impl->queue}; }
 dmt::DeviceSpan<const float>
@@ -395,6 +424,17 @@ WaterfallBuffer::upload(std::span<const float> waterfall) {
                                      waterfall.size_bytes(),
                                      cudaMemcpyHostToDevice, m_impl->queue));
     return {raw(m_impl->buffer), waterfall.size(), m_impl->device};
+}
+dmt::DeviceSpan<const uint8_t>
+WaterfallBuffer::upload(std::span<const uint8_t> codes) {
+    if (codes.size() > m_impl->capacity)
+        throw std::invalid_argument("waterfall exceeds device buffer");
+    FROST_CUDA_CHECK(cudaSetDevice(m_impl->device.id));
+    fit(m_impl->codes, codes.size());
+    FROST_CUDA_CHECK(cudaMemcpyAsync(raw(m_impl->codes), codes.data(),
+                                     codes.size_bytes(), cudaMemcpyHostToDevice,
+                                     m_impl->queue));
+    return {raw(m_impl->codes), codes.size(), m_impl->device};
 }
 
 } // namespace frost::pipeline::device

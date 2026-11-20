@@ -479,12 +479,12 @@ PipelineConfig parse_config(const toml::table& tbl) {
         cfg.dedisp.device_id = static_cast<int>(id);
     }
     if (const auto s = root.table(
-            "search",
-            {"boxcar_max", "wtsp", "use_trapezoid", "peak_mode",
-             "max_candidates", "max_cands_per_dm", "overflow_policy",
-             "max_pending_candidates", "detect_thresh", "cand_sep_time",
-             "cand_sep_filter", "cand_sep_dm", "cand_sep_dm_smear",
-             "max_giant_rate", "cluster", "subband_levels", "subband_dedup"})) {
+            "search", {"boxcar_max", "wtsp", "use_trapezoid", "peak_mode",
+                       "max_candidates", "max_cands_per_dm", "overflow_policy",
+                       "max_pending_candidates", "detect_thresh",
+                       "cand_sep_time", "cand_sep_filter", "cand_sep_dm",
+                       "cand_sep_dm_smear", "max_giant_rate", "cluster",
+                       "subband_levels", "subband_dedup", "waterfall_nbits"})) {
         cfg.search.boxcar_max = s->size("boxcar_max", cfg.search.boxcar_max);
         cfg.search.wtsp       = s->get("wtsp", cfg.search.wtsp);
         cfg.search.use_trapezoid =
@@ -523,6 +523,8 @@ PipelineConfig parse_config(const toml::table& tbl) {
         if (const auto mode = s->str("subband_dedup")) {
             cfg.search.subband_dedup = parse_subband_dedup(*mode);
         }
+        cfg.search.waterfall_nbits =
+            s->size("waterfall_nbits", cfg.search.waterfall_nbits);
     }
     if (const auto o = root.table(
             "output", {"output_dir", "beam", "per_gulp_files", "provenance"})) {
@@ -610,6 +612,7 @@ std::string PipelineConfig::to_toml_string() const {
     search_table.insert("cand_sep_filter", integer(search.cand_sep_filter));
     search_table.insert("cand_sep_dm", integer(search.cand_sep_dm));
     search_table.insert("subband_levels", integer(search.subband_levels));
+    search_table.insert("waterfall_nbits", integer(search.waterfall_nbits));
     search_table.insert("wtsp", search.wtsp);
     search_table.insert("use_trapezoid", search.use_trapezoid);
     search_table.insert("detect_thresh", search.detect_thresh);
@@ -777,6 +780,9 @@ void PipelineConfig::validate() const {
         throw std::invalid_argument(
             "subband_levels must be at most " +
             std::to_string(SearchConfig::kMaxSubbandLevels));
+    }
+    if (search.waterfall_nbits != 8 && search.waterfall_nbits != 32) {
+        throw std::invalid_argument("waterfall_nbits must be 8 or 32");
     }
     if (nsamps_gulp == 0 || nsamps_gulp > kMaxGulp) {
         throw std::invalid_argument("nsamps_gulp must be in [1, " +

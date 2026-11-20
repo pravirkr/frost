@@ -184,7 +184,10 @@ Flagged data is replaced according to `fill`:
     `±max(nchans/60, 1)` channels at the same time, rescaled from the
     source channel's noise units into its own.
   - A flagged **time sample** takes, per channel, the value at a random
-    unflagged time within `±max(baseline/(8 dt), 1)` samples.
+    unflagged time within `±max(baseline/(8 dt), 1)` samples. A source in
+    another calibration window is carried over in noise units, so input
+    whose level or scale changes between windows (PSRFITS `DAT_SCL` per
+    row) is not copied at the wrong scale.
   - Up to 10 draws are made; if none lands on a clean source, the cell
     falls back to the channel's local mean. Fallbacks are counted in
     `RfiReport::fill_fallbacks`.

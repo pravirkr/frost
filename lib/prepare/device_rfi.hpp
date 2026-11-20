@@ -6,6 +6,7 @@
 // normalization) and lib/cuda/device_rfi_cuda.cu (core, flags, apply),
 // and are linked only when FROST_GPU is CUDA or HIP.
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -28,6 +29,37 @@ SizeType available_memory(dmt::Backend backend, int device_id);
  */
 inline constexpr float kFloatFillAbsTol = 1.0e-3F;
 
+/**
+ * How DeviceRfi writes an 8-bit waterfall (`--waterfall-nbits 8`) without
+ * a float copy of the whole block: in time chunks of `chunk` samples, each
+ * cleaned into a float scratch with `halo` samples either side (flagged
+ * rows are refilled from up to `halo` samples away), calibrated, freed of
+ * the polynomial zero-DM fit and quantised. `chunk` is 0 when the
+ * configuration needs whole-window output moments first (zero-DM subtract
+ * or zdot, equalise): then the whole float block is kept and quantised.
+ */
+struct CodesChunk {
+    SizeType chunk = 0;
+    SizeType halo  = 0;
+};
+
+inline CodesChunk codes_chunk(const prepare::rfi::RfiConfig& cfg,
+                              float baseline_length,
+                              double tsamp) {
+    const bool transform = cfg.zero_dm == prepare::rfi::ZeroDMMode::kSubtract ||
+                           cfg.zero_dm == prepare::rfi::ZeroDMMode::kZdot ||
+                           cfg.equalize;
+    // DeviceRfi's time-fill radius: a quarter of the broad-band smoothing
+    // radius, half a calibration window.
+    const double window = static_cast<double>(baseline_length) / tsamp;
+    const SizeType smooth =
+        std::max<SizeType>(static_cast<SizeType>(window / 2), 1);
+    CodesChunk out;
+    out.halo  = std::max<SizeType>(smooth / 4, 1);
+    out.chunk = transform ? 0 : std::max<SizeType>(16384, 4 * out.halo);
+    return out;
+}
+
 /** Host mask and report from one device clean. */
 struct RfiDeviceOutput {
     std::vector<uint8_t> channel_mask;
@@ -48,11 +80,15 @@ struct RfiDeviceOutput {
  */
 class DeviceRfi {
 public:
+    /** `waterfall_codes`: the block goes to codes_to_fdmt(), never to
+     * normalize_to_fdmt(); with a non-zero codes_chunk() it is cleaned
+     * chunk by chunk there, without a whole float copy. */
     DeviceRfi(dmt::Backend backend,
               int device_id,
               prepare::rfi::RfiConfig cfg,
               const prepare::rfi::BlockLayout& layout,
-              float baseline_length);
+              float baseline_length,
+              bool waterfall_codes = false);
     DeviceRfi(const DeviceRfi&)            = delete;
     DeviceRfi& operator=(const DeviceRfi&) = delete;
     DeviceRfi(DeviceRfi&&) noexcept;
@@ -85,6 +121,21 @@ public:
                                                    bool flip_chans,
                                                    dmt::Stream stream);
 
+    /** The same waterfall as 8-bit codes (lib/prepare/waterfall_codes.hpp,
+     * `--waterfall-nbits 8`): each sample is `codes::quantise` of the
+     * value normalize_to_fdmt() gives, masked channels and padding at the
+     * mean code. The returned device view is reused. A chunked clean
+     * (codes_chunk()) replaces cells here, so its counters (narrow-band
+     * and Kadane cells, fill fallbacks, apply time) are added to `report`
+     * here rather than by execute(). */
+    dmt::DeviceSpan<const uint8_t>
+    codes_to_fdmt(SizeType nchans,
+                  SizeType nsamps,
+                  SizeType valid_nsamps,
+                  bool flip_chans,
+                  dmt::Stream stream,
+                  prepare::rfi::RfiReport& report);
+
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
@@ -102,6 +153,8 @@ public:
     dmt::Stream stream() const;
     [[nodiscard]] SizeType memory_usage() const noexcept;
     dmt::DeviceSpan<const float> upload(std::span<const float> waterfall);
+    /** 8-bit codes of a host-calibrated waterfall. */
+    dmt::DeviceSpan<const uint8_t> upload(std::span<const uint8_t> codes);
 
 private:
     class Impl;

@@ -714,12 +714,22 @@ template <typename C> void RFICleaner::Impl::apply() {
                         if (m_time_flags[src] != 0) {
                             continue;
                         }
-                        found = true;
+                        found             = true;
+                        const SizeType ws = window_of(src);
                         if (rezero) {
-                            v[c] = to_noise_units(window_of(src), c,
-                                                  C::read(row(src), c));
-                        } else {
+                            v[c] = to_noise_units(ws, c, C::read(row(src), c));
+                        } else if (ws == w || m_cfg.equalize) {
                             C::copy(row(src), out, c);
+                        } else {
+                            // Across a calibration window, carry the
+                            // source's noise units, not its raw level: the
+                            // windows' levels and scales can differ by
+                            // orders of magnitude (per-row scaled input).
+                            C::write(out, c,
+                                     denormalise<C>(
+                                         w, c,
+                                         to_noise_units(ws, c,
+                                                        C::read(row(src), c))));
                         }
                     }
                     if (!found) {

@@ -16,6 +16,8 @@
 
 #include <frost/config/config.hpp>
 
+#include "lib/prepare/waterfall_codes.hpp"
+
 namespace frost::pipeline::engine {
 
 inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
@@ -32,6 +34,17 @@ inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
     out.skip_cold_prefix = true;
     out.input_nbits      = 32;
     out.input_mean       = 0.0F;
+    if (cfg.waterfall_nbits == 8) {
+        // Codes of the calibrated waterfall (lib/prepare/waterfall_codes.hpp):
+        // killed channels read the whole-number mean code.
+        out.input_nbits = 8;
+        out.input_mean  = prepare::codes::kMean;
+        out.noise_sigma = prepare::codes::noise_sigma();
+    }
+    // Any gulp can pass its own kill mask (dead channels are found in every
+    // run), so its noise tables are reserved and estimated up front rather
+    // than charged at the first changed mask.
+    out.per_call_masks = true;
     return out;
 }
 

@@ -14,15 +14,20 @@
 #include <tuple>
 #include <vector>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <dmt/algorithms/fdmt_boxcar.hpp>
+#include <dmt/common/backend.hpp>
 #include <fmt/format.h>
+#include <omp.h>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
 #include <frost/config/config.hpp>
 #include <frost/dedisp/dedisp.hpp>
 #include <frost/pipeline/input.hpp>
+#include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/prepare/rfi.hpp>
 
@@ -1205,6 +1210,107 @@ TEST_CASE("fused search warns once on candidate truncation", "[pipeline]") {
     CHECK(rows.size() <= 8);
 }
 
+TEST_CASE("the profile counts candidates per searched plane",
+          "[pipeline][subband]") {
+    const auto dir = frost::test::unique_temp_dir("plane_counts");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans      = 16;
+    spec.nsamps      = 4096;
+    spec.noise_sigma = 5.0F;
+    const auto fil   = frost::testing::write_fake_filterbank(
+        (dir / "noise.fil").string(), spec, {});
+    frost::config::PipelineConfig cfg;
+    cfg.input.files             = {fil};
+    cfg.output.output_dir       = (dir / "out").string();
+    cfg.nsamps_gulp             = 1024;
+    cfg.dedisp.dm_max           = 40.0F;
+    cfg.search.boxcar_max       = 8;
+    cfg.search.detect_thresh    = 0.5F;
+    cfg.search.cluster          = false;
+    cfg.search.subband_levels   = 1;
+    cfg.search.max_cands_per_dm = 1;
+    cfg.search.max_candidates   = 4;
+    cfg.search.overflow_policy  = dmt::OverflowPolicy::kDropNew;
+    cfg.rfi.narrow.enabled = cfg.rfi.broad.enabled = false;
+    std::filesystem::create_directories(cfg.output.output_dir);
+    auto source = frost::pipeline::open_input(cfg.input);
+    frost::pipeline::Pipeline pipeline(cfg, source);
+    while (pipeline.execute() != 0) {
+    }
+    const auto& profile = pipeline.profile();
+    // Depth 1: the full band, two halves and the staggered middle band.
+    REQUIRE(profile.planes.size() == 4);
+    CHECK(std::ranges::count_if(profile.planes, [](const auto& p) {
+              return p.subband_level == 0;
+          }) == 1);
+    SizeType per_dm = 0, global = 0, emitted = 0;
+    for (const auto& plane : profile.planes) {
+        CHECK(plane.f_low_mhz < plane.f_high_mhz);
+        CHECK(plane.detected ==
+              plane.emitted + plane.dropped_global + plane.dropped_per_dm);
+        per_dm += plane.dropped_per_dm;
+        global += plane.dropped_global;
+        emitted += plane.emitted;
+    }
+    CHECK(per_dm == profile.dropped_per_dm);
+    CHECK(global == profile.dropped_global);
+    CHECK(per_dm + global > 0);
+    CHECK(emitted > 0);
+    CHECK(std::ranges::count_if(
+              profile.planes, [](const auto& p) { return p.staggered; }) == 1);
+    const auto text = frost::pipeline::format_run_profile(profile);
+    CHECK(text.find("drop/global") != std::string::npos);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("an 8-bit waterfall finds the float waterfall's pulses",
+          "[pipeline][codes]") {
+    // Codes 128 + 8 z cost the rounding's 1/12 code^2 of noise (0.13% of
+    // the variance), so the same pulses come out at the same place with
+    // S/N within a fraction of a percent; a bright one is clipped per cell
+    // only beyond 16 sigma.
+    const auto dir = frost::test::unique_temp_dir("waterfall_codes");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans      = 64;
+    spec.nsamps      = 16384;
+    spec.foff        = -4.0;
+    spec.noise_sigma = 8.0F;
+    const auto fil   = frost::testing::write_fake_filterbank(
+        (dir / "pulses.fil").string(), spec,
+        {{3000, 4, 6.0F, 120.0F},
+         {9000, 8, 5.0F, 300.0F},
+         {13000, 2, 40.0F, 60.0F}});
+    frost::config::PipelineConfig cfg;
+    cfg.input.files           = {fil};
+    cfg.nsamps_gulp           = 8192;
+    cfg.dedisp.dm_max         = 400.0F;
+    cfg.search.boxcar_max     = 32;
+    cfg.search.detect_thresh  = 8.0F;
+    cfg.search.subband_levels = 1;
+    // On a GPU the device cleans straight into codes, chunk by chunk.
+    for (const auto backend : dmt::available_backends()) {
+        const auto name = std::string(dmt::to_string(backend));
+        INFO("backend " << name);
+        cfg.dedisp.device          = backend;
+        cfg.search.waterfall_nbits = 32;
+        const auto float_rows =
+            read_extent_rows(run_to_dir(cfg, fil, dir / (name + "_f32")));
+        cfg.search.waterfall_nbits = 8;
+        const auto code_rows =
+            read_extent_rows(run_to_dir(cfg, fil, dir / (name + "_u8")));
+        REQUIRE(float_rows.size() >= 3);
+        REQUIRE(code_rows.size() == float_rows.size());
+        for (SizeType i = 0; i < float_rows.size(); ++i) {
+            INFO("row " << i << " sample " << float_rows[i].samp);
+            CHECK(code_rows[i].samp == float_rows[i].samp);
+            CHECK(code_rows[i].dm == float_rows[i].dm);
+            CHECK(code_rows[i].snr ==
+                  Catch::Approx(float_rows[i].snr).epsilon(0.01));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("pipeline flushes a peak at the exact final sample once",
           "[pipeline]") {
     const auto dir = frost::test::unique_temp_dir("flush_peak");
@@ -1290,4 +1396,194 @@ TEST_CASE("Pipeline rejects non-finite float input before normalized search",
     REQUIRE_FALSE(read_extent_rows(valid_path).empty());
     CHECK_THROWS_WITH(run_to_dir(cfg, damaged_file, root / "damaged"),
                       "RFI: non-finite float32 input at sample 0, channel 2");
+}
+
+namespace {
+
+// One .cand row keyed as dmt reports it: band extent, DM row, width trial
+// and peak sample.
+struct KeyedRow {
+    std::tuple<SizeType, SizeType, SizeType, SizeType, SizeType> key;
+    float snr = 0.0F;
+};
+
+std::vector<KeyedRow> read_keyed_rows(const std::filesystem::path& path) {
+    std::vector<KeyedRow> rows;
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream iss(line);
+        KeyedRow row;
+        float time = 0.0F, dm = 0.0F, f_low = 0.0F, f_high = 0.0F;
+        SizeType samp = 0, filter = 0, dm_idx = 0, members = 0, begin = 0,
+                 end = 0, chan_begin = 0, chan_end = 0;
+        iss >> row.snr >> samp >> time >> filter >> dm_idx >> dm >> members >>
+            begin >> end >> f_low >> f_high >> chan_begin >> chan_end;
+        if (!iss)
+            continue;
+        row.key = {chan_begin, chan_end, dm_idx, filter, samp};
+        rows.push_back(row);
+    }
+    std::ranges::sort(rows, {}, &KeyedRow::key);
+    return rows;
+}
+
+struct BudgetRun {
+    std::vector<KeyedRow> rows;
+    frost::pipeline::RunProfile profile;
+};
+
+BudgetRun run_with_profile(const frost::config::PipelineConfig& cfg,
+                           const std::filesystem::path& dir) {
+    auto run              = cfg;
+    run.output.output_dir = dir.string();
+    std::filesystem::create_directories(dir);
+    auto source = frost::pipeline::open_input(run.input);
+    frost::pipeline::Pipeline pipeline(run, source);
+    while (pipeline.execute() != 0) {
+    }
+    return {read_keyed_rows(dir / "candidates.cand"), pipeline.profile()};
+}
+
+} // namespace
+
+// A memory limit below the tree path's history makes dmt search a sub-band
+// plan on its skewed-window path: lagged sub-band rows, a search latency and
+// a drain that pushes zero blocks. Where no per-DM capacity binds and the
+// channel mask is constant, it reports the same detections as the default
+// path, and frost's cross-call post-processing turns them into the same rows.
+TEST_CASE("a small memory budget reports the default path's candidates",
+          "[pipeline][memory]") {
+    const auto root = frost::test::unique_temp_dir("skewed_budget");
+    std::filesystem::create_directories(root);
+    struct RemoveTree {
+        std::filesystem::path path;
+        ~RemoveTree() { std::filesystem::remove_all(path); }
+    } cleanup{root};
+
+    // A wide band at 1 ms: DM 500 is a delay of about 3100 samples, so the
+    // tree history dominates the engine's memory.
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans      = 128;
+    spec.nsamps      = 14000; // three gulps and a partial one
+    spec.tsamp       = 0.001;
+    spec.fch1        = 1400.0;
+    spec.foff        = -700.0 / 128.0;
+    spec.baseline    = 100;
+    spec.noise_sigma = 8.0F;
+    std::vector<frost::testing::InjectedPulse> pulses = {
+        {.start = 1500, .width = 4, .amplitude = 6.0F, .dm = 150.0F},
+        // Arrives at the bottom channels after the first gulp boundary.
+        {.start = 3200, .width = 2, .amplitude = 8.0F, .dm = 300.0F},
+        // Narrowband: only a quarter of the band.
+        {.start      = 6000,
+         .width      = 8,
+         .amplitude  = 10.0F,
+         .dm         = 250.0F,
+         .chan_start = 64,
+         .chan_end   = 95},
+        {.start = 8100, .width = 1, .amplitude = 12.0F, .dm = 450.0F},
+        {.start = 11000, .width = 16, .amplitude = 3.0F, .dm = 80.0F},
+        // Reach the bottom of the band at the gulp boundaries, so their
+        // detections close in different calls on the two paths (the
+        // skewed path searches sub-band rows late, by their lag).
+        {.start = 4096 - 1270, .width = 8, .amplitude = 8.0F, .dm = 200.0F},
+        {.start = 8192 - 1905, .width = 16, .amplitude = 5.0F, .dm = 300.0F},
+    };
+    const auto fil = frost::testing::write_fake_filterbank(
+        (root / "in.fil").string(), spec, pulses);
+
+    frost::config::PipelineConfig cfg;
+    cfg.input.files           = {fil};
+    cfg.rfi.broad.enabled     = false; // one channel mask for every gulp
+    cfg.rfi.narrow.enabled    = false;
+    cfg.dedisp.dm_min         = 0.0F;
+    cfg.dedisp.dm_max         = 500.0F;
+    cfg.search.boxcar_max     = 16;
+    cfg.search.detect_thresh  = 7.0F;
+    cfg.search.subband_levels = 2;
+    cfg.search.max_giant_rate = 0.0F;
+    cfg.search.max_candidates = 4096; // raised to every plane's rows below
+    cfg.nsamps_gulp           = 4096;
+    {
+        auto source = frost::pipeline::open_input(cfg.input);
+        (void)frost::pipeline::resolve_search_capacity(cfg, source);
+    }
+
+    // The engine the pipeline builds inside the budget it gives dmt.
+    const auto engine_at = [&](SizeType limit_mib) {
+        auto at             = cfg;
+        at.memory_limit_mib = limit_mib;
+        auto source         = frost::pipeline::open_input(at.input);
+        dmt::BoxcarConfig search;
+        search.max_boxcar       = at.search.boxcar_max;
+        search.max_candidates   = at.search.max_candidates;
+        search.max_cands_per_dm = at.search.max_cands_per_dm;
+        search.overflow_policy  = at.search.overflow_policy;
+        search.per_call_masks   = true;
+        return dmt::algorithms::FDMTBoxcar(
+            frost::dedisp::make_dmt_fdmt_plan(
+                frost::pipeline::make_dedisp_plan_config(at, source)),
+            search, true, {.nthreads = std::max(omp_get_max_threads(), 1)}, 1,
+            dmt::algorithms::kFDMTAutoFuse, 0,
+            frost::pipeline::engine_memory_budget(at, source));
+    };
+    // `available` 0 queries the machine, as the pipeline does.
+    const auto budget_at = [&](SizeType limit_mib, SizeType available) {
+        auto at             = cfg;
+        at.memory_limit_mib = limit_mib;
+        auto source         = frost::pipeline::open_input(at.input);
+        return frost::pipeline::engine_memory_budget(at, source, available);
+    };
+    constexpr SizeType kMiB = SizeType{1} << 20U;
+    SizeType tree_bytes     = 0;
+    {
+        const auto tree = engine_at(0);
+        REQUIRE(tree.get_search_latency() == 0);
+        tree_bytes = tree.get_memory_usage().budgeted();
+    }
+    // The budget is 90% of the limit less frost's own buffers: pick the
+    // limit that leaves dmt 60% of the tree path's memory. frost's buffers
+    // are measured against a stated pool, whatever this machine has free.
+    constexpr SizeType kLargeMiB = 4096;
+    const SizeType own = (kLargeMiB * kMiB) - (kLargeMiB * kMiB / 10) -
+                         budget_at(kLargeMiB, 2 * kLargeMiB * kMiB);
+    const SizeType small_mib =
+        ((((tree_bytes * 6) / 10) + own) * 10 / 9 / kMiB) + 1;
+    REQUIRE(budget_at(small_mib, 0) < tree_bytes);
+    REQUIRE(engine_at(small_mib).get_search_latency() > 0);
+
+    for (const bool cluster : {false, true}) {
+        INFO("cluster=" << cluster);
+        cfg.search.cluster   = cluster;
+        cfg.memory_limit_mib = 0;
+        const auto tree      = run_with_profile(
+            cfg, root / (cluster ? "tree_clustered" : "tree_raw"));
+        cfg.memory_limit_mib = small_mib;
+        const auto skewed    = run_with_profile(
+            cfg, root / (cluster ? "skewed_clustered" : "skewed_raw"));
+
+        // Per-DM capacity is per call, and the paths split rows into calls
+        // differently: only compare where it never binds.
+        REQUIRE(tree.profile.dropped_per_dm == 0);
+        REQUIRE(skewed.profile.dropped_per_dm == 0);
+        REQUIRE(tree.profile.dropped_global == 0);
+        REQUIRE(skewed.profile.dropped_global == 0);
+        CHECK(skewed.profile.samples_searched == tree.profile.samples_searched);
+        // The run itself took the smaller, skewed-window engine.
+        CHECK(skewed.profile.engine_reported_bytes <
+              tree.profile.engine_reported_bytes);
+        REQUIRE_FALSE(tree.rows.empty());
+
+        REQUIRE(skewed.rows.size() == tree.rows.size());
+        for (SizeType i = 0; i < tree.rows.size(); ++i) {
+            const auto& [b, e, dm, w, t] = tree.rows[i].key;
+            INFO("row " << i << ": channels " << b << "-" << e << " dm_idx "
+                        << dm << " filter " << w << " sample " << t);
+            CHECK(skewed.rows[i].key == tree.rows[i].key);
+            // The paths sum the same samples in a different order.
+            CHECK(std::abs(skewed.rows[i].snr - tree.rows[i].snr) <=
+                  1e-4F * tree.rows[i].snr);
+        }
+    }
 }

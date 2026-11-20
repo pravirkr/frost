@@ -47,6 +47,11 @@ take a quarter of the host memory of float32.
 `--psrfits-nbits 32` searches the calibrated float32 values instead. No
 intermediate file is written either way.
 
+frost reads the number of samples the `SUBINT` header's `NSTOT` declares,
+as the PSRFITS standard says, even when the file holds more rows. When
+`NSTOT` is shorter than the rows, frost warns with both counts: the rest of
+the file is not searched until `NSTOT` is corrected in the file.
+
 ### Multi-beam HDF5 files
 
 An HDF5 filterbank can hold several beams (or IFs) in one cube. frost

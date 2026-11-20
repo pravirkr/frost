@@ -1,9 +1,11 @@
 // Memory pre-flight: the estimate tracks stage workspaces and the check
 // refuses, or lowers a default gulp, before anything is allocated.
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -284,18 +286,21 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
             omp_set_num_threads(threads);
             for (const auto gulp : {128U, 4096U}) {
                 cfg.nsamps_gulp = gulp;
-                for (const auto& [depth, coherent] :
-                     {std::pair{0U, false}, std::pair{1U, false},
-                      std::pair{2U, false}, std::pair{0U, true},
-                      std::pair{2U, true}}) {
-                    cfg.search.subband_levels = depth;
+                for (const auto& [depth, coherent, nbits] :
+                     {std::tuple{0U, false, 32U}, std::tuple{1U, false, 32U},
+                      std::tuple{2U, false, 32U}, std::tuple{0U, true, 32U},
+                      std::tuple{2U, true, 32U}, std::tuple{0U, false, 8U},
+                      std::tuple{2U, true, 8U}}) {
+                    cfg.search.subband_levels  = depth;
+                    cfg.search.waterfall_nbits = nbits;
                     // A coherent DM, dmt's grid and pruned sub-band grids.
                     cfg.dedisp.coherent_dm          = coherent ? 60.0F : 0.0F;
                     cfg.dedisp.dm_max_snr_loss      = coherent ? 0.1F : 0.0F;
                     cfg.dedisp.subband_max_snr_loss = coherent ? 0.2F : 0.0F;
                     INFO("channels=" << nchans << " threads=" << threads
                                      << " gulp=" << gulp << " depth=" << depth
-                                     << " coherent=" << coherent);
+                                     << " coherent=" << coherent
+                                     << " nbits=" << nbits);
                     const auto budget = frost::pipeline::check_memory(
                         cfg, source, false, 4 * kGiB);
                     dmt::BoxcarConfig search;
@@ -303,10 +308,18 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
                     search.max_candidates   = cfg.search.max_candidates;
                     search.max_cands_per_dm = cfg.search.max_cands_per_dm;
                     search.overflow_policy  = cfg.search.overflow_policy;
+                    search.per_call_masks   = true;
+                    if (nbits == 8) {
+                        // Codes 128 + 8 z: unit noise is 8 codes, plus the
+                        // rounding's 1/12 code^2.
+                        search.input_nbits = 8;
+                        search.input_mean  = 128.0F;
+                        search.noise_sigma =
+                            static_cast<float>(std::sqrt(64.0 + (1.0 / 12.0)));
+                    }
                     // Built as Pipeline builds it, with the budget frost
-                    // gives it: the plan is dmt's exact allocation, plus a
-                    // float gulp of zeros for the end-of-input drain of a
-                    // sub-band search.
+                    // gives it: the plan is dmt's exact allocation, which
+                    // drain() stays within at end of input.
                     const dmt::algorithms::FDMTBoxcar engine(
                         frost::dedisp::make_dmt_fdmt_plan(
                             frost::pipeline::make_dedisp_plan_config(cfg,
@@ -315,9 +328,7 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
                         dmt::algorithms::kFDMTAutoFuse, 0,
                         frost::pipeline::engine_memory_budget(cfg, source,
                                                               4 * kGiB));
-                    const SizeType drain =
-                        depth == 0 ? 0 : sizeof(float) * nchans * gulp;
-                    CHECK(engine.get_memory_usage().total() + drain ==
+                    CHECK(engine.get_memory_usage().total() ==
                           budget.estimate.fdmt_bytes);
                 }
             }
@@ -498,5 +509,51 @@ TEST_CASE("a default gulp of a sub-band search starts at its floor",
                                               1024 * kGiB, 1024 * kGiB)
                     .subband_floor);
     CHECK(full_band.nsamps_gulp == cfg.nsamps_gulp);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("minimum_memory is the smallest limit that plans",
+          "[memory][subband]") {
+    const auto dir = frost::test::unique_temp_dir("minimum_memory");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 256;
+    spec.nsamps = 4096;
+    PipelineConfig cfg;
+    cfg.input.files           = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.dm_max         = 200.0F;
+    cfg.search.subband_levels = 2;
+    cfg.search.boxcar_max     = 64;
+    auto source               = frost::pipeline::open_input(cfg.input);
+    cfg.nsamps_gulp           = frost::pipeline::floor_gulp(cfg, source);
+    const auto minimum        = frost::pipeline::minimum_memory(cfg, source);
+    REQUIRE(minimum.memory_mib > 0);
+    CHECK(minimum.engine_bytes > 0);
+    CHECK(minimum.owned_bytes > 0);
+    CHECK_FALSE(minimum.search_path.empty());
+    // The pool frost hands out is 90% of the limit.
+    const SizeType pool = minimum.memory_mib * kMiB;
+    CHECK(pool - (pool / 10) >= minimum.owned_bytes + minimum.engine_bytes);
+
+    auto at_minimum             = cfg;
+    at_minimum.memory_limit_mib = minimum.memory_mib;
+    const auto fits =
+        frost::pipeline::check_memory(at_minimum, source, false, 1024 * kGiB);
+    CHECK(fits.estimate.total_bytes <= pool);
+    CHECK_FALSE(fits.search_path.empty());
+    CHECK(fits.search_chunk > 0);
+
+    auto below                 = cfg;
+    below.memory_limit_mib     = minimum.memory_mib - 1;
+    const std::string smallest = "the smallest --memory-mib for nsamps_gulp " +
+                                 std::to_string(cfg.nsamps_gulp) + " is " +
+                                 std::to_string(minimum.memory_mib);
+    CHECK_THROWS_WITH(
+        frost::pipeline::check_memory(below, source, false, 1024 * kGiB),
+        ContainsSubstring(smallest));
+    // A default gulp is refused at its floor with the same minimum.
+    CHECK_THROWS_WITH(
+        frost::pipeline::check_memory(below, source, true, 1024 * kGiB),
+        ContainsSubstring(smallest));
     std::filesystem::remove_all(dir);
 }

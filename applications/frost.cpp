@@ -296,6 +296,11 @@ int main(int argc, char** argv) {
         ->check(CLI::Range(
             0,
             static_cast<int>(frost::config::SearchConfig::kMaxSubbandLevels)));
+    app.add_option("--waterfall-nbits", cfg.search.waterfall_nbits,
+                   "Bits per sample of the calibrated waterfall FDMT "
+                   "searches: 32 float (default), or 8 (128 + 8 codes per "
+                   "sigma, clipped): a quarter of the memory")
+        ->check(CLI::IsMember({8, 32}));
 
     CLI11_PARSE(app, argc, argv);
     // An input given on the command line replaces the other kind of input
@@ -513,6 +518,30 @@ int main(int argc, char** argv) {
                     memory.host_estimate.rfi_bytes / 1048576.0,
                     memory.host_estimate.fdmt_bytes / 1048576.0,
                     memory.host_estimate.postprocess_bytes / 1048576.0);
+            }
+        }
+        if (!memory.search_path.empty()) {
+            spdlog::info(
+                "FDMTBoxcar plan: {} path, chunk {} samples, "
+                "search latency {} samples ({:.2f} s)",
+                memory.search_path, memory.search_chunk, memory.search_latency,
+                static_cast<double>(memory.search_latency) * source.tsamp());
+        }
+        if (cfg.verbosity >= 1) {
+            // A few seconds on wide bands: only when asked for (-v).
+            try {
+                const auto minimum =
+                    frost::pipeline::minimum_memory(cfg, source);
+                spdlog::info(
+                    "Smallest --memory-mib for nsamps_gulp {}: {} (frost "
+                    "{:.1f} MiB, FDMTBoxcar {:.1f} MiB, {} path, chunk {})",
+                    cfg.nsamps_gulp, minimum.memory_mib,
+                    static_cast<double>(minimum.owned_bytes) / 1048576.0,
+                    static_cast<double>(minimum.engine_bytes) / 1048576.0,
+                    minimum.search_path, minimum.search_chunk);
+            } catch (const std::exception& e) {
+                spdlog::info("Smallest --memory-mib not available: {}",
+                             e.what());
             }
         }
         // A component budget is computed without constructing an FDMT engine.

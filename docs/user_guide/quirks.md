@@ -47,6 +47,19 @@ drops the rest, whatever their S/N. Use it as a guard against RFI storms.
 `time` counts from the start of the input. Use `--provenance`; `run.toml`
 records the start time.
 
+## A bright pulsar can hide pulses, its own and others
+
+`--max-cands-per-dm` keeps the brightest detections of each DM trial per
+gulp, and clustering joins detections that touch in time and DM. A pulsar
+hundreds of sigma bright fills every DM trial with its own detections and
+links successive pulses into one cluster: on CryoPAF data 26-50% of such a
+pulsar's pulses are written, and a burst in the same gulp can be crowded
+out. A shorter gulp or a larger `--max-cands-per-dm` keeps more pulses, at a
+large cost in clustering time: with `--max-cands-per-dm 128` such a search
+can fall below real time. With `--subband-levels` and the default (shortest)
+gulp, such a source can also overflow the pending candidates and stop the
+run; set `--nsamps-gulp`.
+
 ## NaN or infinity stops the run
 
 Float input with a non-finite sample is rejected with an error. frost does

@@ -121,6 +121,7 @@ See [RFI excision](../user_guide/rfi.md).
 | `--max-cands-per-dm N` | `16` | `search.max_cands_per_dm` | Detections kept per plane and DM trial. |
 | `--overflow-policy P` | `keep_brightest` | `search.overflow_policy` | Detections kept when a capacity is reached: `drop_new` (the first ones, unspecified which) or `keep_brightest` (the brightest per plane and DM trial, then per call; needs `--max-cands-per-dm` of at most 1024). |
 | `--max-giant-rate R` | `0` (off) | `search.max_giant_rate` | Cap on detections per minute of data, per plane. |
+| `--waterfall-nbits N` | `32` | `search.waterfall_nbits` | Bits per sample of the calibrated waterfall FDMT searches: `32` (float) or `8` (codes `128 + 8 z`, clipped at ±16σ). `8` stores the waterfall in a quarter of the memory on a GPU, where it is cleaned into codes chunk by chunk (not with zero-DM `subtract`/`zdot` or `--rfi-equalize`, which keep the float block too, nor on a CPU), for small GPUs; each detection's S/N moves by about 0.04σ. |
 
 See [The search](../user_guide/search.md).
 

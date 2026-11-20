@@ -10,7 +10,11 @@ namespace frost::prepare::rfi::detail {
 // The remedian median/MAD seed is refined by sigma clipping: on integer
 // data with an rms of a few counts the MAD is itself quantised and can be
 // ~30% off, which would turn a 5-sigma threshold into ~3.7 sigma. Returns
-// false for a channel with no variance at all.
+// false for a channel with no variance at all. When the clipped samples are
+// all equal (a channel railed at one code but for rare excursions), the
+// last estimate with spread is kept: their centred sum of squares is only
+// rounding residue, and a scale of ~1e-16 would blow any sample that is
+// later copied into the window up to ~1e16.
 constexpr double kClipSigma   = 4.5;
 constexpr int kClipIterations = 2;
 
@@ -45,14 +49,20 @@ inline bool refine_bandpass(
         const double cut = kClipSigma * s;
         double count     = 0.0;
         double sum       = 0.0;
+        float kept_lo    = 0.0F;
+        float kept_hi    = 0.0F;
         for (SizeType i = 0; i < m; ++i) {
             const double d = v[i * stride] - centre;
             if (std::abs(d) <= cut) {
+                kept_lo = count == 0.0 ? v[i * stride]
+                                       : std::min(kept_lo, v[i * stride]);
+                kept_hi = count == 0.0 ? v[i * stride]
+                                       : std::max(kept_hi, v[i * stride]);
                 count += 1.0;
                 sum += d;
             }
         }
-        if (count < 2.0) {
+        if (count < 2.0 || !(kept_hi > kept_lo)) {
             break;
         }
         const double shift = sum / count;

@@ -265,14 +265,21 @@ refine_bandpass(const float* v, int m, int stride, float& loc, float& scale) {
         const double cut = kClipSigma * s;
         double count     = 0.0;
         double sum       = 0.0;
+        float kept_lo    = 0.0F;
+        float kept_hi    = 0.0F;
         for (int i = 0; i < m; ++i) {
-            const double d = static_cast<double>(v[i * stride]) - centre;
+            const float x  = v[i * stride];
+            const double d = static_cast<double>(x) - centre;
             if (fabs(d) <= cut) {
+                kept_lo = count == 0.0 ? x : ord_min(kept_lo, x);
+                kept_hi = count == 0.0 ? x : ord_max(kept_hi, x);
                 count += 1.0;
                 sum += d;
             }
         }
-        if (count < 2.0) {
+        // Equal clipped samples: keep the last estimate with spread (see
+        // lib/cpu/bandpass_kernels.hpp).
+        if (count < 2.0 || !(kept_hi > kept_lo)) {
             break;
         }
         const double shift = sum / count;
@@ -348,13 +355,67 @@ template <typename F> void dispatch_dtype(DataType dtype, F&& f) {
     }
 }
 
+// Everything the write-back kernels read, by value. A launch covers
+// unflagged samples [t_lo, t_hi) and flagged rows flagged[f_lo, f_hi);
+// output column 0 is sample out_t0 (0 for the whole-block float waterfall,
+// the chunk's first halo sample for a chunked 8-bit clean). Cell counters
+// count only samples in [count_lo, count_hi), so halos are not counted
+// twice.
+struct ApplyParams {
+    int stride;
+    int nsamps;
+    int nchans;
+    int capacity;
+    int flip;
+    int window_len;
+    int nwin;
+    float clip;
+    int narrow;
+    int kspec;
+    int kchan;
+    int fill;    // FillMode
+    int zero_dm; // 0 none, 1 subtract, 2 zdot
+    int transform;
+    int equalize;
+    float eq_loc;
+    float eq_scale;
+    int chan_radius;
+    int time_radius;
+    uint64_t seed;
+    uint64_t block_index;
+    const float* loc_all;
+    const float* scale_all;
+    const float* inv_all;
+    const uint8_t* mask;
+    const uint8_t* time_flags;
+    const double* skeep;
+    const float* zdot_a;
+    const float* zdot_b;
+    const prepare::rfi::detail::Span* kspec_pos;
+    const prepare::rfi::detail::Span* kspec_neg;
+    const prepare::rfi::detail::Segment* seg_pos;
+    const prepare::rfi::detail::Segment* seg_neg;
+    const int* flagged;
+    int nflagged;
+    float* out;
+    int* counters; // narrow, kadane spectrum, kadane channel, fallbacks
+    int t_lo;
+    int t_hi;
+    int f_lo;
+    int f_hi;
+    int out_t0;
+    int count_lo;
+    int count_hi;
+};
+
 class DeviceRfi::Impl {
 public:
     Impl(dmt::Backend backend,
          int device_id,
          prepare::rfi::RfiConfig cfg,
          const prepare::rfi::BlockLayout& layout,
-         float baseline_length);
+         float baseline_length,
+         bool waterfall_codes);
 
     RfiDeviceOutput execute(std::span<const uint8_t> host,
                             SizeType stride,
@@ -367,6 +428,14 @@ public:
                                                    SizeType valid,
                                                    bool flip,
                                                    dmt::Stream stream);
+
+    dmt::DeviceSpan<const uint8_t>
+    codes_to_fdmt(SizeType nchans,
+                  SizeType nsamps,
+                  SizeType valid,
+                  bool flip,
+                  dmt::Stream stream,
+                  prepare::rfi::RfiReport& report);
 
     [[nodiscard]] SizeType memory_usage() const noexcept;
 
@@ -459,9 +528,44 @@ private:
                const std::vector<uint8_t>& time_flags,
                prepare::rfi::RfiReport& report);
 
-    // device_rfi_apply_cuda.cu: `--rfi-zero-dm poly` on m_normalized
-    // (FDMT order, `capacity` samples per channel), as
-    // RFICleaner::Impl::remove_polynomial does on the host.
+    // device_rfi_apply_cuda.cu: launches the write-back kernels for
+    // m_apply's ranges (set by the caller), on dtype D.
+    template <DataType D> void apply_range(cudaStream_t q);
+    // device_rfi_apply_cuda.cu: downloads the write-back counters into
+    // `report` and adds the time since `start` to report.t_apply.
+    void finish_apply(cudaStream_t q,
+                      Clock::time_point start,
+                      prepare::rfi::RfiReport& report);
+    // device_rfi_apply_cuda.cu: the chunked 8-bit clean (m_chunk.chunk > 0).
+    dmt::DeviceSpan<const uint8_t>
+    chunked_codes(cudaStream_t q,
+                  int nchans,
+                  int block,
+                  int valid,
+                  bool flip,
+                  prepare::rfi::RfiReport& report);
+
+    // device_rfi_apply_cuda.cu: `--rfi-zero-dm poly` on `x` (FDMT order,
+    // `capacity` samples per channel, column 0 at sample `t0`) for samples
+    // [t_lo, t_hi), as RFICleaner::Impl::remove_polynomial does on the
+    // host. prepare_polynomial() uploads the gulp's basis once.
+    int prepare_polynomial(cudaStream_t q, int nchans, bool flip);
+    // device_rfi_apply_cuda.cu: a block too short to clean, calibrated
+    // from the raw samples into `dest` (`capacity` samples per channel).
+    void normalize_short(cudaStream_t q,
+                         float* dest,
+                         int capacity,
+                         int nchans,
+                         int valid,
+                         bool flip);
+    void remove_polynomial(cudaStream_t q,
+                           float* x,
+                           int nchans,
+                           int capacity,
+                           int t0,
+                           int t_lo,
+                           int t_hi,
+                           int nterms);
     void remove_polynomial(
         cudaStream_t q, int nchans, int capacity, int valid, bool flip);
 
@@ -477,19 +581,26 @@ private:
     int m_device_id = 0;
     prepare::rfi::RfiConfig m_cfg;
     prepare::rfi::BlockLayout m_layout;
-    SizeType m_window_len          = 0;
-    SizeType m_smooth_radius       = 0;
-    SizeType m_time_radius         = 0;
-    SizeType m_chan_radius         = 0;
-    SizeType m_row_bytes           = 0;
-    bool m_narrow                  = false;
-    bool m_transform               = false; // subtract, zdot or equalise
-    bool m_rezero                  = false; // subtract or zdot
-    float m_eq_loc                 = 0.0F;
-    float m_eq_scale               = 1.0F;
-    float m_clip                   = 0.0F;
-    uint64_t m_block_index         = 0;
-    bool m_have_block              = false;
+    SizeType m_window_len    = 0;
+    SizeType m_smooth_radius = 0;
+    SizeType m_time_radius   = 0;
+    SizeType m_chan_radius   = 0;
+    SizeType m_row_bytes     = 0;
+    bool m_narrow            = false;
+    bool m_transform         = false; // subtract, zdot or equalise
+    bool m_rezero            = false; // subtract or zdot
+    float m_eq_loc           = 0.0F;
+    float m_eq_scale         = 1.0F;
+    float m_clip             = 0.0F;
+    uint64_t m_block_index   = 0;
+    bool m_have_block        = false;
+    // --waterfall-nbits 8: codes_to_fdmt() is the only output; with a
+    // non-zero chunk, execute() leaves the write-back to it (m_apply).
+    bool m_codes = false;
+    CodesChunk m_chunk;
+    bool m_apply_pending = false;
+    ApplyParams m_apply{};
+    std::vector<int> m_flagged_host;        // m_apply's flagged rows, ascending
     bool m_cleaned                 = false; // m_normalized holds this block
     SizeType m_block               = 0;
     SizeType m_nsamps              = 0;
@@ -515,6 +626,10 @@ private:
 
     mutable gpu::DeviceVector<uint8_t> m_bytes;
     gpu::DeviceVector<float> m_normalized;
+    // 8-bit codes of m_normalized (--waterfall-nbits 8).
+    gpu::DeviceVector<uint8_t> m_codes_out;
+    // Chunk scratch of the chunked 8-bit clean.
+    gpu::DeviceVector<float> m_scratch;
     gpu::DeviceVector<float> m_samples;
     gpu::DeviceVector<float> m_work;
     gpu::DeviceVector<float> m_work2;

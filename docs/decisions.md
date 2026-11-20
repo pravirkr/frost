@@ -23,6 +23,26 @@ deliberate decision recorded here in the same change.
   channels are zero.
 - Channel masks change the noise model inside dmt, per gulp and per row.
   There is no global rescaling of active channels.
+- `--waterfall-nbits 8` hands FDMTBoxcar the calibrated waterfall as
+  8-bit codes `128 + 8 z`, rounded half up and clipped to [0, 255]; dmt
+  reads them as packed input with `input_mean` 128 and `noise_sigma`
+  `sqrt(64 + 1/12)` (the rounding's variance in quadrature). Masked
+  channels and padding sit at 128, the code dmt gives channels a per-call
+  mask kills. Eight codes per sigma is a power of two (the product is
+  exact, so the code never depends on FMA contraction), costs 0.04-0.1% of
+  an injected pulse's S/N (rounding: 1/12 code^2 is 0.13% of the variance),
+  and clips a cell only beyond 16 sigma, far above the narrow-band
+  excision threshold; 4 codes per sigma cost 0.25%, 16 clip at 8 sigma
+  (calibration study "8-bit waterfall codes cost injected pulses little
+  S/N"). On real data each detection's S/N moves by the rounding noise
+  alone, about 0.036 sigma rms with no bias (Parkes UWL depth 4: 0.034
+  rms, mean -0.002), so rows near the threshold differ between the two.
+  The default stays float32; 8 bits is for small GPUs, where the waterfall
+  is frost's largest device buffer. The device cleans each block into codes
+  in time chunks (at least 16384 samples, four time-fill radii) with a
+  halo of the fill radius, rather than keeping a float block beside the
+  codes: on Parkes UWL depth 4 this halves the smallest budget (5367 MiB
+  instead of 10308 for float).
 - Unfinished candidates are held until dmt's candidate frontier minus
   `(cand_sep_time + 1) * boxcar_max`. End of input calls `drain()`.
 - FDMTBoxcar does no preprocessing: it takes a block and returns

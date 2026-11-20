@@ -33,6 +33,7 @@
 #include "lib/output/file_ledger.hpp"
 #include "lib/pipeline/engine_config.hpp"
 #include "lib/prepare/device_rfi.hpp"
+#include "lib/prepare/waterfall_codes.hpp"
 
 namespace frost::pipeline {
 
@@ -100,6 +101,18 @@ void log_rfi_report(const prepare::rfi::RfiReport& r) {
     spdlog::debug("RFI timing (s): bandpass {:.3f}, moments {:.3f}, scan "
                   "{:.3f}, flags {:.3f}, apply {:.3f}",
                   r.t_bandpass, r.t_moments, r.t_scan, r.t_flags, r.t_apply);
+}
+
+// The calibrated waterfall as 8-bit codes (lib/prepare/waterfall_codes.hpp).
+void quantise_waterfall(std::span<const float> waterfall,
+                        std::vector<uint8_t>& codes) {
+    codes.resize(waterfall.size());
+    const auto n = static_cast<std::ptrdiff_t>(waterfall.size());
+#pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        codes[static_cast<std::size_t>(i)] =
+            prepare::codes::quantise(waterfall[static_cast<std::size_t>(i)]);
+    }
 }
 
 } // namespace
@@ -454,7 +467,8 @@ public:
             // returns to the host (docs/decisions.md).
             m_device_rfi.emplace(m_exec.backend, m_exec.device, m_cfg.rfi,
                                  rfi_block_layout(source, m_block),
-                                 m_cfg.baseline_length);
+                                 m_cfg.baseline_length,
+                                 m_cfg.search.waterfall_nbits == 8);
         }
 #endif
         spdlog::info("device {}; FDMTBoxcar search; rfi={}",
@@ -476,11 +490,20 @@ public:
         const auto engine_memory        = m_engine.get_memory_usage();
         m_profile.engine_reported_bytes = engine_memory.total();
         spdlog::info("FDMTBoxcar allocated {:.1f} MiB of {} memory ({:.1f} "
-                     "MiB more on the host), chunk {} samples",
+                     "MiB more on the host), chunk {} samples, search "
+                     "latency {} samples",
                      static_cast<double>(engine_memory.budgeted()) / 1048576.0,
                      m_exec.backend == dmt::Backend::kCPU ? "host" : "device",
                      static_cast<double>(engine_memory.host) / 1048576.0,
-                     m_engine.get_chunk_nsamps());
+                     m_engine.get_chunk_nsamps(),
+                     m_engine.get_search_latency());
+        for (const auto& plane : m_engine.get_search_plans()) {
+            m_profile.planes.push_back({.subband_level = plane.subband_level,
+                                        .subband_idx   = plane.subband_idx,
+                                        .staggered     = plane.staggered,
+                                        .f_low_mhz     = plane.f_low_mhz,
+                                        .f_high_mhz    = plane.f_high_mhz});
+        }
         m_profile.postprocess_reserved_bytes = m_postprocess.memory_usage();
         m_profile.threads                    = m_exec.nthreads;
         m_profile.dm_trials = m_engine.get_plan().get_dm_grid_final().size();
@@ -530,6 +553,16 @@ private:
                  bool final = false) {
         m_profile.dropped_global += result.dropped_global;
         m_profile.dropped_per_dm += result.dropped_per_dm;
+        if (result.plane_counts.size() == m_profile.planes.size()) {
+            for (std::size_t i = 0; i < result.plane_counts.size(); ++i) {
+                const auto& c = result.plane_counts[i];
+                auto& p       = m_profile.planes[i];
+                p.detected += c.total_detected;
+                p.emitted += c.emitted_count;
+                p.dropped_global += c.dropped_global;
+                p.dropped_per_dm += c.dropped_per_dm;
+            }
+        }
         if (result.overflowed() && !m_overflow_warned) {
             spdlog::warn(
                 "FDMTBoxcar candidate capacity exceeded: dropped {} per DM "
@@ -543,9 +576,16 @@ private:
         }
         // Host results are synchronous; device results were copied back
         // (stream synchronized) before publish, so the frontier is current.
+        const auto frontier =
+            static_cast<SizeType>(m_engine.get_candidate_frontier());
         const auto processed = m_postprocess.execute(
-            result, m_profile.samples_read, duration_samples, final,
-            static_cast<SizeType>(m_engine.get_candidate_frontier()));
+            result, m_profile.samples_read, duration_samples, final, frontier);
+        spdlog::debug("Candidates: {} from FDMTBoxcar (dropped {} per DM, {} "
+                      "globally), frontier {}, {} pending after "
+                      "post-processing",
+                      result.candidates.size(), result.dropped_per_dm,
+                      result.dropped_global, frontier,
+                      processed.pending_candidates);
         m_profile.cluster_s += processed.cluster_s;
         m_profile.dedup_s += processed.dedup_s;
         m_profile.peak_pending_candidates = std::max(
@@ -561,6 +601,23 @@ private:
         }
     }
 
+    // Planes that lost detections to the capacity, so a starved sub-band
+    // plane shows in -v output.
+    void log_plane_drops() const {
+        if (m_profile.planes.size() < 2)
+            return;
+        for (const auto& p : m_profile.planes) {
+            if (p.dropped_global == 0 && p.dropped_per_dm == 0)
+                continue;
+            spdlog::info("Plane {}.{}{} ({:.2f}-{:.2f} MHz): {} of {} "
+                         "detections dropped ({} per DM, {} globally)",
+                         p.subband_level, p.subband_idx,
+                         p.staggered ? " staggered" : "", p.f_low_mhz,
+                         p.f_high_mhz, p.dropped_global + p.dropped_per_dm,
+                         p.detected, p.dropped_per_dm, p.dropped_global);
+        }
+    }
+
     void flush() {
         if (m_flushed)
             return;
@@ -573,6 +630,7 @@ private:
         m_profile.dedisp_s += seconds_since(t);
         publish(result, m_last_nread, true);
         m_flushed = true;
+        log_plane_drops();
         if (m_profile.samples_read > 0 && m_profile.samples_searched == 0 &&
             m_profile.candidates == 0) {
             spdlog::warn("Cold prefix of {} samples left nothing to search: "
@@ -602,18 +660,25 @@ private:
         std::span<const float> waterfall;
         // Effective channel mask of this gulp, in input channel order.
         std::span<const uint8_t> mask;
+        const bool codes = m_cfg.search.waterfall_nbits == 8;
 #ifdef FROST_ENABLE_GPU
         dmt::DeviceSpan<const float> device_waterfall;
+        dmt::DeviceSpan<const uint8_t> device_codes;
         if (m_device_rfi) {
             const auto cleaned = m_device_rfi->execute(
                 {gulp.data, nread * m_stride}, m_stride, nread, m_block,
                 m_device_buffer->stream());
-            report           = cleaned.report;
-            m_gulp_mask      = cleaned.channel_mask;
-            mask             = m_gulp_mask;
-            device_waterfall = m_device_rfi->normalize_to_fdmt(
-                m_nchans, m_block, nread, m_df < 0.0,
-                m_device_buffer->stream());
+            report      = cleaned.report;
+            m_gulp_mask = cleaned.channel_mask;
+            mask        = m_gulp_mask;
+            if (codes)
+                device_codes = m_device_rfi->codes_to_fdmt(
+                    m_nchans, m_block, nread, m_df < 0.0,
+                    m_device_buffer->stream(), report);
+            else
+                device_waterfall = m_device_rfi->normalize_to_fdmt(
+                    m_nchans, m_block, nread, m_df < 0.0,
+                    m_device_buffer->stream());
         } else
 #endif
         {
@@ -623,8 +688,13 @@ private:
                 {gulp.data, m_block * m_stride}, nread);
             report = m_rfi.report();
             mask   = m_rfi.channel_mask();
+            if (codes)
+                quantise_waterfall(waterfall, m_codes);
 #ifdef FROST_ENABLE_GPU
-            if (m_device_buffer)
+            if (m_device_buffer && codes)
+                device_codes =
+                    m_device_buffer->upload(std::span<const uint8_t>(m_codes));
+            else if (m_device_buffer)
                 device_waterfall = m_device_buffer->upload(waterfall);
 #endif
         }
@@ -668,11 +738,19 @@ private:
         dmt::CandidateResultView result;
 #ifdef FROST_ENABLE_GPU
         if (m_device_buffer) {
-            (void)m_engine.execute(device_waterfall, kill_mask,
-                                   m_device_buffer->stream());
+            if (codes)
+                (void)m_engine.execute(device_codes, kill_mask,
+                                       m_device_buffer->stream());
+            else
+                (void)m_engine.execute(device_waterfall, kill_mask,
+                                       m_device_buffer->stream());
             result = m_engine.copy_result(m_device_buffer->stream());
         } else
 #endif
+            if (codes)
+            result =
+                m_engine.execute(std::span<const uint8_t>(m_codes), kill_mask);
+        else
             result = m_engine.execute(waterfall, kill_mask);
         m_profile.dedisp_s += seconds_since(t);
         const SizeType previous = m_profile.samples_read - nread;
@@ -696,6 +774,8 @@ private:
     // Static zaps in input order: the engine's constructor mask. Per-gulp
     // masks equal to it are passed as empty spans.
     std::vector<uint8_t> m_static_mask, m_fdmt_mask, m_gulp_mask;
+    // Host 8-bit codes of the waterfall (--waterfall-nbits 8 on the CPU).
+    std::vector<uint8_t> m_codes;
     dmt::algorithms::FDMTBoxcar m_engine;
     search::CandidatePostprocessPlan m_postprocess;
 #ifdef FROST_ENABLE_GPU

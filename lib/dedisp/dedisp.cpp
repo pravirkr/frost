@@ -62,10 +62,9 @@ std::vector<float> generate_snr_loss_grid(const DedispPlanConfig& cfg) {
     // dmt's grid ends at dm_max (the Levin rule overshoots it), so a range
     // whose largest delay rounds to 0 samples leaves FDMT nothing to do.
     const double max_delay =
-        static_cast<double>(dmt::kDispConstLK) *
-        std::max(std::abs(cfg.dm_min), std::abs(cfg.dm_max)) *
-        ((1.0 / (grid.f_min * grid.f_min)) -
-         (1.0 / (grid.f_max * grid.f_max))) /
+        dmt::dispersion_delay(
+            std::max(std::abs(cfg.dm_min), std::abs(cfg.dm_max)), grid.f_min,
+            grid.f_max) /
         cfg.dt;
     if (!(max_delay >= 0.5)) {
         throw std::invalid_argument(

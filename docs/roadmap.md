@@ -21,17 +21,41 @@ the total false-alarm rate, or a trials-corrected significance column.
   `S + W - 1` endpoints after a change with the OR-mask variance; a
   measurable loss there would justify exact transition variances in dmt.
 - **GPU validation** of the masked device path.
-- **`drain()` staging (dmt).** On the skewed-window path a sub-band search
-  drains by pushing float gulps of zeros through the host-memory
-  `execute()`: one gulp of zeros on the host and a device staging block of
-  the same size. frost plans for both whenever `--subband-levels > 0`, which
-  costs a whole gulp of device and host memory: on Parkes UWL it keeps
-  `--subband-levels 2` out of 10 GiB (3.5 GiB of drain block at the
-  shortest gulp) and shortens host-RFI gulps. A device-memory drain in dmt
-  would remove it.
-- **Pre-flight memory estimate** for dmt's per-call mask noise tables,
-  which `FDMTBoxcar::estimate_memory()` leaves out and dmt charges at the
-  first masked gulp.
+- **Per-call candidate capacity across FDMT paths.** `max_cands_per_dm`
+  bounds each DM row per FDMTBoxcar call. The skewed-window path searches
+  sub-band rows late, by their lag, and drains in an extra call, so a
+  saturated row keeps a different set of detections than on the tree path.
+  frost's post-processing gives the same rows for the same raw detections
+  whatever the call split (pinned by a small-budget test), so the
+  differences come only from saturated rows: the depth-4 UWL burst gives
+  1013 rows on the tree path and 1021 at `--memory-mib 12288`, with the
+  same top rows, all differences at most 9 sigma, and 90 of the 94 follow
+  from DM rows with at least `max_cands_per_dm` raw detections on either
+  path (the rest from equal-S/N peaks reported a few samples apart and
+  S/N differences of 1e-4). Choosing an FDMT path by memory therefore
+  changes faint candidates near RFI; a per-row cap over the stream rather
+  than the call would remove it (dmt).
+- **Sub-band searches on 8-10 GB GPUs.** With `--waterfall-nbits 8` a
+  depth-4 Parkes UWL search (DM 100-1100, shortest gulp 140288) plans from
+  5367 MiB (float32: 10308) and runs at 7168 MiB in 5.7 GiB of device
+  memory, but at 0.7-0.9x real time below 10 GiB (1.4x with the whole
+  GPU): FDMTBoxcar slows near its minimum, and host clustering takes 7 s
+  of the 17 s file. Remaining: dmt's packed-input FDMT is 25-40% slower
+  than float at a full budget on CryoPAF data (dmt), and the raw block
+  could stream through the device in pieces (another 0.9 GiB on UWL).
+- **Bright periodic sources.** On CryoPAF data with S/N ~300 pulsars in every
+  beam, 26-50% of the pulses are written at gulp 65536 (13-17% at 262144).
+  Two causes, separated on one gulp of 66 pulses: `max_cands_per_dm` per
+  engine call (the pulsar gives ~2000 detections per DM row per gulp; at 16
+  only 42 pulses keep a detection near their DM) and friends-of-friends
+  clustering, which with `cand_sep_dm` 200 chains successive pulses through
+  their wings at other DMs into one row (8 of 66 written at cap 128;
+  `--cand-sep-dm 10` writes 59 at depth 0, but at sub-band depth 1 it lowers
+  recovery: 53 -> 26 of 66 on the same gulp). A larger cap multiplies
+  clustering time (up to 461 s per 605 s). A
+  burst in the same gulp can be crowded out the same way. Open: clustering defaults or a chaining guard, and a cap per
+  unit of time (dmt). With the default (shortest) sub-band gulp the pending
+  store overflows on these sources and the run stops.
 - **Post-processing estimate for sub-band searches.** The estimate charges
   about 1.8 KB per `max_candidates` + `max_pending_candidates` slot, and a
   depth-4 search raises `max_candidates` to 2.94M on Parkes UWL: 10.4 GB
@@ -41,7 +65,11 @@ the total false-alarm rate, or a trials-corrected significance column.
   measurements on longer, RFI-heavy data, since overflow is an error.
 - Pending candidates can grow for as long as an excursion stays open;
   `max_pending_candidates` still fails explicitly. Decide whether long
-  excursions need a splitting policy.
+  excursions need a splitting policy. On the skewed-window path the
+  candidate frontier trails the stream by the search latency (up to the
+  band's dispersion delay, about a floor gulp), so frost holds about one
+  more gulp of raw rows: 258k peak pending instead of 69k on the UWL
+  burst, a few tens of MB.
 
 ### Calibration
 

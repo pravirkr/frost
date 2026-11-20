@@ -12,6 +12,7 @@
 #include <psrio/formats/psrdada.hpp>
 #endif
 #include <psrio/formats/sigproc.hpp>
+#include <spdlog/spdlog.h>
 
 #include <frost/pipeline/input.hpp>
 
@@ -29,6 +30,26 @@ void require_searchable(const psrio::BlockSource& source) {
         throw std::invalid_argument("frost: input has no frequency channels");
     }
     (void)to_data_type(source.sample_type());
+}
+
+// A search-mode file whose NSTOT ends rows before its last sub-integration
+// (some backends write the planned or first-block count): psrio reads only
+// NSTOT samples, so the rest would go unsearched without a word.
+void warn_short_nstot(const std::vector<std::filesystem::path>& paths) {
+    for (const auto& path : paths) {
+        const psrio::formats::psrfits::SearchFile file(path);
+        const auto rows  = file.nrows();
+        const auto nsblk = file.subint_samples();
+        if (rows < 2 || file.nsamples() >= (rows - 1) * nsblk)
+            continue;
+        spdlog::warn("{}: NSTOT is {} samples but the file holds {} "
+                     "sub-integrations of {} ({} samples); only the first "
+                     "{} ({:.1f} s) are read and searched. Fix NSTOT in the "
+                     "file to search the rest",
+                     path.string(), file.nsamples(), rows, nsblk, rows * nsblk,
+                     file.nsamples(),
+                     static_cast<double>(file.nsamples()) * file.tsamp());
+    }
 }
 
 } // namespace
@@ -72,6 +93,7 @@ psrio::BlockSource open_input(const config::InputConfig& input) {
     }
 
     if (psrio::formats::psrfits::is_search_path(paths.front())) {
+        warn_short_nstot(paths);
         // Calibrated, weighted Stokes I (the reader's default decoding).
         psrio::BlockSource stream{psrio::formats::psrfits::SearchStream(paths)};
         if (input.psrfits_nbits == 32) {

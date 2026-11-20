@@ -27,6 +27,23 @@ It applies to the backend that runs the search: host RAM on a CPU run,
 device memory on a GPU run. The dedispersion engine gets that budget less
 frost's own buffers in the same memory.
 
+`-v` logs the smallest `--memory-mib` that plans at the gulp, with frost's
+and FDMTBoxcar's shares, and the FDMT path FDMTBoxcar chose; a refused
+limit names the smallest one too. A smaller budget makes the search
+slower: FDMTBoxcar processes the gulp in smaller pieces (on Parkes UWL its
+time doubles at twice the minimum and grows tenfold at the minimum), and on
+the skewed-window path it
+reports candidates later (its search latency, up to the band's dispersion
+delay).
+
+`--waterfall-nbits 8` passes the cleaned waterfall to the search as 8-bit
+codes (8 per noise sigma) instead of float32. On a GPU this removes
+frost's largest buffer: each block is cleaned straight into codes, a chunk
+at a time. With `--rfi-zero-dm subtract` or `zdot`, or `--rfi-equalize`, and
+on a CPU run, the float waterfall is kept beside the codes, so memory grows
+rather than shrinks. S/N changes by about 0.04 sigma per detection, so rows near the
+threshold can differ; see [Running on a GPU](gpu.md) for measured budgets.
+
 A GPU run is also checked against the host memory available to the job
 (including a batch-system cgroup limit, as under HTCondor or Slurm): raw
 input, and the cleaned data when RFI excision runs on the host, stay in
@@ -52,7 +69,9 @@ each stage (read, RFI and its passes, FDMT and matched filtering,
 clustering, sub-band merging, writing) with each stage's speed relative to
 real time. Below it come the samples read and searched, the number of DM
 trials, threads and candidates, memory capacities and any dropped
-detections. `-vv` logs stage timings for every gulp.
+detections. For a sub-band search a table follows with each searched
+plane's band and its detections, rows passed on, and detections dropped by
+the per-DM and global capacities. `-vv` logs stage timings for every gulp.
 
 ## Provenance
 

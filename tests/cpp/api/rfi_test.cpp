@@ -375,7 +375,10 @@ TEST_CASE("Broad-band excision replaces a wideband burst with nearby "
           "unflagged samples of the same channel",
           "[rfi]") {
     auto in = make_noise(4096, 64, 11);
-    for (SizeType t = 2000; t < 2004; ++t) {
+    // Inside one calibration window (1000 samples): every source within the
+    // fill radius shares its level, so the copy is exact. Across a window
+    // boundary sources are carried in noise units (tested below).
+    for (SizeType t = 2500; t < 2504; ++t) {
         for (SizeType c = 0; c < in.nchans; ++c) {
             in.at(t, c) += 8.0F * in.sigma[c];
         }
@@ -397,11 +400,11 @@ TEST_CASE("Broad-band excision replaces a wideband burst with nearby "
     CHECK(r.report.samps_broad <= 6);
     // Time-fill radius: baseline_length / (8 tsamp).
     constexpr SizeType kRadius = 125;
-    for (SizeType t = 2000; t < 2004; ++t) {
+    for (SizeType t = 2500; t < 2504; ++t) {
         for (SizeType c = 0; c < in.nchans; ++c) {
             bool from_neighbour = false;
             for (SizeType s = t - kRadius; s <= t + kRadius; ++s) {
-                if ((s < 2000 || s >= 2004) && r.out.at(t, c) == in.at(s, c)) {
+                if ((s < 2500 || s >= 2504) && r.out.at(t, c) == in.at(s, c)) {
                     from_neighbour = true;
                     break;
                 }
@@ -959,6 +962,42 @@ TEST_CASE("normalized RFI calibrates channel noise and preserves input",
         const double delta = out[dst * b.nsamps + 1] - out[dst * b.nsamps];
         CHECK(delta * (b.at(1, c) - b.at(0, c)) >= 0.0);
     }
+}
+
+TEST_CASE("normalized RFI refills a flagged row across a calibration window "
+          "in noise units",
+          "[rfi][normalized]") {
+    // The input's level and gain jump at a calibration window boundary (a
+    // backend rescaling per sub-integration). A burst just after it is
+    // refilled from samples up to the time-fill radius away, some in the
+    // window before: those must arrive in noise units, not at their level.
+    auto b = make_noise(4096, 64, 29);
+    for (SizeType t = 0; t < 1000; ++t) {
+        for (SizeType c = 0; c < b.nchans; ++c) {
+            b.at(t, c) =
+                (10.0F * b.base[c]) + (50.0F * (b.at(t, c) - b.base[c]));
+        }
+    }
+    for (SizeType t = 1002; t < 1006; ++t) {
+        for (SizeType c = 0; c < b.nchans; ++c) {
+            b.at(t, c) += 8.0F * b.sigma[c];
+        }
+    }
+    auto bytes        = pack(b, DataType::kFloat32);
+    auto cfg          = quiet();
+    cfg.broad.enabled = true;
+    // Windows of 1000 samples; the time-fill radius is 125.
+    RFICleaner cleaner(cfg, layout_for(b, DataType::kFloat32), 1.0F);
+    const auto out = cleaner.execute_normalized(bytes);
+    REQUIRE(cleaner.report().samps_broad >= 4);
+    float worst = 0.0F;
+    for (SizeType c = 0; c < b.nchans; ++c) {
+        for (SizeType t = 990; t < 1020; ++t) {
+            worst = std::max(worst, std::abs(out[(c * b.nsamps) + t]));
+        }
+    }
+    // Draws of unit-variance noise: a few sigma at most.
+    CHECK(worst < 6.0F);
 }
 
 TEST_CASE("broadband RFI does not mistake a late noise majority for outliers",

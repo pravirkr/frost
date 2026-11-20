@@ -297,3 +297,53 @@ TEST_CASE("injection recovery study follows peaks through candidate processing",
         REQUIRE(processed.good());
     }
 }
+
+TEST_CASE("8-bit waterfall codes cost injected pulses little S/N",
+          "[calibration][codes]") {
+    // Same observation, same calibration: the float waterfall against its
+    // codes at 4, 8 (frost's) and 16 codes per sigma. The rounding adds
+    // 1/(12 s^2) of the noise variance; clipping at 128/s sigma per cell
+    // only touches bright pulses (amplitude scale 8: 24 sigma per cell).
+    auto output = csv("codes.csv");
+    if (output.is_open()) {
+        output << "scenario,seed,amplitude_scale,codes_per_sigma,pulse,"
+                  "float_snr,codes_snr,ratio\n";
+    }
+    const auto seeds =
+        study_seeds("FROST_CALIBRATION_RECOVERY_SEEDS", 2, 1, 64);
+    const auto cases = scenarios();
+    for (uint32_t seed = kSeed; seed < kSeed + seeds; ++seed) {
+        for (const float amplitude_scale : {0.5F, 1.0F, 2.0F, 8.0F}) {
+            const auto observation = make_observation(seed, amplitude_scale);
+            for (const auto& scenario : {cases[0], cases[2]}) {
+                const auto reference = run_recovery(scenario, observation);
+                for (const float per_sigma : {4.0F, 8.0F, 16.0F}) {
+                    const auto coded =
+                        run_recovery(scenario, observation, {}, per_sigma);
+                    for (SizeType i = 0; i < reference.pulses.size(); ++i) {
+                        const auto& want = reference.pulses[i];
+                        const auto& got  = coded.pulses[i];
+                        INFO(scenario.name << " seed " << seed << " scale "
+                                           << amplitude_scale << " per_sigma "
+                                           << per_sigma << " "
+                                           << kPulses[i].name);
+                        if (want.raw_snr < 10)
+                            continue;
+                        const double ratio = got.raw_snr / want.raw_snr;
+                        if (output.is_open()) {
+                            output << scenario.name << ',' << seed << ','
+                                   << amplitude_scale << ',' << per_sigma << ','
+                                   << kPulses[i].name << ',' << want.raw_snr
+                                   << ',' << got.raw_snr << ',' << ratio
+                                   << '\n';
+                        }
+                        // frost's 8 codes per sigma: within 1% below the
+                        // clipping level (16 sigma per cell).
+                        if (per_sigma == 8.0F && amplitude_scale <= 2.0F)
+                            CHECK(std::abs(ratio - 1.0) < 0.01);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -12,6 +13,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <frost/config/config.hpp>
 #include <frost/pipeline/input.hpp>
@@ -253,6 +256,44 @@ TEST_CASE("search-mode PSRFITS is searched as calibrated Stokes I",
         in.files = {sf, fil};
         CHECK_THROWS(frost::pipeline::open_input(in));
     }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a PSRFITS NSTOT short of the file's rows is reported",
+          "[input][psrfits]") {
+    const auto dir     = frost::test::unique_temp_dir("psrfits_nstot");
+    const auto s       = spec();
+    const auto samples = frost::testing::fake_samples(s, {});
+    // Four sub-integrations of 2048, NSTOT one block: psrio reads 2048.
+    const auto short_sf = frost::testing::write_fake_psrfits(
+        (dir / "short.sf").string(), s, samples, 2048, 0.0, 2048);
+    const auto full_sf = frost::testing::write_fake_psrfits(
+        (dir / "full.sf").string(), s, samples, 2048, 0.0, kNSamps);
+
+    std::ostringstream captured;
+    auto previous = spdlog::default_logger();
+    auto logger   = std::make_shared<spdlog::logger>(
+        "nstot", std::make_shared<spdlog::sinks::ostream_sink_mt>(captured));
+    logger->set_level(spdlog::level::warn);
+    logger->set_pattern("%v");
+    spdlog::set_default_logger(logger);
+    frost::config::InputConfig in;
+    in.files          = {short_sf};
+    const auto shortn = frost::pipeline::open_input(in).nsamples();
+    logger->flush();
+    const auto warned = captured.str();
+    captured.str("");
+    in.files         = {full_sf};
+    const auto fulln = frost::pipeline::open_input(in).nsamples();
+    logger->flush();
+    const auto quiet = captured.str();
+    spdlog::set_default_logger(previous);
+
+    CHECK(shortn == 2048);
+    CHECK_THAT(warned, ContainsSubstring("NSTOT is 2048 samples but the file "
+                                         "holds 4 sub-integrations of 2048"));
+    CHECK(fulln == kNSamps);
+    CHECK(quiet.empty());
     std::filesystem::remove_all(dir);
 }
 

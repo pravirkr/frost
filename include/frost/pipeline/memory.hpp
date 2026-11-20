@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
 
 #include <psrio/block_source.hpp>
 
@@ -71,6 +72,26 @@ struct MemoryCheck {
     // boxcar_max, rounded up to 1024): frost's buffers grow with the gulp
     // and dmt streams the blocks, so a longer gulp only buys a little speed.
     bool subband_floor = false;
+    // FDMTBoxcar's plan at gulp_used and its budget, from
+    // FDMTBoxcar::estimate_memory(): the transform path ("tree" for the
+    // tree path), the chunk, and the search latency (samples a sample
+    // waits before every row has searched it; drain() searches the last
+    // ones at end of input). Empty/0 when FDMTBoxcar did not fit.
+    std::string search_path;
+    SizeType search_chunk   = 0;
+    SizeType search_latency = 0;
+};
+
+/** The smallest memory limit for one configuration at its nsamps_gulp. */
+struct MinimumMemory {
+    // Smallest --memory-mib (MiB, rounded up) that plans: frost's own
+    // buffers in the selected pool plus FDMTBoxcar's minimum, over the
+    // 90% that frost hands out.
+    SizeType memory_mib   = 0;
+    SizeType owned_bytes  = 0; // frost's buffers, with their headroom
+    SizeType engine_bytes = 0; // FDMTBoxcar's smallest max_memory_bytes
+    std::string search_path;   // FDMTBoxcar's path at that budget
+    SizeType search_chunk = 0;
 };
 
 /**
@@ -100,6 +121,16 @@ MemoryCheck check_host_memory(config::PipelineConfig& cfg,
  * only host memory of a GPU run does not fit, a default gulp is lowered as
  * far as its floor; otherwise `host_exceeded` is set and nothing throws. Plan
  * metadata is constructed, but no FDMT engine/workspace is allocated. */
+/**
+ * The smallest memory limit (`memory_limit_mib`) at which `cfg` plans at
+ * cfg.nsamps_gulp on its selected backend, from
+ * `FDMTBoxcar::estimate_minimum_memory()` (a few seconds on wide bands:
+ * call it once per configuration). It ignores what the machine has.
+ * Throws as `check_memory()` would for anything but the budget.
+ */
+MinimumMemory minimum_memory(const config::PipelineConfig& cfg,
+                             const psrio::BlockSource& source);
+
 /** The smallest gulp `cfg` accepts: the plan's max_delay (with the
  * coherent causal delay) plus boxcar_max, rounded up to 1024 samples. */
 SizeType floor_gulp(const config::PipelineConfig& cfg,

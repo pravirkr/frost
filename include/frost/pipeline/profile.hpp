@@ -18,6 +18,21 @@ struct DedispStepTiming {
     double seconds = 0.0;
 };
 
+/** One searched FDMTBoxcar plane (full band or a sub-band) and its
+ * candidate counters summed over the run. A plane that drops many of its
+ * detections while others drop none was starved by the capacity. */
+struct PlaneProfile {
+    SizeType subband_level  = 0; // 0: full band
+    SizeType subband_idx    = 0;
+    bool staggered          = false;
+    double f_low_mhz        = 0.0;
+    double f_high_mhz       = 0.0;
+    SizeType detected       = 0;
+    SizeType emitted        = 0;
+    SizeType dropped_global = 0;
+    SizeType dropped_per_dm = 0;
+};
+
 /**
  * Wall-clock accounting for one pipeline run. OpenMP regions are timed
  * once, not summed across threads. Stage seconds can add up to more
@@ -56,8 +71,11 @@ struct RunProfile {
     SizeType dm_trials                  = 0; // full-band trial count
     SizeType candidates                 = 0;
     SizeType wide_boxcars = 0; // written rows with width >= kWideBoxcarSamples
-    int threads           = 1;
-    float tsamp           = 0.0F;
+    // FDMTBoxcar's searched planes, in its search order (one when the
+    // search has no sub-bands).
+    std::vector<PlaneProfile> planes;
+    int threads = 1;
+    float tsamp = 0.0F;
 };
 
 /** Fixed-column table: seconds, percent of wall, and

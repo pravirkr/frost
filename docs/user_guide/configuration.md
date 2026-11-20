@@ -82,6 +82,7 @@ cand_sep_dm_smear      = 8.0           # physical DM tolerance; 0 = trials only
 max_giant_rate         = 0.0           # detections per minute per plane; <= 0 off
 subband_levels         = 0             # 0 full band; each level halves again
 subband_dedup          = "transitive"  # transitive | seeded
+waterfall_nbits        = 32            # 32 float, or 8: codes 128 + 8 z (small GPUs)
 
 [output]
 output_dir     = "."

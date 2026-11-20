@@ -18,6 +18,7 @@
 #include <frost/prepare/rfi.hpp>
 
 #include "lib/cuda/gpu_utils.cuh"
+#include "lib/prepare/waterfall_codes.hpp"
 
 using frost::DataType;
 using frost::SizeType;
@@ -177,6 +178,69 @@ TEST_CASE("device integer neighbour RFI matches RFICleaner", "[gpu][parity]") {
     REQUIRE(full_out.report.cells_narrow == hr.cells_narrow);
     REQUIRE(full_out.report.fill_fallbacks == hr.fill_fallbacks);
     CHECK(max_abs_diff(got, view) <= kFloatFillAbsTol);
+}
+
+// Per-row rescaled input (CryoPAF/Boreas 2-bit PSRFITS after 8-bit
+// requantisation): a channel railed at one code with rare excursions, and
+// every channel's level and gain jumping at a calibration window boundary
+// right before a broad-band burst. Device and host must agree, and refills
+// must arrive in noise units.
+TEST_CASE("device RFI matches RFICleaner on railed and rescaled channels",
+          "[gpu][parity]") {
+    if (!have_device()) {
+        SKIP("no CUDA or HIP device is visible");
+    }
+    constexpr SizeType kNchans = 64;
+    constexpr SizeType kNsamps = 4096;
+    constexpr float kBaseline  = 1.0F; // windows of 1000 samples
+    const auto layout          = layout_for(kNchans, kNsamps, DataType::kUInt8);
+    RfiConfig cfg;
+    cfg.broad.enabled  = true;
+    cfg.narrow.enabled = GENERATE(true, false);
+    INFO("narrow " << cfg.narrow.enabled);
+    std::vector<uint8_t> gulp(kNsamps * kNchans, 0);
+    for (SizeType t = 0; t < kNsamps; ++t) {
+        for (SizeType c = 0; c < kNchans; ++c) {
+            const auto x = noise_byte(t, c);
+            // Window 0: a tenth of the gain at a fifth of the level.
+            gulp[(t * kNchans) + c] =
+                t < 1000 ? static_cast<uint8_t>(8U + ((x - 40U) / 10U)) : x;
+        }
+        // Railed channel: code 0 but for rare 5s and 20s.
+        gulp[(t * kNchans) + 7] = t % 31 == 0 ? 5 : (t % 337 == 0 ? 20 : 0);
+    }
+    for (SizeType t = 1002; t < 1006; ++t) {
+        for (SizeType c = 0; c < kNchans; ++c) {
+            gulp[(t * kNchans) + c] = 255;
+        }
+    }
+    const bool flip = layout.df < 0.0;
+    std::vector<float> got;
+    frost::pipeline::device::RfiDeviceOutput out;
+    {
+        cudaStream_t queue = nullptr;
+        FROST_CUDA_CHECK(cudaStreamCreate(&queue));
+        DeviceRfi device(kBackend, 0, cfg, layout, kBaseline);
+        got = device_normalized(device, gulp, kNchans, kNchans, kNsamps,
+                                kNsamps, flip, queue, &out);
+        FROST_CUDA_CHECK(cudaStreamDestroy(queue));
+    }
+    RFICleaner host(cfg, layout, kBaseline);
+    auto gulp_host  = gulp;
+    const auto view = host.execute_normalized(gulp_host);
+    const auto mask = host.channel_mask();
+    REQUIRE(std::equal(out.channel_mask.begin(), out.channel_mask.end(),
+                       mask.begin(), mask.end()));
+    REQUIRE(out.report.samps_flagged == host.report().samps_flagged);
+    REQUIRE(host.report().samps_broad >= 4);
+    CHECK(max_abs_diff(got, view) <= kFloatFillAbsTol);
+    float worst = 0.0F;
+    for (const float v : view) {
+        worst = std::max(worst, std::abs(v));
+    }
+    // Railed codes and refills stay within a few tens of sigma (the
+    // railed channel's 20s are ~20 of its excursion rms); never 1e2+.
+    CHECK(worst < 50.0F);
 }
 
 // Spectral moments, IQRM and mask growth accumulate per-window channel
@@ -625,6 +689,151 @@ TEST_CASE("device RFI matches RFICleaner for every strategy", "[gpu][parity]") {
         CHECK(out.report.fill_fallbacks == hr.fill_fallbacks);
         CHECK(max_abs_diff(got, want) <= kFloatFillAbsTol);
         CHECK(max_abs_diff(got_tail, want_tail) <= kFloatFillAbsTol);
+    }
+}
+
+// With --waterfall-nbits 8 the device cleans the block chunk by chunk
+// straight into codes, without the whole float waterfall: the codes must be
+// those of the float path, cell for cell, with the same counters, including
+// flagged rows that straddle chunk boundaries and a short tail block.
+TEST_CASE("chunked device codes equal the quantised float waterfall",
+          "[gpu][parity]") {
+    if (!have_device())
+        SKIP("no CUDA or HIP device is visible");
+    using ZM                   = ZeroDMMode;
+    const StrategyCase cases[] = {
+        {"defaults", [](RfiConfig&) {}, DataType::kUInt8},
+        {"poly", [](RfiConfig& c) { c.zero_dm = ZM::kPoly; }, DataType::kUInt8},
+        {"fill noise", [](RfiConfig& c) { c.fill = FillMode::kNoise; },
+         DataType::kUInt8},
+        {"fill mean", [](RfiConfig& c) { c.fill = FillMode::kMean; },
+         DataType::kUInt8},
+        {"kadane and dropout",
+         [](RfiConfig& c) {
+             c.dropout.enabled         = true;
+             c.kadane_spectrum.enabled = true;
+             c.kadane_channel.enabled  = true;
+         },
+         DataType::kUInt8},
+        {"subtract (whole block)",
+         [](RfiConfig& c) { c.zero_dm = ZM::kSubtract; }, DataType::kUInt8},
+        {"float32 poly", [](RfiConfig& c) { c.zero_dm = ZM::kPoly; },
+         DataType::kFloat32},
+    };
+    constexpr SizeType kChans = 64, kBlock = 40000, kTail = 40;
+    constexpr float kBaseline = 0.5F; // 500-sample windows
+    for (const auto& sc : cases) {
+        for (const double df : {-1.0, 1.0}) {
+            INFO("strategy " << sc.name << ", df " << df);
+            auto layout     = layout_for(kChans, kBlock, sc.dtype);
+            layout.df       = df;
+            const bool flip = layout.df < 0.0;
+            const SizeType row =
+                kChans * static_cast<SizeType>(frost::bits_of(sc.dtype)) / 8;
+            RfiConfig cfg;
+            cfg.zap_chans = {{0, 1}};
+            sc.set(cfg);
+            const auto chunk = frost::pipeline::device::codes_chunk(
+                cfg, kBaseline, layout.tsamp);
+            const bool whole = cfg.zero_dm == ZM::kSubtract;
+            CHECK((chunk.chunk == 0) == whole);
+            if (!whole) {
+                REQUIRE(chunk.chunk < kBlock / 2); // three chunks at least
+            }
+            auto full = strategy_fixture(kChans, kBlock, sc.dtype, 5);
+            auto tail = strategy_fixture(kChans, kBlock, sc.dtype, 9);
+            // Broad-band bursts across the first two chunk boundaries, whose
+            // fills read unflagged rows of the neighbouring chunk.
+            for (const SizeType edge : {chunk.chunk, 2 * chunk.chunk}) {
+                for (SizeType t = edge - 5; t < edge + 6 && edge > 5; ++t) {
+                    for (SizeType c = 0; c < kChans; ++c) {
+                        if (sc.dtype == DataType::kFloat32) {
+                            float v = 0.0F;
+                            std::memcpy(&v, &full[((t * kChans) + c) * 4], 4);
+                            v += 60.0F;
+                            std::memcpy(&full[((t * kChans) + c) * 4], &v, 4);
+                        } else {
+                            auto& b = full[(t * kChans) + c];
+                            b = static_cast<uint8_t>(std::min(255, b + 60));
+                        }
+                    }
+                }
+            }
+
+            // A last gulp of a file: several chunks, but short of the block.
+            constexpr SizeType kPartial = kBlock - 7001;
+            auto part = strategy_fixture(kChans, kBlock, sc.dtype, 13);
+            frost::pipeline::device::RfiDeviceOutput fout;
+            std::vector<float> floats, floats_tail, floats_part;
+            std::vector<uint8_t> codes(kChans * kBlock),
+                codes_tail(kChans * kBlock), codes_part(kChans * kBlock);
+            frost::prepare::rfi::RfiReport creport;
+            SizeType float_bytes = 0, codes_bytes = 0;
+            {
+                cudaStream_t queue = nullptr;
+                FROST_CUDA_CHECK(cudaStreamCreate(&queue));
+                DeviceRfi fdev(kBackend, 0, cfg, layout, kBaseline);
+                floats      = device_normalized(fdev, full, kChans, row, kBlock,
+                                                kBlock, flip, queue, &fout);
+                floats_part = device_normalized(fdev, part, kChans, row,
+                                                kPartial, kBlock, flip, queue);
+                floats_tail = device_normalized(fdev, tail, kChans, row, kTail,
+                                                kBlock, flip, queue);
+                float_bytes = fdev.memory_usage();
+
+                DeviceRfi cdev(kBackend, 0, cfg, layout, kBaseline, true);
+                const auto run = [&](const std::vector<uint8_t>& rows,
+                                     SizeType nsamps, std::vector<uint8_t>& dst,
+                                     frost::prepare::rfi::RfiReport* report) {
+                    auto r = cdev.execute(rows, row, nsamps, kBlock,
+                                          dmt::Stream(queue));
+                    const auto view =
+                        cdev.codes_to_fdmt(kChans, kBlock, nsamps, flip,
+                                           dmt::Stream(queue), r.report);
+                    REQUIRE(view.size() == dst.size());
+                    FROST_CUDA_CHECK(cudaMemcpyAsync(
+                        dst.data(), view.data(), view.size_bytes(),
+                        cudaMemcpyDeviceToHost, queue));
+                    FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
+                    if (report != nullptr) {
+                        *report = r.report;
+                    }
+                };
+                run(full, kBlock, codes, &creport);
+                run(part, kPartial, codes_part, nullptr);
+                run(tail, kTail, codes_tail, nullptr);
+                codes_bytes = cdev.memory_usage();
+                FROST_CUDA_CHECK(cudaStreamDestroy(queue));
+            }
+            CHECK(fout.report.samps_flagged > 0);
+            CHECK(creport.samps_flagged == fout.report.samps_flagged);
+            CHECK(creport.cells_narrow == fout.report.cells_narrow);
+            CHECK(creport.cells_kadane_spectrum ==
+                  fout.report.cells_kadane_spectrum);
+            CHECK(creport.cells_kadane_channel ==
+                  fout.report.cells_kadane_channel);
+            CHECK(creport.fill_fallbacks == fout.report.fill_fallbacks);
+            const auto mismatches = [](const std::vector<float>& f,
+                                       const std::vector<uint8_t>& c) {
+                SizeType bad = 0;
+                for (SizeType i = 0; i < f.size(); ++i) {
+                    bad +=
+                        frost::prepare::codes::quantise(f[i]) != c[i] ? 1 : 0;
+                }
+                return bad;
+            };
+            CHECK(mismatches(floats, codes) == 0);
+            CHECK(mismatches(floats_part, codes_part) == 0);
+            CHECK(mismatches(floats_tail, codes_tail) == 0);
+            if (!whole) {
+                // The float waterfall gives way to the codes and one chunk's
+                // float scratch (the planner's device accounting).
+                const SizeType scratch =
+                    kChans * (chunk.chunk + (2 * chunk.halo)) * sizeof(float);
+                CHECK(codes_bytes + (kChans * kBlock * sizeof(float)) <=
+                      float_bytes + (kChans * kBlock) + scratch);
+            }
+        }
     }
 }
 

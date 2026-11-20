@@ -128,6 +128,10 @@ struct SearchConfig {
     // `search::SubbandDedupMode`).
     search::SubbandDedupMode subband_dedup =
         search::SubbandDedupMode::kTransitive;
+    // Bits per sample of the calibrated waterfall FDMTBoxcar searches: 32
+    // (float) or 8 (codes 128 + 8 z, clipped; a quarter of the memory, for
+    // small GPUs, at about 0.1% S/N).
+    SizeType waterfall_nbits                   = 32;
     bool operator==(const SearchConfig&) const = default;
 };
 
