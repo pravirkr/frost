@@ -279,11 +279,24 @@ int main(int argc, char** argv) {
         cfg.search.subband_dedup == frost::search::SubbandDedupMode::kSeeded
             ? "seeded"
             : "transitive";
-    app.add_option("--subband-dedup", subband_dedup_str,
-                   "How sub-band dedup groups matches: transitive (a nested "
-                   "row may join two wide rows, absorbing DM wings) or "
-                   "seeded (each row joins one group; no bridging)")
-        ->check(CLI::IsMember({"transitive", "seeded"}));
+    auto* subband_dedup_opt =
+        app.add_option(
+               "--subband-dedup", subband_dedup_str,
+               "How sub-band dedup groups matches: transitive (a nested "
+               "row may join two wide rows, absorbing DM wings) or "
+               "seeded (each row joins one group; no bridging)")
+            ->check(CLI::IsMember({"transitive", "seeded"}));
+    std::string cluster_mode_str =
+        cfg.search.cluster_mode == frost::search::ClusterMode::kSeeded
+            ? "seeded"
+            : "chain";
+    app.add_option("--cluster-mode", cluster_mode_str,
+                   "Clustering within each FDMT plane: chain (friends-of-"
+                   "friends) or seeded (the brightest detection takes those "
+                   "within the tolerances of it; no chaining, so the pulses "
+                   "of a bright periodic source stay apart; selects "
+                   "--subband-dedup seeded unless given)")
+        ->check(CLI::IsMember({"chain", "seeded"}));
     app.add_flag("--cluster,!--no-cluster", cfg.search.cluster,
                  "Cluster before writing: friends-of-friends within each "
                  "FDMT plane, then deduplicate nested sub-bands on the "
@@ -318,6 +331,15 @@ int main(int argc, char** argv) {
     cfg.search.peak_mode      = frost::config::peak_mode_from_string(peak_mode);
     cfg.search.overflow_policy =
         frost::config::overflow_policy_from_string(overflow_policy);
+    cfg.search.cluster_mode = cluster_mode_str == "seeded"
+                                  ? frost::search::ClusterMode::kSeeded
+                                  : frost::search::ClusterMode::kChain;
+    // Seeded clustering needs the seeded sub-band dedup (a transitive dedup
+    // re-joins the events it keeps apart): select it unless given.
+    if (cfg.search.cluster_mode == frost::search::ClusterMode::kSeeded &&
+        subband_dedup_opt->count() == 0) {
+        subband_dedup_str = "seeded";
+    }
     cfg.search.subband_dedup =
         subband_dedup_str == "seeded"
             ? frost::search::SubbandDedupMode::kSeeded

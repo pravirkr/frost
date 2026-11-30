@@ -118,6 +118,13 @@ struct SearchConfig {
     // extents along the DM curve (widest channel extent). false: write
     // every detection, with neither pass.
     bool cluster = true;
+    // Clustering within each FDMT plane (`search::ClusterMode`): kChain
+    // (friends-of-friends, the default) or kSeeded (the brightest
+    // unassigned detection claims those coincident with it, with the same
+    // tolerances; it never chains, so the pulses of a bright periodic
+    // source stay apart). kSeeded needs the seeded sub-band dedup when
+    // subband_levels > 0.
+    search::ClusterMode cluster_mode = search::ClusterMode::kChain;
     // Depth 0 is full band only; depth d also searches every depth up to d,
     // each with 2^k tree bands and the 2^k - 1 staggered bands across their
     // boundaries (depth 1: 4 planes; 2: 11; 3: 26; 4: 57). The deepest

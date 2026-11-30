@@ -68,6 +68,17 @@ search::SubbandDedupMode parse_subband_dedup(std::string_view s) {
         " (expected transitive or seeded)");
 }
 
+search::ClusterMode parse_cluster_mode(std::string_view s) {
+    if (s == "chain") {
+        return search::ClusterMode::kChain;
+    }
+    if (s == "seeded") {
+        return search::ClusterMode::kSeeded;
+    }
+    throw std::invalid_argument("Unknown [search].cluster_mode value: " +
+                                std::string(s) + " (expected chain or seeded)");
+}
+
 // One TOML table plus its dotted path. Construction rejects keys outside
 // `allowed` (so a typo such as `subbnad_levels` is not silently ignored),
 // and the typed getters reject a present key of the wrong type or a
@@ -479,12 +490,13 @@ PipelineConfig parse_config(const toml::table& tbl) {
         cfg.dedisp.device_id = static_cast<int>(id);
     }
     if (const auto s = root.table(
-            "search", {"boxcar_max", "wtsp", "use_trapezoid", "peak_mode",
-                       "max_candidates", "max_cands_per_dm", "overflow_policy",
-                       "max_pending_candidates", "detect_thresh",
-                       "cand_sep_time", "cand_sep_filter", "cand_sep_dm",
-                       "cand_sep_dm_smear", "max_giant_rate", "cluster",
-                       "subband_levels", "subband_dedup", "waterfall_nbits"})) {
+            "search",
+            {"boxcar_max", "wtsp", "use_trapezoid", "peak_mode",
+             "max_candidates", "max_cands_per_dm", "overflow_policy",
+             "max_pending_candidates", "detect_thresh", "cand_sep_time",
+             "cand_sep_filter", "cand_sep_dm", "cand_sep_dm_smear",
+             "max_giant_rate", "cluster", "cluster_mode", "subband_levels",
+             "subband_dedup", "waterfall_nbits"})) {
         cfg.search.boxcar_max = s->size("boxcar_max", cfg.search.boxcar_max);
         cfg.search.wtsp       = s->get("wtsp", cfg.search.wtsp);
         cfg.search.use_trapezoid =
@@ -513,6 +525,9 @@ PipelineConfig parse_config(const toml::table& tbl) {
         cfg.search.max_giant_rate =
             s->get("max_giant_rate", cfg.search.max_giant_rate);
         cfg.search.cluster = s->get("cluster", cfg.search.cluster);
+        if (const auto mode = s->str("cluster_mode")) {
+            cfg.search.cluster_mode = parse_cluster_mode(*mode);
+        }
         cfg.search.subband_levels =
             s->size("subband_levels", cfg.search.subband_levels);
         if (cfg.search.subband_levels > SearchConfig::kMaxSubbandLevels) {
@@ -619,6 +634,10 @@ std::string PipelineConfig::to_toml_string() const {
     search_table.insert("cand_sep_dm_smear", search.cand_sep_dm_smear);
     search_table.insert("max_giant_rate", search.max_giant_rate);
     search_table.insert("cluster", search.cluster);
+    search_table.insert("cluster_mode",
+                        search.cluster_mode == search::ClusterMode::kSeeded
+                            ? "seeded"
+                            : "chain");
     search_table.insert("peak_mode", config::to_string(search.peak_mode));
     search_table.insert("overflow_policy",
                         config::to_string(search.overflow_policy));
@@ -772,6 +791,15 @@ void PipelineConfig::validate() const {
         search.cand_sep_dm_smear < 0.0F) {
         throw std::invalid_argument(
             "cand_sep_dm_smear must be a finite number >= 0");
+    }
+    // Transitive sub-band dedup re-joins the events seeded clustering keeps
+    // apart: a narrow row that matches two wide rows bridges them.
+    if (search.cluster_mode == search::ClusterMode::kSeeded &&
+        search.subband_levels > 0 &&
+        search.subband_dedup != search::SubbandDedupMode::kSeeded) {
+        throw std::invalid_argument(
+            "cluster_mode seeded needs subband_dedup seeded for a sub-band "
+            "search");
     }
     if (!is_finite(search.max_giant_rate)) {
         throw std::invalid_argument("max_giant_rate must be finite");

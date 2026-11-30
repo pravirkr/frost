@@ -36,6 +36,29 @@ row per event, in two passes:
 
 `--no-cluster` skips both passes and writes every detection.
 
+### Bright periodic sources
+
+A bright pulse is detected far from its own DM: its DM wings reach
+further the brighter it is, and for a pulsar with S/N in the hundreds the
+wings of successive pulses overlap in time and DM. Friends-of-friends
+clustering then chains successive pulses into one cluster, and
+`transitive` sub-band merging joins them through sub-band rows, so most
+pulses of such a source are not written.
+
+`--cluster-mode seeded` clusters each plane around its brightest
+detections instead: the brightest detection not yet taken takes every
+remaining detection within the clustering tolerances of itself (not of
+its other members), and so on. It uses the same tolerances as the default,
+so within a plane it never joins detections the default keeps apart; it only splits
+chains. Pulses a period apart stay apart, at the cost of more rows: far
+DM wings beyond the tolerances become rows of their own. Seeded
+clustering needs `--subband-dedup seeded` and selects it unless given.
+
+The engine's per-DM capacity (`--max-cands-per-dm`) is a separate limit:
+it keeps each DM trial's brightest detections per search call, and a
+bright source fills it with its own wings, so a larger value is needed to
+write every pulse.
+
 ### Events across gulp boundaries
 
 A pulse near the end of a gulp may continue into the next one. frost holds

@@ -111,6 +111,12 @@ deliberate decision recorded here in the same change.
 - `.cand` files have 23 tab-separated columns; the first nine follow the
   common single-pulse layout.
 
+## Dependencies
+
+- dmt and psrio are taken as they are. frost asks them only for bug fixes
+  and API extensions; their speed, numerics and other behaviour are
+  accepted, and frost adapts to them or mitigates in its own code.
+
 ## Packaging
 
 - Installs are network installs: CMake fetches the pinned dependencies

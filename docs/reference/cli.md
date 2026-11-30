@@ -135,6 +135,7 @@ See [The search](../user_guide/search.md).
 | `--cand-sep-dm N` | `200` | `search.cand_sep_dm` | Clustering tolerance in DM trials. |
 | `--cand-sep-dm-smear F` | `8.0` | `search.cand_sep_dm_smear` | Beyond adjacent trials, the DM tolerance in boxcar widths of smearing; `0` uses the trial count only. |
 | `--subband-dedup MODE` | `transitive` | `search.subband_dedup` | How sub-band matches group: `transitive` or `seeded`. |
+| `--cluster-mode MODE` | `chain` | `search.cluster_mode` | Clustering within each plane: `chain` (friends-of-friends) or `seeded` (the brightest detection takes those within the tolerances of it; no chaining). `seeded` selects `--subband-dedup seeded` unless given. |
 | `--max-pending-candidates N` | `0` | `search.max_pending_candidates` | Detections held across gulps for unfinished clusters; `0` uses `--max-candidates`. Exceeding it is an error. |
 
 See [Candidates](../user_guide/candidates.md).

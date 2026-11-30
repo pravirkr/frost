@@ -1,5 +1,8 @@
+#include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
+#include <tuple>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -361,5 +364,110 @@ TEST_CASE("the post-processing estimate covers what the plan reserves",
             cfg, {8, 0.001, 1.0, 1000.0});
         CHECK(plan.memory_usage() <=
               frost::search::CandidatePostprocessPlan::estimate_memory(cfg));
+    }
+}
+
+namespace {
+// Raw detections of a dispersed pulse train with DM wings on one band
+// (1076-1690 MHz, 455.625 us; 0.214 pc cm^-3 per sample of band delay),
+// in the order an engine could report them, plus scattered noise.
+std::vector<dmt::RawCandidate> raw_train() {
+    constexpr double kStep = 0.2139;
+    std::vector<dmt::RawCandidate> out;
+    unsigned state  = 777U;
+    const auto next = [&state](unsigned mod) {
+        state = (state * 1664525U) + 1013904223U;
+        return (state >> 8U) % mod;
+    };
+    const auto add = [&](frost::SizeType t, float dm, float snr,
+                         frost::SizeType width) {
+        auto r         = peak();
+        r.peak_sample  = t;
+        r.begin_sample = t - std::min<frost::SizeType>(t, width / 2);
+        r.end_sample   = t + width / 2;
+        r.dm           = dm;
+        r.dm_idx       = static_cast<std::uint32_t>(dm / 0.67F);
+        r.snr          = snr;
+        r.width        = width;
+        r.filter_idx   = static_cast<std::uint32_t>(std::countr_zero(width));
+        r.chan_begin   = 0;
+        r.chan_end     = 8;
+        r.f_low_mhz    = 1076.0F;
+        r.f_high_mhz   = 1690.0F;
+        out.push_back(r);
+    };
+    for (frost::SizeType k = 0; k < 12; ++k) {
+        const frost::SizeType t0 = 3000 + (k * 1000);
+        const float bright       = 200.0F + static_cast<float>(next(150));
+        add(t0, 478.5F, bright, 32);
+        for (int j = 0; j < 40; ++j) {
+            const double d     = static_cast<double>(next(400)) - 200.0;
+            const double sweep = d / kStep;
+            const double frac  = static_cast<double>(next(100)) / 100.0;
+            const auto snr     = static_cast<float>(
+                static_cast<double>(bright) *
+                std::sqrt(32.0 / (32.0 + std::abs(sweep))) *
+                (0.5 + (static_cast<double>(next(100)) / 100.0)));
+            add(static_cast<frost::SizeType>(static_cast<double>(t0) +
+                                             (frac * sweep)),
+                static_cast<float>(478.5 + d), std::max(snr, 6.1F),
+                frost::SizeType{1} << (4 + next(4)));
+        }
+    }
+    for (int j = 0; j < 200; ++j) {
+        add(500 + next(14000), static_cast<float>(next(1000)),
+            6.0F + static_cast<float>(next(60)) / 10.0F,
+            frost::SizeType{1} << next(8));
+    }
+    return out;
+}
+} // namespace
+
+TEST_CASE("seeded clustering gives the same rows in any call split",
+          "[postprocess][streaming][robust]") {
+    // Calls end at engine frontiers; a detection is reported in the first
+    // call whose frontier passed its excursion's start.
+    const auto raw = raw_train();
+    frost::config::SearchConfig cfg;
+    cfg.boxcar_max     = 128;
+    cfg.cluster_mode   = frost::search::ClusterMode::kSeeded;
+    cfg.max_candidates = 1U << 16U;
+    const frost::search::CandidatePostprocessLayout layout{8, 455.625e-6, 1.0};
+    const auto run = [&](const std::vector<frost::SizeType>& frontiers) {
+        frost::search::CandidatePostprocessPlan plan(cfg, layout);
+        std::vector<std::uint8_t> sent(raw.size(), 0);
+        std::vector<frost::search::Giant> rows;
+        for (const auto f : frontiers) {
+            std::vector<dmt::RawCandidate> call;
+            for (std::size_t i = 0; i < raw.size(); ++i) {
+                if (sent[i] == 0 && raw[i].begin_sample < f) {
+                    call.push_back(raw[i]);
+                    sent[i] = 1;
+                }
+            }
+            const bool final = f == frontiers.back();
+            const auto r     = plan.execute(view(call), 20'000, 0, final, f);
+            rows.insert(rows.end(), r.candidates.begin(), r.candidates.end());
+        }
+        std::ranges::sort(rows, [](const auto& a, const auto& b) {
+            return std::tie(a.samp_idx, a.dm_idx, a.filter_idx) <
+                   std::tie(b.samp_idx, b.dm_idx, b.filter_idx);
+        });
+        return rows;
+    };
+    const auto one = run({20'000});
+    REQUIRE(one.size() >= 12);
+    for (const auto& split :
+         {std::vector<frost::SizeType>{4000, 8000, 12000, 20'000},
+          std::vector<frost::SizeType>{2500, 3100, 5200, 9000, 9100, 20'000},
+          std::vector<frost::SizeType>{7777, 20'000}}) {
+        const auto rows = run(split);
+        REQUIRE(rows.size() == one.size());
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            CHECK(rows[i].samp_idx == one[i].samp_idx);
+            CHECK(rows[i].dm_idx == one[i].dm_idx);
+            CHECK(rows[i].members == one[i].members);
+            CHECK(rows[i].snr == one[i].snr);
+        }
     }
 }

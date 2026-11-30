@@ -44,6 +44,12 @@ the library API.
   frost reads only `NSTOT` samples, as the standard says, and now warns how
   much of the file it leaves out (CryoPAF files with `NSTOT` 65536 held
   20 times more).
+- `--cluster-mode seeded` clusters each plane around its brightest
+  detections (each takes those within the clustering tolerances of
+  itself) instead of friends-of-friends. On a bright pulsar the default
+  chains successive pulses through their DM wings and writes few of them;
+  seeded clustering keeps them apart, at the cost of more rows. It selects
+  `--subband-dedup seeded`. The default stays `chain`.
 
 ### Changed
 
@@ -136,11 +142,16 @@ the library API.
 - psrio 0.6.0: filterbank files are read with `pread` and a bounded
   read-ahead instead of `mmap`, so peak memory no longer grows with the
   file size.
-- dmt is pinned to a `main` commit after 0.8.0 until its next release. On
-  a GPU, kill masks are applied without a block-sized staging copy, plans
-  with very fine DM grids on wide bands no longer fail a 32-bit size check,
-  and `FDMTBoxcar::estimate_memory()` sizes the engine without building
-  it.
+- dmt 0.9.0 (pinned to the `main` commit that carries it, until it is
+  tagged). On a GPU, kill masks are applied without a block-sized staging
+  copy, plans with very fine DM grids on wide bands no longer fail a 32-bit
+  size check, and `FDMTBoxcar::estimate_memory()` sizes the engine without
+  building it. Faint detections can differ slightly from the previous pin: on a
+  Parkes UWL depth-4 search, 1012 of 1013 rows are unchanged and two faint
+  sub-band rows are added.
+- psrio is pinned to a `main` commit after 0.6.0: several sigproc or
+  PSRFITS files are sorted by their start times, so files given out of
+  order are searched in time order instead of being rejected.
 
 ## [0.1.0] - 2026-11-12
 

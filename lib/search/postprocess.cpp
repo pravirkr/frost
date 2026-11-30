@@ -51,6 +51,7 @@ public:
     Impl(const config::SearchConfig& cfg, CandidatePostprocessLayout layout)
         : m_cfg(cfg),
           m_layout(layout),
+          m_cluster(cfg.cluster_mode),
           m_dedup(cfg.subband_dedup) {
         if (layout.nchans < 2 || !is_positive_finite(layout.tsamp) ||
             !is_finite(layout.frequency_step) || layout.frequency_step == 0 ||

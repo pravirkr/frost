@@ -26,9 +26,10 @@ file's header. Nothing about the observation is set on the command line.
 ### Several files
 
 An observation split over several sigproc or PSRFITS files is searched as
-one stream: give the files in time order, by repeating `--file` or listing
-them after it. Every file must have the same header as the first, and each
-must start one sample after the previous one ends; a gap, an overlap or a
+one stream: give the files by repeating `--file` or listing them after
+it; frost joins them in order of their start times. Every file must have
+the same header as the first, and each must start one sample after the
+previous one ends; a gap, an overlap or a
 header mismatch is an error. Files of different formats do not join, and an
 HDF5 filterbank is always searched on its own.
 

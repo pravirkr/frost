@@ -48,6 +48,7 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     cfg.search.cand_sep_dm_smear      = 9.5F;
     cfg.search.max_giant_rate         = 13.0F;
     cfg.search.cluster                = false;
+    cfg.search.cluster_mode           = frost::search::ClusterMode::kSeeded;
     cfg.search.subband_levels         = 2;
     cfg.search.subband_dedup   = frost::search::SubbandDedupMode::kSeeded;
     cfg.search.waterfall_nbits = 8;

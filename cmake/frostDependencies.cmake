@@ -15,8 +15,9 @@
 #      are included directly; frost already links HighFive and the CPM
 #      psrdada target, so PSRIO_WITH_HDF5 and PSRIO_WITH_PSRDADA stay off
 #      (the latter looks up a system libpsrdada, not this build's target).
-#   5. dmt (FDMT) is a CPM-pinned C++ library. Its own fmt/spdlog fetches
-#      reuse the packages above when the versions match.
+#   5. dmt (FDMT) is a CPM-pinned C++ library. Its own build-only fmt fetch
+#      reuses the package above when the versions match; dmt 0.9 has no
+#      spdlog dependency and installs no fmt.
 #=============================================================================
 
 # -----------------------------------------------------------------------
@@ -62,10 +63,10 @@ if(NOT TARGET spdlog::spdlog_header_only)
   message(FATAL_ERROR "spdlog::spdlog_header_only target not available after CPM setup.")
 endif()
 
-# dmt (FDMT and analytical boxcar search), pinned to a main commit after
-# v0.8.0 until the next release: device-only GPU memory budget, kill masks
-# without a staging copy, chan_dm plans, generate_dm_grid() and
-# FDMTBoxcar::estimate_memory().
+# dmt (FDMT and analytical boxcar search), pinned to the main commit that
+# carries VERSION 0.9.0 (not yet tagged): device-only GPU memory budget,
+# kill masks without a staging copy, chan_dm plans, generate_dm_grid(),
+# FDMTBoxcar::estimate_memory() and estimate_minimum_memory().
 # Per-call FDMTBoxcar kill masks, candidate frontier and drain() need 0.8.
 # FFTW single precision is found by dmt and is not fetched.
 # dmt selects its backend with DMT_GPU=AUTO|CUDA|HIP|OFF and rejects a
@@ -77,8 +78,8 @@ endif()
 unset(DMT_CUDA CACHE)
 # Development checkouts are opt-in: -DCPM_dmt_SOURCE=/path/to/dmt.
 # An adjacent checkout must not silently replace the pinned dependency.
-set(FROST_DMT_REVISION f650204a392ca1e1a2e72c7bc3074c531f766dbc) # main after v0.8.0
-set(FROST_DMT_VERSION 0.8.0)
+set(FROST_DMT_REVISION 714bb3d5d9acd1a0c32ee6ba652013487d8653f7) # main, VERSION 0.9.0
+set(FROST_DMT_VERSION 0.9.0)
 CPMAddPackage(
   NAME dmt
   VERSION ${FROST_DMT_VERSION}
@@ -150,8 +151,9 @@ endif()
 # 3. Header-only CPM dependencies (build-time only)
 # -----------------------------------------------------------------------
 
-# psrio 0.6.0 shares fmt and the GCC 11 baseline with dmt.
-set(FROST_PSRIO_REVISION e0addea528e0592d22bd34179f0dfa9ee90989ff) # v0.6.0
+# psrio shares fmt and the GCC 11 baseline with dmt. Pinned to a main
+# commit after v0.6.0 (multi-file PSRFITS streaming) until the next release.
+set(FROST_PSRIO_REVISION 6a62ad7bde16e65748cb73dc5e8bb4a3a654e33d) # main after v0.6.0
 set(FROST_PSRIO_VERSION 0.6.0)
 CPMAddPackage(
   NAME psrio

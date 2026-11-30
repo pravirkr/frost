@@ -19,7 +19,7 @@ the total false-alarm rate, or a trials-corrected significance column.
 - **Recovery across changing masks.** Measure injection recovery at an equal
   false-alarm rate when the RFI mask changes every gulp. dmt scores the first
   `S + W - 1` endpoints after a change with the OR-mask variance; a
-  measurable loss there would justify exact transition variances in dmt.
+  measurable loss there would be reported to dmt as a bug.
 - **GPU validation** of the masked device path.
 - **Per-call candidate capacity across FDMT paths.** `max_cands_per_dm`
   bounds each DM row per FDMTBoxcar call. The skewed-window path searches
@@ -33,16 +33,17 @@ the total false-alarm rate, or a trials-corrected significance column.
   from DM rows with at least `max_cands_per_dm` raw detections on either
   path (the rest from equal-S/N peaks reported a few samples apart and
   S/N differences of 1e-4). Choosing an FDMT path by memory therefore
-  changes faint candidates near RFI; a per-row cap over the stream rather
-  than the call would remove it (dmt).
+  changes faint candidates near RFI. dmt keeps the cap per call, so this
+  stays a known limitation.
 - **Sub-band searches on 8-10 GB GPUs.** With `--waterfall-nbits 8` a
   depth-4 Parkes UWL search (DM 100-1100, shortest gulp 140288) plans from
   5367 MiB (float32: 10308) and runs at 7168 MiB in 5.7 GiB of device
   memory, but at 0.7-0.9x real time below 10 GiB (1.4x with the whole
   GPU): FDMTBoxcar slows near its minimum, and host clustering takes 7 s
-  of the 17 s file. Remaining: dmt's packed-input FDMT is 25-40% slower
-  than float at a full budget on CryoPAF data (dmt), and the raw block
-  could stream through the device in pieces (another 0.9 GiB on UWL).
+  of the 17 s file. Remaining: re-measure packed against float input (it
+  was 25-40% slower at a full budget on CryoPAF data with the previous dmt
+  pin), and the raw block could stream through the device in pieces
+  (another 0.9 GiB on UWL).
 - **Bright periodic sources.** On CryoPAF data with S/N ~300 pulsars in every
   beam, 26-50% of the pulses are written at gulp 65536 (13-17% at 262144).
   Two causes, separated on one gulp of 66 pulses: `max_cands_per_dm` per
@@ -53,8 +54,8 @@ the total false-alarm rate, or a trials-corrected significance column.
   `--cand-sep-dm 10` writes 59 at depth 0, but at sub-band depth 1 it lowers
   recovery: 53 -> 26 of 66 on the same gulp). A larger cap multiplies
   clustering time (up to 461 s per 605 s). A
-  burst in the same gulp can be crowded out the same way. Open: clustering defaults or a chaining guard, and a cap per
-  unit of time (dmt). With the default (shortest) sub-band gulp the pending
+  burst in the same gulp can be crowded out the same way. Open: clustering defaults or a chaining guard in frost (dmt keeps
+  its per-call cap). With the default (shortest) sub-band gulp the pending
   store overflows on these sources and the run stops.
 - **Post-processing estimate for sub-band searches.** The estimate charges
   about 1.8 KB per `max_candidates` + `max_pending_candidates` slot, and a
@@ -222,8 +223,8 @@ user documentation is a Sphinx site for Read the Docs. Still to do:
 
 - **Reproducible pins.** `URL_HASH` on every downloaded dependency archive;
   a more reliable source for PSRDADA than SourceForge git. dmt is pinned to
-  a `main` commit after 0.8.0 (still `VERSION 0.8.0`); re-pin to the next
-  dmt release tag and raise `FROST_DMT_VERSION` with it.
+  the untagged `main` commit that carries `VERSION 0.9.0`, and psrio to a
+  `main` commit after 0.6.0; re-pin both to their next release tags.
 - **Read the Docs pull-request builds.** Enable them on the `frost` project,
   so documentation changes are checked without CI minutes.
 - **GitHub social preview.** Upload `social-preview.png` from
@@ -299,8 +300,6 @@ range, width in seconds and a per-candidate RFI score.
 ### Input and workflow
 
 - A downsampling workflow.
-- Raw PSRFITS samples with their scales and offsets uploaded to the GPU, so
-  float32 PSRFITS needs neither host requantisation nor host RFI.
 
 ## Longer term
 

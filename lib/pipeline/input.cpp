@@ -114,7 +114,7 @@ psrio::BlockSource open_input(const config::InputConfig& input) {
         return source;
     }
 
-    // One sigproc file, or contiguous ones joined in the order given.
+    // One sigproc file, or contiguous ones joined in start-time order.
     psrio::BlockSource source = psrio::open_block_source(paths);
     source.set_fswap(input.fswap);
     require_searchable(source);
