@@ -90,7 +90,9 @@ TEST_CASE(
     raw[1].dm_idx = 100;
     CHECK_THROWS_WITH(plan.execute(view(raw), 110, 110, false, 100),
                       "Pending candidate capacity exceeded; increase "
-                      "max_pending_candidates or reduce candidate production");
+                      "max_pending_candidates or reduce candidate production "
+                      "(for a bright periodic source, a longer nsamps_gulp or "
+                      "cluster_mode seeded)");
     CHECK(plan.memory_usage() == reserved);
     frost::search::CandidatePostprocessPlan bounded(cfg, {8, 0.001, 1.0});
     raw.resize(1);
@@ -205,7 +207,9 @@ TEST_CASE(
     const std::vector<dmt::RawCandidate> raw{first, second};
     CHECK_THROWS_WITH(plan.execute(view(raw), 110, 110, false, 100),
                       "Pending candidate capacity exceeded; increase "
-                      "max_pending_candidates or reduce candidate production");
+                      "max_pending_candidates or reduce candidate production "
+                      "(for a bright periodic source, a longer nsamps_gulp or "
+                      "cluster_mode seeded)");
 }
 
 TEST_CASE("postprocessor rejects nonfinite or degenerate observing geometry",

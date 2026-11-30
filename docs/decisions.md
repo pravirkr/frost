@@ -98,6 +98,25 @@ deliberate decision recorded here in the same change.
 - Sub-band association is transitive by default (`--subband-dedup
   seeded` is selectable). The written row keeps the widest band's
   coordinates and appends the strongest member's.
+- Bright periodic sources do not change the defaults (chain clustering,
+  transitive association, `per_width` peaks). `--cluster-mode seeded`
+  stays an opt-in for such fields, best with `--peak-mode across_widths`;
+  it is not the default because it splits a bright burst into several
+  rows. `across_widths` is not recommended with chain clustering, which
+  can then join a burst to a pulsar's wing cluster.
+- The sub-band dedup DM window (`cand_sep_dm_smear` x widest boxcar x
+  narrow-band DM step) stays. Wing rows of bright pulsars are accepted
+  and left to known-source filtering downstream; a narrower window would
+  risk splitting band-limited bursts.
+- `.cand` columns 1-13 stay the widest band's: its S/N is the one with
+  the fewest trials. Rank and threshold on `snr_best` and `dm_best`; the
+  format does not change.
+- A full pending store stays an error. Its message names the remedies
+  for bright periodic sources (a longer gulp or seeded clustering); the
+  default sub-band gulp stays the shortest the dispersion delay allows.
+- The last, short gulp stays zero-padded and ended with dmt's `drain()`;
+  `drain(tail, n_tail)` is not adopted unless an end-of-input defect
+  shows up.
 - Sub-band rows are deduplicated across gulps: a row is held, with its
   dedup group, until the engine frontier passes its time plus the delay
   from its band's bottom edge to the searched band's at the largest DM the
@@ -151,6 +170,12 @@ deliberate decision recorded here in the same change.
   host code as `RFICleaner`. Candidate processing and output stay on the
   host. Every RFI strategy, on every input sample type, runs on the
   device.
+- Several beams of one observation run in one process as one `Pipeline`
+  per beam (`MultiBeamPipeline`, `--beam-files`): one device, the memory
+  pool split evenly, one gulp length, the OpenMP threads shared out evenly,
+  beams advanced together in an OpenMP loop. Each beam's candidates equal
+  those of a run of its own; no state is shared between beams' engines
+  (dmt has no shared plan).
 - Device RFI parity with `RFICleaner::execute_normalized` (the CPU
   pipeline's path, which cleans in float): identical channel masks, time
   flags and counts, normalized output within `kFloatFillAbsTol`, and the

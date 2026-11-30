@@ -33,6 +33,28 @@ previous one ends; a gap, an overlap or a
 header mismatch is an error. Files of different formats do not join, and an
 HDF5 filterbank is always searched on its own.
 
+### Several beams in one process
+
+Beams of one observation, such as those of a phased-array feed, can be
+searched by one frost process: give each beam's files with its own
+`--beam-files` option, in beam order.
+
+```bash
+frost --beam-files B00.sf --beam-files B01.sf --beam-files B02.sf \
+      --device cuda --nsamps-gulp 65536 --output-dir run1
+```
+
+Each beam is searched exactly as a run of its own would search it, and
+beam *k* writes its candidates (and `run.toml` with `--provenance`) to
+`<output-dir>/beam<k>`. For live data, `--beam-dada-keys KEY...` takes one
+PSRDADA ring-buffer key per beam instead. The beams must share the channel count, sampling
+time and frequency axis. They run in parallel on one device: the memory
+limit (`--memory-mib`, or the memory available) is split evenly between
+them, all use one gulp length, and the CPU threads are shared out evenly.
+A beam that ends early stops while the others continue. At the end frost
+prints the wall time of each gulp cycle (all beams), the figure to compare
+with the gulp's duration for a real-time search.
+
 ### PSRFITS
 
 frost decodes search-mode PSRFITS to calibrated Stokes I, applying

@@ -4,7 +4,8 @@
 frost [OPTIONS]
 ```
 
-Pass exactly one of `--file`, `--dada-key` or `--benchmark`. Every other
+Pass exactly one of `--file`, `--beam-files`, `--dada-key`, `--beam-dada-keys` or
+`--benchmark`. Every other
 option has a default. Options override the values of a `--config` file;
 the *Key* column names the [configuration file](../user_guide/configuration.md)
 key each one sets. Each switch also has a negated form, such as
@@ -28,10 +29,12 @@ every option it prints is documented on this page.
 | Option | Default | Key | Description |
 |---|---|---|---|
 | `--file PATH...` | | `input.files` | Input files in time order: one or more contiguous sigproc (`.fil`) or search-mode PSRFITS (`.sf`, `.fits`, `.sfits`) files, or one Breakthrough Listen HDF5 (`.h5`, `.hdf5`) filterbank. Repeat the option or list several paths. |
+| `--beam-files PATH...` | | | One beam's input files, as for `--file`. Repeat the option once per beam to search several beams of one observation in one process; beam *k* writes to `<output-dir>/beam<k>`. |
 | `--psrfits-nbits N` | `8` | `input.psrfits_nbits` | Bits searched from PSRFITS: `8` requantises the calibrated Stokes I, `32` keeps float32. |
 | `--psrfits-rescale-clip X` | `0` | `input.psrfits_rescale_clip` | Sigma clip of the 8-bit PSRFITS rescale statistics; `0` uses the plain mean and variance. |
 | `--input-beam N` | `0` | `input.beam` | 0-based beam of a multi-beam HDF5 file. Ignored otherwise. |
 | `-k`, `--dada-key KEY` | | `input.dada_key` | PSRDADA ring-buffer key, hexadecimal, with or without `0x` (Linux). |
+| `--beam-dada-keys KEY...` | | | PSRDADA keys, one per beam, searched as several beams of one observation in one process, as `--beam-files` does. |
 | `--fswap`, `--no-fswap` | off | `input.fswap` | Reverse the channel order, searching the mirrored DM sweep. |
 
 See [Inputs](../user_guide/inputs.md).

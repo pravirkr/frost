@@ -3,6 +3,23 @@
 Open issues and planned work for frost. Settled choices are in
 [`decisions.md`](decisions.md).
 
+## Target use cases
+
+Both run today on one RTX 6000 Ada (numbers in
+[Memory and performance](user_guide/resources.md#measured-examples)).
+
+- **CryoPAF L-band commensal real-time search.** One process searches 3
+  beams with a 15-30 s buffer at sub-band depth 1, DM 0-5000 (`--beam-files`
+  or `--beam-dada-keys`), at most 0.12 of real time with 30 s gulps. Open:
+  PSRDADA multi-beam input is tested only with rings the tests fill, not
+  with live writers; one process's gulp cycles are somewhat longer than
+  three separate processes' (same rows, less device memory); no clean
+  false-alarm rate yet (every beam holds a pulsar).
+- **Offline Parkes UWL search.** One beam, 8-bit, 64 µs, DM 100-1100, at
+  sub-band depth 4 (2.2x real time) or 5 (1.4x). Open: host clustering is
+  60% of the depth-5 time; clustering planes in parallel would be the next
+  speed-up if one is needed.
+
 ## Science and correctness
 
 ### Sub-band trials factor from pure noise
@@ -44,7 +61,8 @@ the total false-alarm rate, or a trials-corrected significance column.
   was 25-40% slower at a full budget on CryoPAF data with the previous dmt
   pin), and the raw block could stream through the device in pieces
   (another 0.9 GiB on UWL).
-- **Bright periodic sources.** On CryoPAF data with S/N ~300 pulsars in every
+- **Bright periodic sources** (known limitation; the defaults stay, see
+  `decisions.md`). On CryoPAF data with S/N ~300 pulsars in every
   beam, 26-50% of the pulses are written at gulp 65536 (13-17% at 262144).
   Two causes, separated on one gulp of 66 pulses: `max_cands_per_dm` per
   engine call (the pulsar gives ~2000 detections per DM row per gulp; at 16
@@ -54,9 +72,12 @@ the total false-alarm rate, or a trials-corrected significance column.
   `--cand-sep-dm 10` writes 59 at depth 0, but at sub-band depth 1 it lowers
   recovery: 53 -> 26 of 66 on the same gulp). A larger cap multiplies
   clustering time (up to 461 s per 605 s). A
-  burst in the same gulp can be crowded out the same way. Open: clustering defaults or a chaining guard in frost (dmt keeps
-  its per-call cap). With the default (shortest) sub-band gulp the pending
-  store overflows on these sources and the run stops.
+  burst in the same gulp can be crowded out the same way. The opt-in
+  `--cluster-mode seeded --peak-mode across_widths` writes 1.3-1.7 times as
+  many pulses (J1752: 696 instead of 410 of about 1019) and clusters 10-20
+  times faster, with 3.6-7.5 times the rows. With the default (shortest)
+  sub-band gulp the pending store overflows on these sources and the run
+  stops with a message naming a longer gulp or seeded clustering.
 - **Post-processing estimate for sub-band searches.** The estimate charges
   about 1.8 KB per `max_candidates` + `max_pending_candidates` slot, and a
   depth-4 search raises `max_candidates` to 2.94M on Parkes UWL: 10.4 GB
@@ -248,9 +269,9 @@ mode that merges several beams' `.cand` files and flags events seen in many
 beams as RFI would cover most offline use. Multi-beam RFI rejection belongs
 here too.
 
-Running several beams in one process would need an explicit OpenMP thread
-budget and serialized FFTW plan creation. Until then, run one `frost -k`
-per PSRDADA key (one beam per key).
+Several beams already run in one process (`--beam-files`,
+`--beam-dada-keys`), each with its own search; candidates are not yet
+matched across beams.
 
 ### Baseband search
 

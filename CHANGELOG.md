@@ -10,6 +10,10 @@ the library API.
 
 ### Added
 
+- `--beam-files` (and `--beam-dada-keys` for PSRDADA rings): several
+  beams of one observation searched by one process, one search per beam on a shared device and memory budget, each
+  writing to `<output-dir>/beam<k>`; frost reports each gulp cycle's wall
+  time for real-time checks.
 - Search-mode PSRFITS input (`.sf`, `.fits`, `.sfits`), decoded to
   calibrated Stokes I and requantised to 8 bits on read
   (`--psrfits-nbits 32` keeps float32; `--psrfits-rescale-clip`).
@@ -53,6 +57,10 @@ the library API.
 
 ### Changed
 
+- "Pending candidate capacity exceeded" now also names the remedies for a
+  bright periodic source: a longer `--nsamps-gulp` or `--cluster-mode
+  seeded`. The user guide documents both for bright pulsar fields, and
+  recommends ranking candidates on `snr_best` and `dm_best`.
 - `--subband-levels` accepts any depth the channel count allows (it was
   limited to 2): depth 4 searches 57 planes, down to sixteenths of the band.
 - A sub-band search with `--overflow-policy keep_brightest` raises

@@ -58,7 +58,15 @@ out. A shorter gulp or a larger `--max-cands-per-dm` keeps more pulses, at a
 large cost in clustering time: with `--max-cands-per-dm 128` such a search
 can fall below real time. With `--subband-levels` and the default (shortest)
 gulp, such a source can also overflow the pending candidates and stop the
-run; set `--nsamps-gulp`.
+run; set `--nsamps-gulp`. For such fields, see
+[Bright periodic sources](candidates.md#bright-periodic-sources).
+
+## `snr` is the widest band's, not the brightest
+
+With `--subband-levels`, column 1 (`snr`) and the other first 13 columns
+are the widest band's detection; the strongest is in `snr_best` and
+`dm_best`. Sort and threshold on those (see
+[The `.cand` format](candidates.md#the-cand-format)).
 
 ## NaN or infinity stops the run
 

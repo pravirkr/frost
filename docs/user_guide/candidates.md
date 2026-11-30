@@ -57,7 +57,24 @@ clustering needs `--subband-dedup seeded` and selects it unless given.
 The engine's per-DM capacity (`--max-cands-per-dm`) is a separate limit:
 it keeps each DM trial's brightest detections per search call, and a
 bright source fills it with its own wings, so a larger value is needed to
-write every pulse.
+write every pulse. `--peak-mode across_widths` keeps one detection per
+excursion instead of one per width, so the same capacity holds more
+pulses.
+
+For a field with a bright pulsar, use both:
+`--cluster-mode seeded --peak-mode across_widths`. On CryoPAF beams with
+S/N ~300 pulsars this wrote 1.3-1.7 times as many of the pulsar's pulses
+as the defaults, clustered 10-20 times faster and kept injected bursts at
+least as well, but wrote 3.6-7.5 times as many rows. Keep the defaults for
+FRB searches: seeded clustering writes a bright burst as several rows (a
+Parkes UWL FRB at S/N 54 gave about ten rows above S/N 40). Do not use
+`across_widths` with the default clustering in such a field: it can join a
+burst to the pulsar's wing cluster.
+
+With `--subband-levels` and the default (shortest) gulp, a bright pulsar
+keeps chained clusters open across many short gulps; frost then stops
+with "Pending candidate capacity exceeded". Set a longer gulp (for
+example `--nsamps-gulp 65536`) or use seeded clustering.
 
 ### Events across gulp boundaries
 
@@ -116,6 +133,12 @@ Without sub-band merging, columns 14–23 repeat the row's own values and
 own frequency plane. For a narrow-band burst they can differ from the
 wide-band row in columns 1–13, and are usually the better estimate of its
 time and DM.
+
+To rank or threshold candidates, use `snr_best` (column 14) and `dm_best`
+(column 20). Columns 1–13 describe the widest band of the group, whose S/N
+carries the fewest trials; near a bright pulsar that band can be a weak DM
+wing far from the pulse's own DM, for example S/N 19 at DM 218 for a pulse
+of S/N 236 at DM 478.
 
 ### Times
 

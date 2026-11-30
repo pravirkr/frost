@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -20,6 +21,7 @@
 #include <frost/pipeline/benchmark.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/memory.hpp>
+#include <frost/pipeline/multibeam.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/pipeline/profile.hpp>
 #include <frost/prepare/rfi.hpp>
@@ -55,6 +57,134 @@ std::string version_text() {
                        info.version, info.revision, info.dmt_revision,
                        info.psrio_revision, info.compiler, info.build_type, gpu,
                        arch);
+}
+
+// Merges a sigproc kill file into zap_chans (stored-order channels; --fswap
+// reverses the delivered order that zap_chans index), so provenance records
+// the effective channels.
+void apply_kill_file(frost::config::PipelineConfig& cfg,
+                     const std::string& kill_file,
+                     frost::SizeType nchans) {
+    if (kill_file.empty())
+        return;
+    const auto killed = frost::prepare::rfi::read_kill_file(kill_file, nchans);
+    frost::SizeType count = 0;
+    for (const auto& range : killed) {
+        count += range.end - range.start + 1;
+        cfg.rfi.zap_chans.push_back(
+            cfg.input.fswap
+                ? frost::prepare::rfi::ChannelRange{nchans - 1 - range.end,
+                                                    nchans - 1 - range.start}
+                : range);
+    }
+    spdlog::info("Kill file {}: {} of {} channels killed", kill_file, count,
+                 nchans);
+}
+
+// What a beam reads, for messages: its files or its PSRDADA key.
+std::string input_label(const frost::config::InputConfig& input) {
+    return input.files.empty()
+               ? "PSRDADA key " + input.dada_key
+               : fmt::format("{}", fmt::join(input.files, ", "));
+}
+
+// Several beams of one observation in one process (--beam-files,
+// --beam-dada-keys): one Pipeline per beam, each in <output-dir>/beam<k>.
+int run_multibeam(frost::config::PipelineConfig cfg,
+                  const std::vector<frost::config::InputConfig>& inputs,
+                  const std::string& kill_file,
+                  bool gulp_is_default,
+                  const std::vector<std::string>& command_line) {
+    std::vector<psrio::BlockSource> sources;
+    sources.reserve(inputs.size());
+    for (const auto& input : inputs)
+        sources.push_back(frost::pipeline::open_input(input));
+    std::vector<psrio::BlockSource*> ptrs;
+    for (auto& source : sources)
+        ptrs.push_back(&source);
+    apply_kill_file(cfg, kill_file,
+                    static_cast<frost::SizeType>(sources.front().nchans()));
+    (void)frost::pipeline::resolve_search_capacity(cfg, sources.front());
+    auto plan = frost::pipeline::plan_multibeam(cfg, ptrs, gulp_is_default);
+    for (std::size_t k = 0; k < plan.configs.size(); ++k)
+        plan.configs[k].input = inputs[k];
+    const auto mib = [](frost::SizeType bytes) {
+        return static_cast<double>(bytes) / 1048576.0;
+    };
+    spdlog::info("{} beams: memory {:.0f} MiB split into {:.0f} MiB per beam; "
+                 "nsamps_gulp {}",
+                 plan.configs.size(), mib(plan.pool_bytes),
+                 mib(plan.share_bytes), plan.configs.front().nsamps_gulp);
+    for (std::size_t k = 0; k < plan.checks.size(); ++k) {
+        const auto& check = plan.checks[k];
+        spdlog::info("Beam {}: estimated {} memory {:.1f} MiB{}{}", k + 1,
+                     check.device_memory ? "device" : "host",
+                     mib(check.estimate.total_bytes),
+                     check.search_path.empty()
+                         ? std::string()
+                         : fmt::format(", FDMTBoxcar {} path, chunk {}",
+                                       check.search_path, check.search_chunk),
+                     check.host_exceeded ? " (host memory over 90%)" : "");
+    }
+    std::vector<frost::output::RunProvenancePlan> provenance;
+    if (cfg.output.provenance) {
+        provenance.reserve(plan.configs.size());
+        for (std::size_t k = 0; k < plan.configs.size(); ++k) {
+            provenance.emplace_back(
+                std::filesystem::path(plan.configs[k].output.output_dir) /
+                    "run.toml",
+                plan.configs[k], sources[k], command_line, &plan.checks[k]);
+            provenance.back().execute("started", {});
+        }
+    }
+    try {
+        frost::pipeline::MultiBeamPipeline pipeline(plan.configs, ptrs);
+        frost::SizeType total_read = 0;
+        while (const auto nsamps_read = pipeline.execute())
+            total_read += nsamps_read;
+        if (total_read == 0)
+            throw std::runtime_error("input contained no complete samples");
+        for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
+            fmt::print("frost: beam {}: searched {} samples from {}\n", k + 1,
+                       pipeline.beam(k).nsamps_processed(),
+                       input_label(inputs[k]));
+        }
+        auto cycles = std::vector<double>(pipeline.cycle_seconds().begin(),
+                                          pipeline.cycle_seconds().end());
+        const double gulp_s =
+            static_cast<double>(plan.configs.front().nsamps_gulp) *
+            sources.front().tsamp();
+        if (!cycles.empty()) {
+            const double first = cycles.front();
+            std::vector<double> rest(cycles.begin() + 1, cycles.end());
+            std::sort(rest.begin(), rest.end());
+            fmt::print("frost: {} gulp cycles of {:.2f} s for {} beams: first "
+                       "{:.3f} s; after it median {:.3f} s, max {:.3f} s\n",
+                       cycles.size(), gulp_s, pipeline.nbeams(), first,
+                       rest.empty() ? 0.0 : rest[rest.size() / 2],
+                       rest.empty() ? 0.0 : rest.back());
+        }
+        for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
+            if (!provenance.empty())
+                provenance[k].execute("complete", pipeline.beam(k).profile());
+            if (cfg.profile) {
+                fmt::print("beam {}:\n{}", k + 1,
+                           frost::pipeline::format_run_profile(
+                               pipeline.beam(k).profile()));
+            }
+        }
+    } catch (const std::exception& e) {
+        for (auto& p : provenance) {
+            try {
+                p.execute("failed", {}, e.what());
+            } catch (const std::exception& metadata_error) {
+                spdlog::warn("Failed to update run provenance: {}",
+                             metadata_error.what());
+            }
+        }
+        throw;
+    }
+    return 0;
 }
 
 } // namespace
@@ -110,9 +240,27 @@ int main(int argc, char** argv) {
     app.add_option("--input-beam", cfg.input.beam,
                    "0-based beam index in a multi-beam HDF5 filterbank "
                    "(default 0). Ignored for sigproc and PSRDADA");
+    std::vector<std::vector<std::string>> beam_files;
+    auto* beam_files_opt =
+        app.add_option("--beam-files", beam_files,
+                       "One beam's input file(s); repeat once per beam to "
+                       "search several beams of one observation in one "
+                       "process (output in <output-dir>/beam<k>)")
+            ->expected(1, -1)
+            ->excludes(file_opt);
     auto* dada_opt =
         app.add_option("-k,--dada-key", cfg.input.dada_key,
                        "PSRDADA ring-buffer key (hex, optional 0x prefix)");
+    std::vector<std::string> beam_dada_keys;
+    auto* beam_dada_opt =
+        app.add_option("--beam-dada-keys", beam_dada_keys,
+                       "PSRDADA keys, one per beam, to search several beams "
+                       "of one observation in one process (output in "
+                       "<output-dir>/beam<k>)")
+            ->expected(1, -1)
+            ->excludes(file_opt)
+            ->excludes(beam_files_opt)
+            ->excludes(dada_opt);
     bool benchmark = false;
     app.add_flag("--benchmark", benchmark,
                  "Run the frozen synthetic benchmark and print its profile");
@@ -319,7 +467,16 @@ int main(int argc, char** argv) {
     // An input given on the command line replaces the other kind of input
     // a --config file may have set; naming both on the command line stays
     // an error below.
-    if (file_opt->count() > 0 && dada_opt->count() == 0) {
+    if (beam_files_opt->count() > 0) {
+        // Beam 1's input stands for the input in validation and logs; each
+        // beam opens its own.
+        cfg.input.files = beam_files.front();
+        if (dada_opt->count() == 0)
+            cfg.input.dada_key.clear();
+    } else if (beam_dada_opt->count() > 0) {
+        cfg.input.dada_key = beam_dada_keys.front();
+        cfg.input.files.clear();
+    } else if (file_opt->count() > 0 && dada_opt->count() == 0) {
         cfg.input.dada_key.clear();
     } else if (dada_opt->count() > 0 && file_opt->count() == 0) {
         cfg.input.files.clear();
@@ -414,7 +571,8 @@ int main(int argc, char** argv) {
         (have_file ? 1 : 0) + (have_dada ? 1 : 0) + (benchmark ? 1 : 0);
     if (n_sources != 1) {
         fmt::print(stderr, "frost: error: pass exactly one of --file, "
-                           "--dada-key, or --benchmark\n");
+                           "--beam-files, --dada-key, --beam-dada-keys, or "
+                           "--benchmark\n");
         return 1;
     }
 
@@ -431,29 +589,29 @@ int main(int argc, char** argv) {
             return 0;
         }
         cfg.validate();
+        const bool gulp_is_default =
+            gulp_opt->count() == 0 &&
+            cfg.nsamps_gulp == frost::config::PipelineConfig{}.nsamps_gulp;
+        if (beam_files_opt->count() > 0 || beam_dada_opt->count() > 0) {
+            std::vector<frost::config::InputConfig> inputs;
+            for (const auto& files : beam_files) {
+                inputs.push_back(cfg.input);
+                inputs.back().files = files;
+                inputs.back().dada_key.clear();
+            }
+            for (const auto& key : beam_dada_keys) {
+                inputs.push_back(cfg.input);
+                inputs.back().files.clear();
+                inputs.back().dada_key = key;
+                (void)frost::config::parse_dada_key(key);
+            }
+            return run_multibeam(cfg, inputs, kill_file, gulp_is_default,
+                                 command_line);
+        }
 
         auto source = frost::pipeline::open_input(cfg.input);
-        if (!kill_file.empty()) {
-            // Stored-order channels; --fswap reverses the delivered order
-            // that zap_chans index. Merged into zap_chans, so provenance
-            // records the effective channels.
-            const auto nchans = static_cast<frost::SizeType>(source.nchans());
-            const auto killed =
-                frost::prepare::rfi::read_kill_file(kill_file, nchans);
-            frost::SizeType count = 0;
-            for (const auto& range : killed) {
-                count += range.end - range.start + 1;
-                cfg.rfi.zap_chans.push_back(
-                    cfg.input.fswap
-                        ? frost::prepare::rfi::ChannelRange{nchans - 1 -
-                                                                range.end,
-                                                            nchans - 1 -
-                                                                range.start}
-                        : range);
-            }
-            spdlog::info("Kill file {}: {} of {} channels killed", kill_file,
-                         count, nchans);
-        }
+        apply_kill_file(cfg, kill_file,
+                        static_cast<frost::SizeType>(source.nchans()));
         {
             const auto requested = cfg.search.max_candidates;
             const auto capacity =
@@ -474,9 +632,6 @@ int main(int argc, char** argv) {
             // The default gulp (262144 samples) needs tens of GB at
             // wideband channel counts: fit it to the machine, or refuse
             // clearly, instead of being OOM-killed with no message.
-            const bool gulp_is_default =
-                gulp_opt->count() == 0 &&
-                cfg.nsamps_gulp == frost::config::PipelineConfig{}.nsamps_gulp;
             memory =
                 frost::pipeline::check_memory(cfg, source, gulp_is_default);
             const auto gib = [](frost::SizeType bytes) {

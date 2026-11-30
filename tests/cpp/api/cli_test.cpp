@@ -428,3 +428,32 @@ TEST_CASE("frost searches contiguous files listed after --file",
     CHECK(repeated.status == 0);
     CHECK_THAT(repeated.output, ContainsSubstring("read 4096 sample"));
 }
+
+TEST_CASE("frost searches beams given with --beam-files in one process",
+          "[cli][multibeam]") {
+    const auto dir = frost::test::unique_temp_dir("cli_beams");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans      = 16;
+    spec.nsamps      = 4096;
+    spec.noise_sigma = 5.0F;
+    const auto a     = frost::testing::write_fake_filterbank(
+        (dir / "a.fil").string(), spec, {}, 11U);
+    const auto b = frost::testing::write_fake_filterbank(
+        (dir / "b.fil").string(), spec, {}, 12U);
+    const auto out = dir / "o";
+    const auto run = run_frost(
+        "--beam-files " + a + " --beam-files " + b + " " + kFast +
+        " --memory-mib 2048 --provenance --output-dir " + out.string());
+    CHECK(run.status == 0);
+    CHECK_THAT(run.output, ContainsSubstring("beam 1: searched"));
+    CHECK_THAT(run.output, ContainsSubstring("beam 2: searched"));
+    CHECK_THAT(run.output, ContainsSubstring("gulp cycles"));
+    for (const char* beam : {"beam1", "beam2"}) {
+        CHECK(std::filesystem::exists(out / beam / "candidates.cand"));
+        CHECK(std::filesystem::exists(out / beam / "run.toml"));
+    }
+    const auto mixed = run_frost("--beam-files " + a + " --file " + b + " " +
+                                 kFast + " --output-dir " + out.string());
+    CHECK(mixed.status != 0);
+    std::filesystem::remove_all(dir);
+}

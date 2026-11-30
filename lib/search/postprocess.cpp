@@ -23,6 +23,13 @@
 
 namespace frost::search {
 namespace {
+
+// A bright periodic source keeps chained clusters open across short gulps.
+constexpr const char* kPendingOverflow =
+    "Pending candidate capacity exceeded; increase max_pending_candidates or "
+    "reduce candidate production (for a bright periodic source, a longer "
+    "nsamps_gulp or cluster_mode seeded)";
+
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
@@ -247,10 +254,7 @@ private:
         for (SizeType i = 0; i < m_ready.size(); ++i) {
             if (open[labels[i]] != 0) {
                 if (m_held.size() + m_pending.size() >= pending_limit(m_cfg)) {
-                    throw std::runtime_error(
-                        "Pending candidate capacity exceeded; increase "
-                        "max_pending_candidates or reduce candidate "
-                        "production");
+                    throw std::runtime_error(kPendingOverflow);
                 }
                 m_held.push_back(m_ready[i]);
             } else {
@@ -302,9 +306,7 @@ private:
             if (recent[groups[merged_index[labels[i]]]] == 0)
                 continue;
             if (m_next_pending.size() == pending_limit(m_cfg)) {
-                throw std::runtime_error(
-                    "Pending candidate capacity exceeded; increase "
-                    "max_pending_candidates or reduce candidate production");
+                throw std::runtime_error(kPendingOverflow);
             }
             m_next_pending.push_back(m_work[i]);
         }

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -5,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <random>
 #include <span>
 #include <sstream>
@@ -22,6 +25,7 @@
 
 #include <frost/config/config.hpp>
 #include <frost/dedisp/dedisp.hpp>
+#include <frost/pipeline/multibeam.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
 #include "support/temp_dir.hpp"
@@ -427,4 +431,110 @@ TEST_CASE("Pipeline reads one PSRDADA observation and writes a candidate",
     CHECK(best_samp_idx >= kPulseStart);
     CHECK(best_samp_idx < kPulseStart + kPulseWidth + cfg.search.boxcar_max);
     std::filesystem::remove_all(out_dir);
+}
+
+TEST_CASE("each PSRDADA beam of a multi-beam search matches its single-beam "
+          "run",
+          "[psrdada][multibeam]") {
+    constexpr SizeType kNChans  = 32;
+    constexpr SizeType kNSamps  = 12288;
+    constexpr SizeType kNBeams  = 3;
+    constexpr uint8_t kBaseline = 100;
+    // A broadband pulse at a different time in each beam, on a ramp that
+    // differs per beam, so a mix-up of beams shows in the output.
+    auto beam_bytes = [&](SizeType beam) {
+        std::vector<uint8_t> bytes(kNChans * kNSamps);
+        std::mt19937 rng(77U + static_cast<unsigned>(beam));
+        std::normal_distribution<float> noise(0.0F, 6.0F);
+        for (auto& b : bytes)
+            b = static_cast<uint8_t>(
+                std::clamp(std::round(kBaseline + noise(rng)), 0.0F, 255.0F));
+        const SizeType start = 5000 + (900 * beam);
+        for (SizeType t = start; t < start + 4; ++t)
+            for (SizeType c = 0; c < kNChans; ++c)
+                bytes[(t * kNChans) + c] = static_cast<uint8_t>(
+                    std::min<int>(bytes[(t * kNChans) + c] + 40, 255));
+        return bytes;
+    };
+    auto fill = [](char* header) {
+        set_header(header, "NCHAN", "%d", 32);
+        set_header(header, "NBIT", "%d", 8);
+        set_header(header, "NPOL", "%d", 1);
+        set_header(header, "NDIM", "%d", 1);
+        set_header(header, "ORDER", "%s", "TF");
+        set_header(header, "CFREQ", "%f", 1384.5);
+        set_header(header, "BANDWIDTH", "%f", -32.0);
+        set_header(header, "TSAMP", "%f", 1000.0);
+        set_header(header, "UTC_START", "%s", "2020-01-02-03:04:05");
+        set_header(header, "BEAM", "%d", 1);
+    };
+    // Two rings per beam: one read by the multi-beam search, one by the
+    // single-beam reference (a ring is read once).
+    std::vector<RingPair> multi_rings;
+    std::vector<RingPair> single_rings;
+    for (SizeType k = 0; k < kNBeams; ++k) {
+        auto bytes = beam_bytes(k);
+        for (auto* rings : {&multi_rings, &single_rings}) {
+            rings->push_back(RingPair::create(bytes.size()));
+            rings->back().write_header(fill);
+            auto copy = bytes;
+            rings->back().write_data(copy);
+        }
+    }
+
+    const auto dir = frost::test::unique_temp_dir("psrdada_multibeam");
+    frost::config::PipelineConfig cfg;
+    cfg.rfi.broad.enabled     = false;
+    cfg.dedisp.dm_min         = 0.0F;
+    cfg.dedisp.dm_max         = 50.0F;
+    cfg.dedisp.dm_pulse_width = 1000.0F;
+    cfg.search.boxcar_max     = 32;
+    cfg.search.detect_thresh  = 6.0F;
+    cfg.nsamps_gulp           = 4096;
+    cfg.baseline_length       = 1.0F;
+    cfg.memory_limit_mib      = 3072;
+    cfg.output.output_dir     = (dir / "multi").string();
+
+    std::vector<psrio::BlockSource> sources;
+    sources.reserve(kNBeams);
+    for (const auto& ring : multi_rings)
+        sources.emplace_back(
+            RingReader(static_cast<std::uint32_t>(ring.key())));
+    std::vector<psrio::BlockSource*> ptrs;
+    for (auto& source : sources)
+        ptrs.push_back(&source);
+    const auto plan = frost::pipeline::plan_multibeam(cfg, ptrs, false);
+    {
+        frost::pipeline::MultiBeamPipeline pipeline(plan.configs, ptrs);
+        while (pipeline.execute() != 0) {
+        }
+        for (SizeType k = 0; k < kNBeams; ++k)
+            CHECK(pipeline.beam(k).profile().samples_read == kNSamps);
+    }
+    for (SizeType k = 0; k < kNBeams; ++k) {
+        auto single_cfg = plan.configs[k];
+        single_cfg.output.output_dir =
+            (dir / ("single" + std::to_string(k))).string();
+        {
+            psrio::BlockSource source(
+                RingReader(static_cast<std::uint32_t>(single_rings[k].key())));
+            frost::pipeline::Pipeline pipeline(single_cfg, source);
+            while (pipeline.execute() != 0) {
+            }
+        }
+        auto read = [](const std::filesystem::path& path) {
+            std::ifstream in(path);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        const auto single =
+            read(std::filesystem::path(single_cfg.output.output_dir) /
+                 "candidates.cand");
+        const auto multi =
+            read(std::filesystem::path(plan.configs[k].output.output_dir) /
+                 "candidates.cand");
+        INFO("beam " << (k + 1));
+        CHECK_FALSE(single.empty());
+        CHECK(multi == single);
+    }
+    std::filesystem::remove_all(dir);
 }

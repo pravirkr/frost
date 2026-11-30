@@ -62,6 +62,33 @@ estimate is over the job's memory. `-v` logs both estimates.
 - A build tuned for the local CPU (the default) is faster than a portable
   one; see [Installation](../getting_started/installation.md).
 
+## Measured examples
+
+Both on one NVIDIA RTX 6000 Ada (48 GB), with the gulp cycle times frost
+prints and `--profile`.
+
+**Three phased-array beams in real time.** CryoPAF L-band, 2304 channels
+at 227.8 µs, an S/N ~300 pulsar in every beam (the clustering worst case),
+searched by one process:
+
+```bash
+frost --beam-files B00.sf --beam-files B01.sf --beam-files B02.sf \
+      --device cuda --subband-levels 1 --dm-max 5000 --boxcar-max 256 \
+      --nsamps-gulp 131072 --output-dir run1
+```
+
+Each 29.9 s gulp cycle of all three beams took at most 3.6 s (median
+2.6 s) and 12.8 GiB of device memory; with `--dm-max 2000`, at most 2.4 s.
+With 14.9 s gulps (`--nsamps-gulp 65536`) and `--dm-max 2000`, at most
+2.2 s.
+
+**Parkes UWL at sub-band depth 4 and 5.** 6656 channels at 64 µs, 8-bit,
+DM 100-1100, `--rfi-zero-dm poly --rfi-moments --rfi-iqrm
+--rfi-broad-boxcar-max 64 --boxcar-max 128`, default gulp. An 89.7 s file
+takes 40 s at `--subband-levels 4` (57 planes) and 66 s at 5 (120 planes),
+with 17.7 and 18.0 GiB of device memory; depth 5 needs `--memory-mib 10795`
+or more at this gulp. At depth 5, host clustering takes 40 s of the 66 s.
+
 ## Profiles
 
 `--profile` prints, at the end of the run, a table of the time spent in

@@ -129,6 +129,7 @@ public:
         : m_source(&source),
           m_block(block),
           m_async(async),
+          m_threads(std::max(omp_get_max_threads(), 1)),
           m_bufs{std::vector<uint8_t>(block * stride),
                  std::vector<uint8_t>(async ? block * stride : 0)} {}
 
@@ -221,6 +222,9 @@ private:
     }
 
     void run() {
+        // The reader decodes with the OpenMP threads its owner was built
+        // with (a multi-beam search gives each beam a share).
+        omp_set_num_threads(m_threads);
         while (true) {
             int slot = -1;
             {
@@ -261,6 +265,7 @@ private:
     psrio::BlockSource* m_source = nullptr;
     SizeType m_block             = 0;
     bool m_async                 = false;
+    int m_threads                = 1;
     std::vector<uint8_t> m_bufs[2];
     SizeType m_nread[2] = {0, 0};
     bool m_ready[2]     = {false, false};
