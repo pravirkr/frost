@@ -1524,7 +1524,7 @@ TEST_CASE("a small memory budget reports the default path's candidates",
         return dmt::algorithms::FDMTBoxcar(
             frost::dedisp::make_dmt_fdmt_plan(
                 frost::pipeline::make_dedisp_plan_config(at, source)),
-            search, true, {.nthreads = std::max(omp_get_max_threads(), 1)}, 1,
+            search, true, {.nthreads = at.dedisp.nthreads}, 1,
             dmt::algorithms::kFDMTAutoFuse, 0,
             frost::pipeline::engine_memory_budget(at, source));
     };
@@ -1585,5 +1585,59 @@ TEST_CASE("a small memory budget reports the default path's candidates",
             CHECK(std::abs(skewed.rows[i].snr - tree.rows[i].snr) <=
                   1e-4F * tree.rows[i].snr);
         }
+    }
+}
+
+TEST_CASE("Pipeline honours dedisp.nthreads over OMP_NUM_THREADS on CPU",
+          "[pipeline][threads]") {
+    const auto root = frost::test::unique_temp_dir("pipeline_nthreads");
+    std::filesystem::create_directories(root);
+    struct RemoveTree {
+        std::filesystem::path path;
+        ~RemoveTree() { std::filesystem::remove_all(path); }
+    } cleanup{root};
+    struct RestoreThreads {
+        int count = omp_get_max_threads();
+        ~RestoreThreads() { omp_set_num_threads(count); }
+    } restore;
+
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans      = 32;
+    spec.nsamps      = 4096;
+    spec.tsamp       = 0.001;
+    spec.fch1        = 1500.0;
+    spec.foff        = -4.0;
+    spec.noise_sigma = 6.0F;
+    const auto fil   = frost::testing::write_fake_filterbank(
+        (root / "in.fil").string(), spec,
+        {{.start = 1500, .width = 4, .amplitude = 25.0F, .dm = 35.0F}}, 77U);
+
+    frost::config::PipelineConfig cfg;
+    cfg.input.files          = {fil};
+    cfg.dedisp.device        = dmt::Backend::kCPU;
+    cfg.dedisp.dm_min        = 0.0F;
+    cfg.dedisp.dm_max        = 80.0F;
+    cfg.search.boxcar_max    = 16;
+    cfg.search.detect_thresh = 6.0F;
+    cfg.nsamps_gulp          = 2048;
+    cfg.baseline_length      = 0.5F;
+
+    omp_set_num_threads(2);
+    cfg.dedisp.nthreads = 1;
+    const auto one      = run_with_profile(cfg, root / "t1");
+    CHECK(one.profile.threads == 1);
+    CHECK(omp_get_max_threads() == 2);
+
+    omp_set_num_threads(1);
+    cfg.dedisp.nthreads = 2;
+    const auto two      = run_with_profile(cfg, root / "t2");
+    CHECK(two.profile.threads == 2);
+    CHECK(omp_get_max_threads() == 1);
+
+    REQUIRE_FALSE(one.rows.empty());
+    REQUIRE(two.rows.size() == one.rows.size());
+    for (SizeType i = 0; i < one.rows.size(); ++i) {
+        CHECK(two.rows[i].key == one.rows[i].key);
+        CHECK(two.rows[i].snr == one.rows[i].snr);
     }
 }

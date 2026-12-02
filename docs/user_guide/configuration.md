@@ -54,7 +54,8 @@ psrfits_rescale_clip = 0.0  # PSRFITS: sigma clip of the 8-bit rescale; 0 off
 
 [dedisp]
 device         = "cpu"      # cpu | cuda | hip
-device_id      = 0          # GPU ordinal
+nthreads       = 1          # OpenMP threads on CPU (overrides OMP_NUM_THREADS; fixed to 1 on GPU)
+device_id      = 0          # GPU ordinal (cuda | hip; ignored on CPU)
 dm_min         = 0.0        # pc cm^-3
 dm_max         = 1000.0     # pc cm^-3
 dm_tol         = 1.25       # Levin spacing (> 1); used only when dm_max_snr_loss = 0

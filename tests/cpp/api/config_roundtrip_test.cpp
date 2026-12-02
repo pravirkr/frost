@@ -32,6 +32,7 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     cfg.dedisp.subband_max_snr_loss = 0.15F;
     cfg.dedisp.dm_dtype             = frost::DataType::kUInt16;
     cfg.dedisp.device               = dmt::Backend::kHIP;
+    cfg.dedisp.nthreads             = 4;
     cfg.dedisp.device_id            = 3;
     cfg.search.boxcar_max           = 32;
     cfg.search.wtsp                 = 1.5F;
@@ -101,6 +102,12 @@ TEST_CASE("config string loading preserves strict key and type checks",
                     .dedisp.coherent_dm.has_value());
     CHECK_THROWS_AS(frost::config::PipelineConfig::from_toml_string(
                         "[search]\noverflow_policy = \"newest\""),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(frost::config::PipelineConfig::from_toml_string(
+                        "[dedisp]\nnthreads = 0"),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(frost::config::PipelineConfig::from_toml_string(
+                        "[dedisp]\nnthreads = -1"),
                     std::invalid_argument);
     // keep_brightest needs max_cands_per_dm <= 1024.
     for (const char* bad :

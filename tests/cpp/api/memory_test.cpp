@@ -283,7 +283,10 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
         cfg.dedisp.dm_max         = 200.0F;
         auto source               = frost::pipeline::open_input(cfg.input);
         for (const auto threads : {1, 4}) {
-            omp_set_num_threads(threads);
+            // Set a conflicting global OpenMP thread count to confirm that
+            // dedisp.nthreads supersedes OMP_NUM_THREADS during planning.
+            omp_set_num_threads(threads == 1 ? 4 : 1);
+            cfg.dedisp.nthreads = threads;
             for (const auto gulp : {128U, 4096U}) {
                 cfg.nsamps_gulp = gulp;
                 for (const auto& [depth, coherent, nbits] :

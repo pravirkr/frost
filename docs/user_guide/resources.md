@@ -55,7 +55,9 @@ estimate is over the job's memory. `-v` logs both estimates.
 
 ## Speed
 
-- frost uses OpenMP threads; set `OMP_NUM_THREADS` to limit them.
+- On the CPU (`--device cpu`), `--nthreads N` sets the OpenMP thread count
+  (default 1) and overrides `OMP_NUM_THREADS`. On `cuda` and `hip`, host
+  threading is fixed to 1 so GPU cluster jobs need only one CPU core.
 - `--async-io` (on by default) reads the next gulp while the current one is
   searched. Turn it off with `--no-async-io` to save one gulp of input
   memory.
@@ -79,18 +81,18 @@ frost --beam-files B00.sf --beam-files B01.sf --beam-files B02.sf \
       --nsamps-gulp 131072 --output-dir run1
 ```
 
-Each 29.9 s gulp cycle of all three beams took at most 3.6 s (median
-2.6 s) and 12.8 GiB of device memory; with `--dm-max 2000`, at most 2.4 s.
-With 14.9 s gulps (`--nsamps-gulp 65536`) and `--dm-max 2000`, at most
-2.2 s.
+Each 29.9 s gulp cycle of all three beams took at most 8.0 s (median
+4.9 s) on 1 CPU core and 12.8 GiB of device memory; with `--dm-max 2000`,
+at most 4.9 s (median 3.5 s). With 14.9 s gulps (`--nsamps-gulp 65536`)
+and `--dm-max 2000`, at most 4.7 s (median 3.8 s).
 
 **Parkes UWL at sub-band depth 4 and 5.** 6656 channels at 64 µs, 8-bit,
 DM 100-1100, `--rfi-zero-dm poly --rfi-moments --rfi-iqrm
---rfi-broad-boxcar-max 64 --boxcar-max 128`, default gulp, 8 CPU cores.
-An 89.7 s file takes 27 s at `--subband-levels 4` (57 planes, 3.3× real
-time) and 36 s at 5 (120 planes, 2.5× real time), with 17.7 and 18.0 GiB
+--rfi-broad-boxcar-max 64 --boxcar-max 128`, default gulp, 1 CPU core.
+An 89.7 s file takes 40 s at `--subband-levels 4` (57 planes, 2.2× real
+time) and 67 s at 5 (120 planes, 1.3× real time), with 17.7 and 18.0 GiB
 of device memory; depth 5 needs `--memory-mib 10795` or more at this gulp.
-At depth 5, host clustering takes 8.4 s of the 36 s (39 s on 1 core).
+At depth 5, host clustering takes 39 s of the 67 s on 1 core.
 
 ## Profiles
 
@@ -132,5 +134,5 @@ frost --benchmark
 runs a fixed synthetic observation (512 channels, 8-bit, 64 µs samples,
 33 s, with one injected pulse at DM 100) through the whole pipeline and
 prints its profile. The search settings are fixed, so results from
-different machines and builds can be compared. `--device`, `--device-id`,
-`--no-async-io` and `-v` still apply.
+different machines and builds can be compared. `--device`, `--nthreads`,
+`--device-id`, `--no-async-io` and `-v` still apply.

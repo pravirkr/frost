@@ -233,6 +233,7 @@ TEST_CASE("PipelineConfig defaults are the documented search defaults",
     CHECK(cfg.search.cluster);
     CHECK(cfg.search.subband_levels == 0);
     CHECK(cfg.dedisp.device == dmt::Backend::kCPU);
+    CHECK(cfg.dedisp.nthreads == 1);
     CHECK(cfg.dedisp.device_id == 0);
     CHECK(cfg.input.dada_key.empty());
     CHECK(cfg.async_io);
@@ -289,11 +290,19 @@ TEST_CASE("PipelineConfig::from_toml parses the FDMT device", "[config]") {
 
     {
         std::ofstream out(path);
-        out << "[dedisp]\ndevice = \"cpu\"\ndevice_id = 0\n";
+        out << "[dedisp]\ndevice = \"cpu\"\nnthreads = 4\ndevice_id = 0\n";
     }
     const auto cpu = PipelineConfig::from_toml(path);
     CHECK(cpu.dedisp.device == dmt::Backend::kCPU);
+    CHECK(cpu.dedisp.nthreads == 4);
     CHECK(cpu.dedisp.device_id == 0);
+    std::remove(path.c_str());
+
+    {
+        std::ofstream out(path);
+        out << "[dedisp]\nnthreads = 0\n";
+    }
+    CHECK_THROWS_AS(PipelineConfig::from_toml(path), std::invalid_argument);
     std::remove(path.c_str());
 
     {

@@ -125,11 +125,12 @@ public:
     GulpPrefetch(psrio::BlockSource& source,
                  SizeType block,
                  SizeType stride,
-                 bool async)
+                 bool async,
+                 int threads)
         : m_source(&source),
           m_block(block),
           m_async(async),
-          m_threads(std::max(omp_get_max_threads(), 1)),
+          m_threads(std::max(threads, 1)),
           m_bufs{std::vector<uint8_t>(block * stride),
                  std::vector<uint8_t>(async ? block * stride : 0)} {}
 
@@ -460,9 +461,18 @@ public:
                                          m_fdmt_mask))),
           m_postprocess(m_cfg.search,
                         {m_nchans, m_dt, m_df, band_bottom_mhz(source)}),
-          m_prefetch(source, m_block, m_stride, m_cfg.async_io) {
+          m_prefetch(
+              source, m_block, m_stride, m_cfg.async_io, m_exec.nthreads) {
         require_searchable(source);
         set_log_level(m_cfg.verbosity);
+        if (m_cfg.dedisp.device != dmt::Backend::kCPU &&
+            m_cfg.dedisp.nthreads > 1) {
+            spdlog::warn("Backend {} ignores nthreads ({}); using 1 host "
+                         "thread",
+                         dmt::to_string(m_cfg.dedisp.device),
+                         m_cfg.dedisp.nthreads);
+            m_cfg.dedisp.nthreads = 1;
+        }
         m_max_delay = engine::plan_lag(m_engine.get_plan());
 #ifdef FROST_ENABLE_GPU
         if (m_exec.backend != dmt::Backend::kCPU) {
@@ -476,8 +486,8 @@ public:
                                  m_cfg.search.waterfall_nbits == 8);
         }
 #endif
-        spdlog::info("device {}; FDMTBoxcar search; rfi={}",
-                     dmt::to_string(m_exec.backend),
+        spdlog::info("device {}; nthreads {}; FDMTBoxcar search; rfi={}",
+                     dmt::to_string(m_exec.backend), m_exec.nthreads,
 #ifdef FROST_ENABLE_GPU
                      m_device_rfi ? "device" : "host"
 #else
@@ -516,6 +526,7 @@ public:
     }
 
     SizeType execute() {
+        const engine::ThreadScope scope(m_exec.nthreads);
         const auto start = Clock::now();
         const auto nread = execute_block();
         m_profile.wall_s += seconds_since(start);

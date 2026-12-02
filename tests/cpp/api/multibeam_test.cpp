@@ -9,6 +9,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <dmt/common/backend.hpp>
+#include <omp.h>
 
 #include <frost/config/config.hpp>
 #include <frost/pipeline/input.hpp>
@@ -91,8 +92,10 @@ std::string single_run(frost::config::PipelineConfig cfg,
 // single-beam run.
 void check_beams_match(const std::vector<std::string>& files,
                        const std::filesystem::path& dir,
-                       dmt::Backend backend) {
-    const auto base = search_config(dir / "multi", backend);
+                       dmt::Backend backend,
+                       int nthreads = 1) {
+    auto base            = search_config(dir / "multi", backend);
+    base.dedisp.nthreads = nthreads;
     std::vector<psrio::BlockSource> sources;
     sources.reserve(files.size());
     for (const auto& file : files) {
@@ -105,8 +108,11 @@ void check_beams_match(const std::vector<std::string>& files,
         ptrs.push_back(&source);
     auto plan = frost::pipeline::plan_multibeam(base, ptrs, false);
     REQUIRE(plan.configs.size() == files.size());
+    const int expected_plan_threads =
+        backend == dmt::Backend::kCPU ? nthreads : 1;
     for (SizeType k = 0; k < files.size(); ++k) {
         plan.configs[k].input.files = {files[k]};
+        CHECK(plan.configs[k].dedisp.nthreads == expected_plan_threads);
         CHECK(plan.configs[k].memory_limit_mib ==
               base.memory_limit_mib / files.size());
         CHECK(plan.configs[k].nsamps_gulp == base.nsamps_gulp);
@@ -116,6 +122,11 @@ void check_beams_match(const std::vector<std::string>& files,
     {
         frost::pipeline::MultiBeamPipeline pipeline(plan.configs, ptrs);
         CHECK(pipeline.nbeams() == files.size());
+        if (backend != dmt::Backend::kCPU) {
+            for (SizeType k = 0; k < files.size(); ++k) {
+                CHECK(pipeline.beam(k).profile().threads == 1);
+            }
+        }
         SizeType cycles = 0;
         while (pipeline.execute() != 0)
             ++cycles;
@@ -159,6 +170,9 @@ TEST_CASE("each beam of a multi-beam search matches its single-beam run",
     SECTION("three beams") {
         check_beams_match(files, dir / "n3", dmt::Backend::kCPU);
     }
+    SECTION("three beams parallel on CPU") {
+        check_beams_match(files, dir / "n3_t2", dmt::Backend::kCPU, 2);
+    }
     SECTION("beams of different lengths each run to their end") {
         std::filesystem::create_directories(dir / "short");
         const auto short_beam = write_beam(dir / "short", 1, 6144);
@@ -198,10 +212,16 @@ TEST_CASE("each beam of a device multi-beam search matches its single-beam "
     if (backend == dmt::Backend::kCPU) {
         SKIP("no CUDA or HIP backend in this build");
     }
+    struct RestoreThreads {
+        int count = omp_get_max_threads();
+        ~RestoreThreads() { omp_set_num_threads(count); }
+    } restore;
+    omp_set_num_threads(4);
     const auto dir = frost::test::unique_temp_dir("multibeam_gpu");
     const std::vector<std::string> files = {write_beam(dir, 0, 12288),
                                             write_beam(dir, 1, 12288),
                                             write_beam(dir, 2, 12288)};
-    check_beams_match(files, dir / "n3", backend);
+    check_beams_match(files, dir / "n3", backend, 4);
+    CHECK(omp_get_max_threads() == 4);
     std::filesystem::remove_all(dir);
 }

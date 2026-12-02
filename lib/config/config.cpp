@@ -458,7 +458,7 @@ PipelineConfig parse_config(const toml::table& tbl) {
     if (const auto d = root.table(
             "dedisp", {"dm_min", "dm_max", "dm_tol", "dm_pulse_width",
                        "dm_max_snr_loss", "coherent_dm", "subband_max_snr_loss",
-                       "dm_nbits", "device", "device_id"})) {
+                       "dm_nbits", "device", "nthreads", "device_id"})) {
         cfg.dedisp.dm_min = d->get("dm_min", cfg.dedisp.dm_min);
         cfg.dedisp.dm_max = d->get("dm_max", cfg.dedisp.dm_max);
         cfg.dedisp.dm_tol = d->get("dm_tol", cfg.dedisp.dm_tol);
@@ -482,6 +482,12 @@ PipelineConfig parse_config(const toml::table& tbl) {
                                             std::string(err.what()));
             }
         }
+        const auto nt = d->get<int64_t>("nthreads", cfg.dedisp.nthreads);
+        if (nt < 1 || nt > 65535) {
+            throw std::invalid_argument(
+                "[dedisp].nthreads must be an integer >= 1");
+        }
+        cfg.dedisp.nthreads = static_cast<int>(nt);
         const auto id = d->get<int64_t>("device_id", cfg.dedisp.device_id);
         if (id < 0 || id > 65535) {
             throw std::invalid_argument(
@@ -614,6 +620,7 @@ std::string PipelineConfig::to_toml_string() const {
         dedisp_table.insert("coherent_dm", "auto");
     }
     dedisp_table.insert("subband_max_snr_loss", dedisp.subband_max_snr_loss);
+    dedisp_table.insert("nthreads", dedisp.nthreads);
     dedisp_table.insert("device_id", dedisp.device_id);
     dedisp_table.insert("dm_nbits", bits_of(dedisp.dm_dtype));
     dedisp_table.insert("device", dmt::to_string(dedisp.device));
@@ -763,6 +770,9 @@ void PipelineConfig::validate() const {
         std::numeric_limits<SizeType>::max() / (SizeType{1} << 20U))
         throw std::invalid_argument("memory_limit_mib overflows byte count");
     positive(dedisp.dm_pulse_width, "dm_pulse_width");
+    if (dedisp.nthreads < 1) {
+        throw std::invalid_argument("nthreads must be >= 1");
+    }
     if (dedisp.device_id < 0) {
         throw std::invalid_argument("device_id must be >= 0");
     }

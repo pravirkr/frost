@@ -48,9 +48,10 @@ Each beam is searched exactly as a run of its own would search it, and
 beam *k* writes its candidates (and `run.toml` with `--provenance`) to
 `<output-dir>/beam<k>`. For live data, `--beam-dada-keys KEY...` takes one
 PSRDADA ring-buffer key per beam instead. The beams must share the channel count, sampling
-time and frequency axis. They run in parallel on one device: the memory
-limit (`--memory-mib`, or the memory available) is split evenly between
-them, all use one gulp length, and the CPU threads are shared out evenly.
+time and frequency axis. They share one device and split the memory limit
+(`--memory-mib`, or the memory available) evenly with one gulp length: on a
+GPU (`cuda` or `hip`) they run in turn on a single host thread, and on the
+CPU `--nthreads` is shared out across the beams.
 A beam that ends early stops while the others continue. At the end frost
 prints the wall time of each gulp cycle (all beams), the figure to compare
 with the gulp's duration for a real-time search.

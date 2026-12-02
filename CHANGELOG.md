@@ -10,6 +10,11 @@ the library API.
 
 ### Added
 
+- `--nthreads` (`dedisp.nthreads`, default `1`): explicit OpenMP thread
+  count on `--device cpu`, overriding `OMP_NUM_THREADS`. On `cuda` and
+  `hip`, `nthreads` is fixed to `1` (values above `1` are clamped with a
+  warning) and multi-beam runs step through beams on one host thread, so GPU
+  jobs need only one CPU core.
 - `--beam-files` (and `--beam-dada-keys` for PSRDADA rings): several
   beams of one observation searched by one process, one search per beam on a shared device and memory budget, each
   writing to `<output-dir>/beam<k>`; frost reports each gulp cycle's wall
@@ -77,8 +82,9 @@ the library API.
   recommends ranking candidates on `snr_best` and `dm_best`.
 - `--subband-levels` accepts any depth the channel count allows (it was
   limited to 2): depth 4 searches 57 planes, down to sixteenths of the band.
-- Within-plane host clustering runs in parallel across sub-band planes with
-  OpenMP, producing the same candidates in the same order as a single thread.
+- Within-plane host clustering runs in parallel across sub-band planes when
+  `--nthreads` > 1 on CPU, producing the same candidates in the same order
+  as a single thread.
 - A sub-band search with `--overflow-policy keep_brightest` raises
   `--max-candidates` to `--max-cands-per-dm` detections for every DM row
   each plane searches, so the call-wide limit no longer drops detections the

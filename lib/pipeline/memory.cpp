@@ -10,8 +10,6 @@
 #include <string_view>
 #include <vector>
 
-#include <omp.h>
-
 #include <frost/pipeline/memory.hpp>
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -512,7 +510,8 @@ public:
           m_device(cfg.dedisp.device != dmt::Backend::kCPU),
           m_room(pool - (pool / 10)),
           m_pool(pool),
-          m_threads(static_cast<SizeType>(std::max(1, omp_get_max_threads()))),
+          m_threads(
+              static_cast<SizeType>(engine::effective_threads(m_cfg.dedisp))),
           m_nchans(static_cast<SizeType>(source.nchans())) {
         // The constructor mask, as Pipeline passes it (static zaps and kill
         // files): on the CPU a non-empty one adds dmt's staging block.

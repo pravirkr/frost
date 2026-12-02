@@ -10,15 +10,17 @@ Both run today on one RTX 6000 Ada (numbers in
 
 - **CryoPAF L-band commensal real-time search.** One process searches 3
   beams with a 15-30 s buffer at sub-band depth 1, DM 0-5000 (`--beam-files`
-  or `--beam-dada-keys`), at most 0.12 of real time with 30 s gulps. Open:
+  or `--beam-dada-keys`), at most 0.27 of real time with 30 s gulps on 1
+  CPU core. Open:
   PSRDADA multi-beam input is tested only with rings the tests fill, not
   with live writers; one process's gulp cycles are somewhat longer than
   three separate processes' (same rows, less device memory); no clean
   false-alarm rate yet (every beam holds a pulsar).
 - **Offline Parkes UWL search.** One beam, 8-bit, 64 µs, DM 100-1100, at
-  sub-band depth 4 (3.3x real time) or 5 (2.5x). Within-plane host
-  clustering runs in parallel across planes (depth-5 clustering dropped
-  from 39 s to 8.4 s on 8 cores, 24% of wall time).
+  sub-band depth 4 (2.2x real time) or 5 (1.3x) on 1 CPU core. At depth 5,
+  host clustering takes 39 s of the 67 s on 1 core (parallel per-plane host
+  clustering speeds up multi-threaded CPU runs; GPU runs stay on 1 host core
+  until clustering moves to device).
 
 ## Science and correctness
 

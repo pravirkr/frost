@@ -55,6 +55,9 @@ frost --file obs.fil --dm-max 1000 --device cuda --device-id 0
 ```
 
 `--device` is `cpu` (default), `cuda` or `hip`; `--device-id` picks the GPU.
+On `cuda` and `hip`, host OpenMP threading is fixed to 1 thread regardless of
+`OMP_NUM_THREADS`, so a GPU job needs only one CPU core; passing `--nthreads`
+above 1 logs a warning and uses 1.
 
 On a GPU, each block read from the input is copied to the device once,
 and RFI excision (every strategy, on any input sample type, float32
@@ -70,7 +73,7 @@ memory is still checked against what the job may use (see
 ### Device memory and speed
 
 The table gives measured device memory (peak, as `nvidia-smi` reports it)
-and speed on an NVIDIA RTX 6000 Ada with 8 CPU cores for a depth-4 sub-band search
+and speed on an NVIDIA RTX 6000 Ada for a depth-4 sub-band search
 of a 17 s Parkes UWL file (704–4032 MHz in 6656 channels, 64 µs samples,
 DM 100–1100, `--rfi-zero-dm poly --rfi-moments --rfi-iqrm
 --rfi-broad-boxcar-max 64 --boxcar-max 128 --subband-levels 4`). Speed is

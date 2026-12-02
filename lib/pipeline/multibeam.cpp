@@ -7,9 +7,12 @@
 #include <utility>
 
 #include <omp.h>
+#include <spdlog/spdlog.h>
 
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/multibeam.hpp>
+
+#include "lib/pipeline/engine_config.hpp"
 
 namespace frost::pipeline {
 
@@ -29,13 +32,6 @@ void require_same_setup(const psrio::BlockSource& first,
             " has a different observing setup (channels, sampling time or "
             "frequency axis) than beam 1");
     }
-}
-
-// Threads for each beam: the caller's OpenMP threads split evenly, at least
-// one per beam.
-int threads_per_beam(SizeType nbeams) {
-    const int total = std::max(omp_get_max_threads(), 1);
-    return std::max(1, total / static_cast<int>(std::max<SizeType>(nbeams, 1)));
 }
 
 } // namespace
@@ -81,6 +77,7 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
     SizeType gulp = 0;
     for (SizeType k = 0; k < nbeams; ++k) {
         auto beam_cfg             = cfg;
+        beam_cfg.dedisp.nthreads  = engine::effective_threads(cfg.dedisp);
         beam_cfg.memory_limit_mib = share_mib;
         beam_cfg.output.output_dir =
             (std::filesystem::path(cfg.output.output_dir) /
@@ -107,11 +104,17 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
 class MultiBeamPipeline::Impl {
 public:
     Impl(std::span<const config::PipelineConfig> configs,
-         std::span<psrio::BlockSource* const> sources)
-        : m_threads(threads_per_beam(sources.size())) {
+         std::span<psrio::BlockSource* const> sources) {
         if (configs.empty() || configs.size() != sources.size()) {
             throw std::invalid_argument(
                 "frost: a multi-beam search needs one configuration per beam");
+        }
+        int max_requested = 1;
+        for (SizeType k = 0; k < configs.size(); ++k) {
+            if (configs[k].dedisp.nthreads < 1) {
+                throw std::invalid_argument("frost: nthreads must be >= 1");
+            }
+            max_requested = std::max(max_requested, configs[k].dedisp.nthreads);
         }
         for (SizeType k = 1; k < sources.size(); ++k) {
             require_same_setup(*sources[0], *sources[k], k + 1);
@@ -119,57 +122,82 @@ public:
                 throw std::invalid_argument(
                     "frost: every beam must use the same nsamps_gulp");
             }
-        }
-        // Each engine reads the thread count when it is built (on the CPU
-        // backend it is dmt's OpenMP thread count), so build each beam with
-        // its share; restore the caller's count afterwards.
-        const int caller = omp_get_max_threads();
-        m_beams.reserve(sources.size());
-        try {
-            for (SizeType k = 0; k < sources.size(); ++k) {
-                std::filesystem::create_directories(
-                    configs[k].output.output_dir);
-                omp_set_num_threads(m_threads);
-                m_beams.emplace_back(configs[k], *sources[k]);
+            if (configs[k].dedisp.device != configs[0].dedisp.device) {
+                throw std::invalid_argument(
+                    "frost: every beam must use the same device backend");
             }
-        } catch (...) {
-            omp_set_num_threads(caller);
-            throw;
         }
-        omp_set_num_threads(caller);
+        if (configs[0].dedisp.device != dmt::Backend::kCPU &&
+            max_requested > 1) {
+            spdlog::warn("Backend {} ignores nthreads ({}); using 1 host "
+                         "thread",
+                         dmt::to_string(configs[0].dedisp.device),
+                         max_requested);
+        }
+        // On a GPU backend (or CPU with nthreads == 1), beams run in turn on
+        // one host thread so a GPU job needs only one CPU core. On multi-core
+        // CPU runs, split `nthreads` across the beams without exceeding it.
+        const int total = engine::effective_threads(configs[0].dedisp);
+        const int n     = static_cast<int>(sources.size());
+        m_outer_threads = configs[0].dedisp.device == dmt::Backend::kCPU
+                              ? std::min(n, total)
+                              : 1;
+        m_inner_threads = std::max(1, total / m_outer_threads);
+        m_beams.reserve(sources.size());
+        for (SizeType k = 0; k < sources.size(); ++k) {
+            std::filesystem::create_directories(configs[k].output.output_dir);
+            auto beam_cfg            = configs[k];
+            beam_cfg.dedisp.nthreads = m_inner_threads;
+            m_beams.emplace_back(std::move(beam_cfg), *sources[k]);
+        }
         m_done.assign(sources.size(), 0);
     }
 
     SizeType execute() {
         const auto n = static_cast<int>(m_beams.size());
         std::vector<SizeType> read(m_beams.size(), 0);
-        std::vector<std::exception_ptr> errors(m_beams.size());
         const auto start = std::chrono::steady_clock::now();
-        // Beams in parallel, each with its share of the threads for the
-        // OpenMP regions inside it (nested one level).
-        const int levels = omp_get_max_active_levels();
-        omp_set_max_active_levels(std::max(levels, 2));
-#pragma omp parallel for num_threads(n) schedule(static, 1)
-        for (int k = 0; k < n; ++k) {
-            const auto idx = static_cast<std::size_t>(k);
-            if (m_done[idx] != 0) {
-                continue;
-            }
-            omp_set_num_threads(m_threads);
-            try {
+        if (m_outer_threads <= 1) {
+            for (int k = 0; k < n; ++k) {
+                const auto idx = static_cast<std::size_t>(k);
+                if (m_done[idx] != 0) {
+                    continue;
+                }
                 read[idx] = m_beams[idx].execute();
                 if (read[idx] == 0) {
                     m_done[idx] = 1;
                 }
-            } catch (...) {
-                errors[idx] = std::current_exception();
-                m_done[idx] = 1;
             }
-        }
-        omp_set_max_active_levels(levels);
-        for (const auto& e : errors) {
-            if (e) {
-                std::rethrow_exception(e);
+        } else {
+            std::vector<std::exception_ptr> errors(m_beams.size());
+            // Beams in parallel, each with its share of the CPU threads.
+            const int levels = omp_get_max_active_levels();
+            if (m_inner_threads > 1) {
+                omp_set_max_active_levels(std::max(levels, 2));
+            }
+#pragma omp parallel for num_threads(m_outer_threads) schedule(static, 1)
+            for (int k = 0; k < n; ++k) {
+                const auto idx = static_cast<std::size_t>(k);
+                if (m_done[idx] != 0) {
+                    continue;
+                }
+                try {
+                    read[idx] = m_beams[idx].execute();
+                    if (read[idx] == 0) {
+                        m_done[idx] = 1;
+                    }
+                } catch (...) {
+                    errors[idx] = std::current_exception();
+                    m_done[idx] = 1;
+                }
+            }
+            if (m_inner_threads > 1) {
+                omp_set_max_active_levels(levels);
+            }
+            for (const auto& e : errors) {
+                if (e) {
+                    std::rethrow_exception(e);
+                }
             }
         }
         SizeType total = 0;
@@ -184,7 +212,8 @@ public:
         return total;
     }
 
-    int m_threads = 1;
+    int m_outer_threads = 1;
+    int m_inner_threads = 1;
     std::vector<Pipeline> m_beams;
     std::vector<char> m_done;
     std::vector<double> m_cycles;

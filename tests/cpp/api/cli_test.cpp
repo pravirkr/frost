@@ -93,6 +93,9 @@ TEST_CASE("frost rejects values that would never terminate or overflow",
         run_frost(base + "--dm-max 20 --nsamps-gulp 2048 --boxcar-max 4096");
     CHECK(box.status == 1);
     CHECK_THAT(box.output, ContainsSubstring("boxcar_max"));
+    const auto bad_threads = run_frost(base + kFast + " --nthreads 0");
+    CHECK(bad_threads.status == 1);
+    CHECK_THAT(bad_threads.output, ContainsSubstring("--nthreads"));
 }
 
 TEST_CASE("frost fails on an input with no complete sample", "[cli][robust]") {
@@ -335,17 +338,20 @@ TEST_CASE("CLI provenance is opt-in and records effective overrides",
     const auto ordinary = run("ordinary", "");
     REQUIRE(ordinary.status == 0);
     CHECK_FALSE(std::filesystem::exists(dir / "ordinary/run.toml"));
-    const auto recorded = run("recorded", "--provenance");
+    const auto recorded = run("recorded", "--provenance --nthreads 2");
     INFO(recorded.output);
     REQUIRE(recorded.status == 0);
     const auto metadata =
         toml::parse_file((dir / "recorded/run.toml").string());
     CHECK(metadata["status"].value<std::string>() == "complete");
+    CHECK(metadata["config_effective"]["dedisp"]["nthreads"].value<int64_t>() ==
+          2);
     CHECK(metadata["config_effective"]["search"]["detect_thresh"]
               .value<double>() == 9.5);
     CHECK(metadata["config_effective"]["output"]["provenance"].value<bool>() ==
           true);
     CHECK(metadata["memory_plan"]["pool"].value<std::string>() == "host");
+    CHECK(metadata["run"]["threads"].value<int64_t>() == 2);
     CHECK(metadata["run"]["samples_read"].value<int64_t>().value_or(0) > 0);
     std::filesystem::remove_all(dir);
 }

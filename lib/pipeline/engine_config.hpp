@@ -48,11 +48,31 @@ inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
     return out;
 }
 
+inline int effective_threads(const config::DedispConfig& cfg) noexcept {
+    return cfg.device == dmt::Backend::kCPU ? std::max(cfg.nthreads, 1) : 1;
+}
+
 inline dmt::Exec execution(const config::DedispConfig& cfg) {
     return {.backend  = cfg.device,
-            .nthreads = std::max(omp_get_max_threads(), 1),
-            .device   = cfg.device_id};
+            .nthreads = effective_threads(cfg),
+            .device   = cfg.device == dmt::Backend::kCPU ? 0 : cfg.device_id};
 }
+
+// Pins this thread's OpenMP team size for the scope and restores the caller's
+// count on exit, so explicit `nthreads` supersedes OMP_NUM_THREADS.
+class ThreadScope {
+public:
+    explicit ThreadScope(int threads) noexcept
+        : m_saved(omp_get_max_threads()) {
+        omp_set_num_threads(std::max(threads, 1));
+    }
+    ~ThreadScope() { omp_set_num_threads(m_saved); }
+    ThreadScope(const ThreadScope&)            = delete;
+    ThreadScope& operator=(const ThreadScope&) = delete;
+
+private:
+    int m_saved;
+};
 
 // Samples of history a plan needs before its first full output: the
 // largest delay plus, with chan_dm, the level-0 causal delay.

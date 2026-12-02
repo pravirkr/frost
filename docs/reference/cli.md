@@ -67,7 +67,8 @@ performance](../user_guide/resources.md).
 |---|---|---|---|
 | `--device NAME` | `cpu` | `dedisp.device` | `cpu`, `cuda` or `hip`. |
 | `--dedisp-backend NAME` | | `dedisp.device` | Alias of `--device`. |
-| `--device-id N` | `0` | `dedisp.device_id` | GPU ordinal for `cuda` or `hip`. |
+| `--nthreads N` | `1` | `dedisp.nthreads` | OpenMP threads on `cpu` (overrides `OMP_NUM_THREADS`; ignored and fixed to 1 on `cuda` and `hip`). |
+| `--device-id N` | `0` | `dedisp.device_id` | GPU ordinal for `cuda` or `hip` (ignored on `cpu`). |
 
 See [GPU runs](../user_guide/gpu.md).
 

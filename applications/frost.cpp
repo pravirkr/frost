@@ -353,8 +353,12 @@ int main(int argc, char** argv) {
     app.add_option("--device,--dedisp-backend", device_name,
                    "Execution backend (cpu|cuda|hip). --dedisp-backend "
                    "is an alias of --device");
+    app.add_option("--nthreads", cfg.dedisp.nthreads,
+                   "OpenMP threads on CPU (default 1; overrides "
+                   "OMP_NUM_THREADS; ignored and fixed to 1 on cuda/hip)");
     app.add_option("--device-id", cfg.dedisp.device_id,
-                   "GPU ordinal passed to cuda or hip (default 0)");
+                   "GPU ordinal passed to cuda or hip (default 0; ignored "
+                   "on cpu)");
     app.add_option("--dm-min", cfg.dedisp.dm_min, "Minimum DM to search");
     app.add_option("--dm-max", cfg.dedisp.dm_max, "Maximum DM to search");
     auto* dm_tol_opt = app.add_option(
@@ -507,6 +511,10 @@ int main(int argc, char** argv) {
         fmt::print(stderr, "frost: error: {}\n", err.what());
         return 1;
     }
+    if (cfg.dedisp.nthreads < 1) {
+        fmt::print(stderr, "frost: error: --nthreads must be >= 1\n");
+        return 1;
+    }
     if (cfg.dedisp.device_id < 0) {
         fmt::print(stderr, "frost: error: --device-id must be >= 0\n");
         return 1;
@@ -582,6 +590,14 @@ int main(int argc, char** argv) {
         command_line.emplace_back(argv[i]);
     try {
         set_log_level(cfg.verbosity);
+        if (cfg.dedisp.device != dmt::Backend::kCPU &&
+            cfg.dedisp.nthreads > 1) {
+            spdlog::warn("Backend {} ignores nthreads ({}); using 1 host "
+                         "thread",
+                         dmt::to_string(cfg.dedisp.device),
+                         cfg.dedisp.nthreads);
+            cfg.dedisp.nthreads = 1;
+        }
         if (benchmark) {
             fmt::print(stderr, "frost: running the frozen benchmark\n");
             const auto report = frost::pipeline::run_benchmark(cfg);

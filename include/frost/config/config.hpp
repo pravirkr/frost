@@ -74,9 +74,11 @@ struct DedispConfig {
     float subband_max_snr_loss = 0.0F;
     DataType dm_dtype          = DataType::kFloat32;
     // FDMT execution backend. Writes float32; adaptive DM scrunching is
-    // not used. `device_id` is the GPU ordinal for cuda/hip (default 0)
-    // and is ignored on the CPU.
+    // not used. `nthreads` is the OpenMP thread count on CPU (default 1,
+    // superseding OMP_NUM_THREADS; ignored and fixed to 1 on cuda/hip).
+    // `device_id` is the GPU ordinal for cuda/hip (default 0; ignored on CPU).
     dmt::Backend device                        = dmt::Backend::kCPU;
+    int nthreads                               = 1;
     int device_id                              = 0;
     bool operator==(const DedispConfig&) const = default;
 };

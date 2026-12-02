@@ -376,6 +376,7 @@ TEST_CASE("device pipeline matches CPU with 8-bit waterfall, kill masks and "
         frost::config::PipelineConfig cfg;
         cfg.input.files           = {fil};
         cfg.dedisp.device         = which;
+        cfg.dedisp.nthreads       = which == dmt::Backend::kCPU ? 1 : 4;
         cfg.dedisp.device_id      = 0;
         cfg.dedisp.dm_min         = 0.0F;
         cfg.dedisp.dm_max         = 80.0F;
@@ -398,7 +399,23 @@ TEST_CASE("device pipeline matches CPU with 8-bit waterfall, kill masks and "
         input.files = {fil};
         auto source = frost::pipeline::open_input(input);
         {
+            std::ostringstream log_stream;
+            auto prev = spdlog::default_logger();
+            auto sink =
+                std::make_shared<spdlog::sinks::ostream_sink_mt>(log_stream);
+            auto capture = std::make_shared<spdlog::logger>("capture", sink);
+            spdlog::set_default_logger(capture);
+            struct RestoreLogger {
+                std::shared_ptr<spdlog::logger> logger;
+                ~RestoreLogger() { spdlog::set_default_logger(logger); }
+            } restore_logger{std::move(prev)};
             frost::pipeline::Pipeline pipeline(cfg, source);
+            CHECK(pipeline.profile().threads == 1);
+            if (which != dmt::Backend::kCPU) {
+                CHECK(log_stream.str().find(
+                          "ignores nthreads (4); using 1 host thread") !=
+                      std::string::npos);
+            }
             while (pipeline.execute() != 0) {
             }
         }

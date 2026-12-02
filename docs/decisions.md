@@ -170,10 +170,18 @@ deliberate decision recorded here in the same change.
   host code as `RFICleaner`. Candidate processing and output stay on the
   host. Every RFI strategy, on every input sample type, runs on the
   device.
+- Execution takes three explicit parameters matching `dmt::Exec`:
+  `--device` (`cpu|cuda|hip`), `--nthreads` (default `1`), and
+  `--device-id` (default `0`). User input supersedes `OMP_NUM_THREADS`. On
+  `cuda` and `hip`, `nthreads` is ignored and fixed to `1` (values above `1`
+  are clamped and logged) so GPU cluster jobs need only one CPU core; on
+  `cpu`, `device_id` is ignored and OpenMP loops use `nthreads`.
 - Several beams of one observation run in one process as one `Pipeline`
   per beam (`MultiBeamPipeline`, `--beam-files`): one device, the memory
-  pool split evenly, one gulp length, the OpenMP threads shared out evenly,
-  beams advanced together in an OpenMP loop. Each beam's candidates equal
+  pool split evenly, one gulp length. On a GPU backend (or CPU with
+  `nthreads == 1`), beams run sequentially in turn on a single host thread
+  so GPU jobs stay on one CPU core; on multi-core CPU runs, `nthreads` is
+  split across beams without exceeding it. Each beam's candidates equal
   those of a run of its own; no state is shared between beams' engines
   (dmt has no shared plan).
 - Device RFI parity with `RFICleaner::execute_normalized` (the CPU
