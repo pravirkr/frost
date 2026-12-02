@@ -7,6 +7,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <omp.h>
 
 #include <frost/search/postprocess.hpp>
 
@@ -472,6 +473,87 @@ TEST_CASE("seeded clustering gives the same rows in any call split",
             CHECK(rows[i].dm_idx == one[i].dm_idx);
             CHECK(rows[i].members == one[i].members);
             CHECK(rows[i].snr == one[i].snr);
+        }
+    }
+}
+
+TEST_CASE("parallel per-plane clustering matches single-threaded output",
+          "[postprocess][streaming]") {
+    const auto base = raw_train();
+    std::vector<dmt::RawCandidate> multi_plane;
+    const std::vector<std::tuple<std::uint8_t, std::uint32_t, std::uint32_t,
+                                 std::uint32_t, float, float>>
+        planes = {
+            {0, 0, 0, 16, 1000.0F, 1400.0F}, {1, 0, 0, 8, 1000.0F, 1200.0F},
+            {1, 1, 8, 16, 1200.0F, 1400.0F}, {1, 2, 4, 12, 1100.0F, 1300.0F},
+            {2, 0, 0, 4, 1000.0F, 1100.0F},  {2, 1, 4, 8, 1100.0F, 1200.0F},
+    };
+    for (const auto& [lvl, idx, cb, ce, flo, fhi] : planes) {
+        for (auto c : base) {
+            c.subband_level = lvl;
+            c.subband_idx   = idx;
+            c.chan_begin    = cb;
+            c.chan_end      = ce;
+            c.f_low_mhz     = flo;
+            c.f_high_mhz    = fhi;
+            multi_plane.push_back(c);
+        }
+    }
+    const frost::search::CandidatePostprocessLayout layout{16, 455.625e-6, 25.0,
+                                                           1000.0};
+    for (const auto mode : {frost::search::ClusterMode::kChain,
+                            frost::search::ClusterMode::kSeeded}) {
+        frost::config::SearchConfig cfg;
+        cfg.boxcar_max     = 128;
+        cfg.subband_levels = 2;
+        cfg.cluster_mode   = mode;
+        cfg.subband_dedup  = mode == frost::search::ClusterMode::kSeeded
+                                 ? frost::search::SubbandDedupMode::kSeeded
+                                 : frost::search::SubbandDedupMode::kTransitive;
+        cfg.max_candidates = 1U << 16U;
+
+        const auto run_with = [&](int threads) {
+            const int saved = omp_get_max_threads();
+            omp_set_num_threads(threads);
+            std::vector<frost::search::Giant> rows;
+            try {
+                frost::search::CandidatePostprocessPlan plan(cfg, layout);
+                std::vector<std::uint8_t> sent(multi_plane.size(), 0);
+                for (const frost::SizeType f : {4000U, 8000U, 12000U, 20000U}) {
+                    std::vector<dmt::RawCandidate> call;
+                    for (std::size_t i = 0; i < multi_plane.size(); ++i) {
+                        if (sent[i] == 0 && multi_plane[i].begin_sample < f) {
+                            call.push_back(multi_plane[i]);
+                            sent[i] = 1;
+                        }
+                    }
+                    const auto r =
+                        plan.execute(view(call), 20000, 0, f == 20000U, f);
+                    rows.insert(rows.end(), r.candidates.begin(),
+                                r.candidates.end());
+                }
+            } catch (...) {
+                omp_set_num_threads(saved);
+                throw;
+            }
+            omp_set_num_threads(saved);
+            return rows;
+        };
+
+        const auto single   = run_with(1);
+        const auto parallel = run_with(4);
+        REQUIRE_FALSE(single.empty());
+        REQUIRE(parallel.size() == single.size());
+        for (std::size_t i = 0; i < single.size(); ++i) {
+            CHECK(parallel[i].snr == single[i].snr);
+            CHECK(parallel[i].samp_idx == single[i].samp_idx);
+            CHECK(parallel[i].dm_idx == single[i].dm_idx);
+            CHECK(parallel[i].filter_idx == single[i].filter_idx);
+            CHECK(parallel[i].members == single[i].members);
+            CHECK(parallel[i].chan_begin == single[i].chan_begin);
+            CHECK(parallel[i].chan_end == single[i].chan_end);
+            CHECK(parallel[i].best_snr() == single[i].best_snr());
+            CHECK(parallel[i].n_extents == single[i].n_extents);
         }
     }
 }

@@ -1,10 +1,9 @@
 # GPU runs
 
-```{warning}
-GPU support is experimental. The CUDA search path has not yet been
-validated on hardware for this release, and the HIP backend has not been
-compiled or tested. Check GPU results against a CPU run before relying on
-them.
+```{note}
+The CUDA backend is validated on NVIDIA hardware (CPU/GPU parity tests
+and Compute Sanitizer `memcheck`/`racecheck`). The HIP backend has not
+been compiled or tested on AMD hardware yet.
 ```
 
 ## Building with a GPU backend
@@ -71,7 +70,7 @@ memory is still checked against what the job may use (see
 ### Device memory and speed
 
 The table gives measured device memory (peak, as `nvidia-smi` reports it)
-and speed on an NVIDIA L40 with 4 CPU cores for a depth-4 sub-band search
+and speed on an NVIDIA RTX 6000 Ada with 8 CPU cores for a depth-4 sub-band search
 of a 17 s Parkes UWL file (704–4032 MHz in 6656 channels, 64 µs samples,
 DM 100–1100, `--rfi-zero-dm poly --rfi-moments --rfi-iqrm
 --rfi-broad-boxcar-max 64 --boxcar-max 128 --subband-levels 4`). Speed is
@@ -79,13 +78,13 @@ frost's own wall time relative to the data's duration, without startup.
 
 | Waterfall | `--memory-mib` | Device memory | Real time |
 |---|---|---|---|
-| float32 | default | 17.7 GiB | 1.5× |
-| float32 | 10752 | 9.3 GiB | 0.5× |
-| 8-bit | default | 15.6 GiB | 1.4× |
-| 8-bit | 10240 | 9.0 GiB | 0.9× |
-| 8-bit | 8192 | 6.8 GiB | 0.8× |
-| 8-bit | 7168 | 5.7 GiB | 0.7× |
-| 8-bit | 5367 (minimum) | 4.9 GiB | 0.3× |
+| float32 | default | 17.7 GiB | 1.8× |
+| float32 | 10752 | 9.3 GiB | 0.6× |
+| 8-bit | default | 15.6 GiB | 1.8× |
+| 8-bit | 10240 | 8.9 GiB | 1.1× |
+| 8-bit | 8192 | 6.8 GiB | 0.9× |
+| 8-bit | 7168 | 5.7 GiB | 0.8× |
+| 8-bit | 5367 (minimum) | 4.8 GiB | 0.4× |
 
 Float32 needs at least 10308 MiB here, 8-bit 5367 MiB (`-v` logs the
 minimum for any input). With less memory FDMTBoxcar works in smaller

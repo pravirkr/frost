@@ -26,17 +26,19 @@ and one command-line application, `frost`.
 
 ## Features
 
-- **Inputs.** Sigproc filterbank, Breakthrough Listen HDF5 (one beam of a
-  multi-beam file) and live PSRDADA ring buffers on Linux, through
+- **Inputs.** Sigproc filterbank, search-mode PSRFITS, Breakthrough Listen
+  HDF5 (one beam of a multi-beam file), live PSRDADA ring buffers on Linux,
+  multi-file streams and several beams in one process, through
   [psrio](https://github.com/pravirkr/psrio).
 - **RFI excision.** Narrow- and broad-band excision by default; channel
-  moments, IQRM, Kadane runs, dropouts, zero-DM, zdot and kill files when
-  you need them.
+  moments, IQRM, Kadane runs, dropouts, zero-DM (subtract, zdot,
+  polynomial) and kill files when you need them — all on CPU or GPU.
 - **Search.** Streaming FDMT with boxcar or trapezoid filters through
   [dmt](https://github.com/pravirkr/dmt), with the exact noise of every DM
-  and width, including masked channels.
-- **Sub-band search.** The full band plus half and quarter bands, including
-  staggered overlapping bands (1, 4 or 11 planes).
+  and width, including masked channels and optional 8-bit search waterfalls.
+- **Sub-band search.** The full band plus sub-bands to any depth the channel
+  count allows, including staggered overlapping bands (4, 11, 26, 57, 120
+  planes for depths 1–5).
 - **Candidate post-processing.** Per-plane rate limiting, friends-of-friends
   clustering within each plane with bounded cross-gulp retention, and
   association of nested sub-band detections along the dispersion curve.

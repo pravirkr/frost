@@ -64,8 +64,8 @@ default it then requantises the stream to 8 bits as it reads, as
 mean and spread. `--psrfits-rescale-clip X` leaves values more than X
 standard deviations from a channel's mean out of its next statistics, so
 bursts of RFI do not inflate the scale; the default, 0, uses the plain mean
-and variance, as dspsr does. 8-bit samples keep the default RFI excision on the GPU and
-take a quarter of the host memory of float32.
+and variance, as dspsr does. 8-bit samples take a quarter of the host
+memory of float32.
 
 `--psrfits-nbits 32` searches the calibrated float32 values instead. No
 intermediate file is written either way.
@@ -105,7 +105,8 @@ the writer ends the stream. `--per-gulp-files` writes one `.cand` file per
 gulp, so candidates appear on disk while the stream runs (see
 [Candidates](candidates.md)).
 
-To search several beams, run one `frost -k` per ring.
+To search several rings in one process, pass `--beam-dada-keys` (or run one
+`frost -k` per ring).
 
 ## Float data
 

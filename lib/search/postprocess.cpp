@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include <dmt/common/candidate.hpp>
+#include <omp.h>
 #include <spdlog/spdlog.h>
 
 #include <frost/common/numeric.hpp>
@@ -144,6 +146,13 @@ public:
                                    : (m_cfg.cand_sep_time + 1) * width;
         const SizeType watermark =
             candidate_frontier > reach ? candidate_frontier - reach : 0;
+        struct PlaneSlice {
+            SizeType in_begin   = 0;
+            SizeType in_end     = 0;
+            SizeType pend_begin = 0;
+            SizeType pend_end   = 0;
+        };
+        std::vector<PlaneSlice> slices;
         double cluster_s = 0.0, dedup_s = 0.0;
         SizeType i = 0, j = 0;
         // Both streams are in plane order. Keep incoming rows before carried
@@ -154,13 +163,15 @@ public:
                 : j == m_pending.size()
                     ? m_incoming[i].plane
                     : std::min(m_incoming[i].plane, m_pending[j].plane);
-            m_work.clear();
+            PlaneSlice slice;
+            slice.in_begin = i;
             RateLimiter limiter(m_cfg.max_giant_rate);
             limiter.record(0, static_cast<double>(duration_samples) *
                                   m_layout.tsamp);
+            SizeType kept = 0;
             while (i < m_incoming.size() && m_incoming[i].plane == plane) {
                 if (!limiter.exceeded()) {
-                    m_work.push_back(m_incoming[i]);
+                    ++kept;
                     limiter.record(1, 0.0);
                 }
                 ++i;
@@ -169,16 +180,106 @@ public:
                 spdlog::warn("Exceeded max giant rate ({} /min)",
                              m_cfg.max_giant_rate);
             }
+            slice.in_end     = slice.in_begin + kept;
+            slice.pend_begin = j;
             while (j < m_pending.size() && m_pending[j].plane == plane) {
-                m_work.push_back(m_pending[j++]);
+                ++j;
             }
-            if (m_cfg.cluster && !m_work.empty()) {
+            slice.pend_end = j;
+            if (slice.in_end > slice.in_begin ||
+                slice.pend_end > slice.pend_begin) {
+                slices.push_back(slice);
+            }
+        }
+        const auto limit = pending_limit(m_cfg);
+        if (!m_cfg.cluster) {
+            for (const auto& s : slices) {
+                m_ready.insert(m_ready.end(),
+                               m_incoming.begin() +
+                                   static_cast<std::ptrdiff_t>(s.in_begin),
+                               m_incoming.begin() +
+                                   static_cast<std::ptrdiff_t>(s.in_end));
+                m_ready.insert(m_ready.end(),
+                               m_pending.begin() +
+                                   static_cast<std::ptrdiff_t>(s.pend_begin),
+                               m_pending.begin() +
+                                   static_cast<std::ptrdiff_t>(s.pend_end));
+            }
+        } else if (slices.size() <= 1 || omp_get_max_threads() <= 1) {
+            for (const auto& s : slices) {
+                m_work.clear();
+                m_work.insert(m_work.end(),
+                              m_incoming.begin() +
+                                  static_cast<std::ptrdiff_t>(s.in_begin),
+                              m_incoming.begin() +
+                                  static_cast<std::ptrdiff_t>(s.in_end));
+                m_work.insert(m_work.end(),
+                              m_pending.begin() +
+                                  static_cast<std::ptrdiff_t>(s.pend_begin),
+                              m_pending.begin() +
+                                  static_cast<std::ptrdiff_t>(s.pend_end));
                 const auto start = Clock::now();
-                reduce_plane(watermark, final);
+                reduce_plane(m_work, watermark, final, limit, m_ready,
+                             m_next_pending);
                 cluster_s += seconds_since(start);
-            } else {
-                m_ready.insert(m_ready.end(), m_work.begin(), m_work.end());
             }
+        } else {
+            // Planes cluster independently; collect per-plane results in
+            // parallel and merge back in plane order so output is identical
+            // to the single-threaded path.
+            struct PlaneOutput {
+                std::vector<Giant> ready;
+                std::vector<Giant> pending;
+            };
+            const auto start = Clock::now();
+            std::vector<PlaneOutput> outputs(slices.size());
+            std::exception_ptr first_error;
+#pragma omp parallel
+            {
+                std::vector<Giant> work;
+#pragma omp for schedule(dynamic, 1)
+                for (std::ptrdiff_t idx = 0;
+                     idx < static_cast<std::ptrdiff_t>(slices.size()); ++idx) {
+                    const auto& s = slices[static_cast<std::size_t>(idx)];
+                    auto& out     = outputs[static_cast<std::size_t>(idx)];
+                    try {
+                        work.clear();
+                        work.insert(work.end(),
+                                    m_incoming.begin() +
+                                        static_cast<std::ptrdiff_t>(s.in_begin),
+                                    m_incoming.begin() +
+                                        static_cast<std::ptrdiff_t>(s.in_end));
+                        work.insert(
+                            work.end(),
+                            m_pending.begin() +
+                                static_cast<std::ptrdiff_t>(s.pend_begin),
+                            m_pending.begin() +
+                                static_cast<std::ptrdiff_t>(s.pend_end));
+                        reduce_plane(work, watermark, final, limit, out.ready,
+                                     out.pending);
+                    } catch (...) {
+#pragma omp critical
+                        {
+                            if (!first_error) {
+                                first_error = std::current_exception();
+                            }
+                        }
+                    }
+                }
+            }
+            if (first_error) {
+                std::rethrow_exception(first_error);
+            }
+            for (const auto& out : outputs) {
+                if (out.pending.size() > limit - m_next_pending.size()) {
+                    throw std::runtime_error(kPendingOverflow);
+                }
+                m_ready.insert(m_ready.end(), out.ready.begin(),
+                               out.ready.end());
+                m_next_pending.insert(m_next_pending.end(), out.pending.begin(),
+                                      out.pending.end());
+            }
+            cluster_s = seconds_since(start);
         }
         m_pending.swap(m_next_pending);
         if (m_cfg.cluster) {
@@ -267,14 +368,19 @@ private:
         m_ready.assign(deduped.begin(), deduped.end());
     }
 
-    void reduce_plane(SizeType watermark, bool final) {
+    void reduce_plane(std::span<const Giant> work,
+                      SizeType watermark,
+                      bool final,
+                      SizeType limit,
+                      std::vector<Giant>& ready_out,
+                      std::vector<Giant>& pending_out) const {
         auto tol          = tolerances();
         tol.snr_floor     = 0;
-        const auto labels = m_cluster.execute(m_work, tol);
-        auto merged       = m_merge.execute(m_work, labels);
+        const auto labels = m_cluster.execute(work, tol);
+        auto merged       = m_merge.execute(work, labels);
         // Chain roots are minimum input indices and MergeCandidatesPlan emits
         // them in ascending order. Map each raw member to its merged row.
-        std::vector<SizeType> merged_index(m_work.size());
+        std::vector<SizeType> merged_index(work.size());
         SizeType rank = 0;
         for (SizeType i = 0; i < labels.size(); ++i) {
             if (labels[i] == i)
@@ -289,7 +395,7 @@ private:
                                  ? m_merge.execute(merged, groups)
                                  : std::move(merged);
         if (final) {
-            m_ready.insert(m_ready.end(), reduced.begin(), reduced.end());
+            ready_out.insert(ready_out.end(), reduced.begin(), reduced.end());
             return;
         }
 
@@ -297,25 +403,25 @@ private:
         // than just its brightest representative. A weaker member can be
         // the only edge joining a future peak to this component.
         std::vector<uint8_t> recent(groups.size(), 0);
-        for (SizeType i = 0; i < m_work.size(); ++i) {
-            if (m_work[i].end >= watermark) {
+        for (SizeType i = 0; i < work.size(); ++i) {
+            if (work[i].end >= watermark) {
                 recent[groups[merged_index[labels[i]]]] = 1;
             }
         }
-        for (SizeType i = 0; i < m_work.size(); ++i) {
+        for (SizeType i = 0; i < work.size(); ++i) {
             if (recent[groups[merged_index[labels[i]]]] == 0)
                 continue;
-            if (m_next_pending.size() == pending_limit(m_cfg)) {
+            if (pending_out.size() == limit) {
                 throw std::runtime_error(kPendingOverflow);
             }
-            m_next_pending.push_back(m_work[i]);
+            pending_out.push_back(work[i]);
         }
         rank = 0;
         for (SizeType group = 0; group < groups.size(); ++group) {
             if (groups[group] != group)
                 continue;
             if (recent[group] == 0)
-                m_ready.push_back(reduced[rank]);
+                ready_out.push_back(reduced[rank]);
             ++rank;
         }
     }

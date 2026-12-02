@@ -16,9 +16,9 @@ Both run today on one RTX 6000 Ada (numbers in
   three separate processes' (same rows, less device memory); no clean
   false-alarm rate yet (every beam holds a pulsar).
 - **Offline Parkes UWL search.** One beam, 8-bit, 64 µs, DM 100-1100, at
-  sub-band depth 4 (2.2x real time) or 5 (1.4x). Open: host clustering is
-  60% of the depth-5 time; clustering planes in parallel would be the next
-  speed-up if one is needed.
+  sub-band depth 4 (3.3x real time) or 5 (2.5x). Within-plane host
+  clustering runs in parallel across planes (depth-5 clustering dropped
+  from 39 s to 8.4 s on 8 cores, 24% of wall time).
 
 ## Science and correctness
 
@@ -55,12 +55,14 @@ the total false-alarm rate, or a trials-corrected significance column.
 - **Sub-band searches on 8-10 GB GPUs.** With `--waterfall-nbits 8` a
   depth-4 Parkes UWL search (DM 100-1100, shortest gulp 140288) plans from
   5367 MiB (float32: 10308) and runs at 7168 MiB in 5.7 GiB of device
-  memory, but at 0.7-0.9x real time below 10 GiB (1.4x with the whole
-  GPU): FDMTBoxcar slows near its minimum, and host clustering takes 7 s
-  of the 17 s file. Remaining: re-measure packed against float input (it
-  was 25-40% slower at a full budget on CryoPAF data with the previous dmt
-  pin), and the raw block could stream through the device in pieces
-  (another 0.9 GiB on UWL).
+  memory, but at 0.8-1.1x real time below 10 GiB (1.8x with the whole
+  GPU, an RTX 6000 Ada): FDMTBoxcar slows near its minimum, and host
+  clustering takes 7.5 s of the 17 s file. With the whole GPU,
+  FDMTBoxcar takes 1% longer on packed input on Parkes UWL and 17-31%
+  longer on CryoPAF data (1152 and 2304 channels, depth 1, gulp 65536).
+  Remaining:
+  the raw block could stream through the device in pieces (another 0.9 GiB
+  on UWL).
 - **Bright periodic sources** (known limitation; the defaults stay, see
   `decisions.md`). On CryoPAF data with S/N ~300 pulsars in every
   beam, 26-50% of the pulses are written at gulp 65536 (13-17% at 262144).
@@ -144,13 +146,14 @@ the total false-alarm rate, or a trials-corrected significance column.
   noise candidates, and then rescale or annotate wide-width S/N. Changing
   the reported S/N or adding a `.cand` column needs a decision first.
 
-### Short-input summary and capacity
+### Short-input summary
 
-On `tests/cpp/data/benchmark_J0540_decimated.fil` (9765 samples) with
-`--dm-max 1000`, `frost` prints `searched 0` yet writes 28 candidates, and
-warns that FDMTBoxcar dropped 934973 candidates globally. Find out whether
-the summary's searched count misses samples searched at end of input
-(`drain()`), and why a file this short overflows the candidate capacity.
+`samples_searched` (`nsamps_processed()`) counts samples past `dm_max`'s
+full-band dispersion delay (`m_max_delay`), where every DM trial is warm.
+On an input shorter than `m_max_delay`, `dmt` still searches lower DM rows
+once their own shorter `warmup_samples` pass, so candidates can be written
+while `samples_searched` reports 0 (the "left nothing to search" warning is
+suppressed when candidates are written).
 
 ### DM grid and coherent DM calibration
 
@@ -203,17 +206,17 @@ acceptance bounds before running.
 RFI strategy, on every input sample type, run on the device; candidate
 processing and output stay on the host.
 
-- Run the `[gpu][parity]` pipeline and normalization tests on CUDA hardware
-  for the current FDMTBoxcar path, including warm tails, masks and `drain()`.
-- Renew compute-sanitizer coverage on the current device path.
-- Build and test CUDA (12.2 minimum) and HIP by hand on real hardware (CI
-  stays CPU-only, see `decisions.md`); HIP has not been compiled yet.
+- Build and test HIP by hand on AMD hardware (CI stays CPU-only, see
+  `decisions.md`); HIP has not been compiled yet. CUDA (12.4 floor
+  toolchain, RTX 6000 Ada) is validated with `[gpu][parity]` (including
+  8-bit waterfalls, kill masks, warm short tails and `drain()`) and
+  Compute Sanitizer (`memcheck` on all GPU tests, `racecheck` on device
+  RFI tests).
 - Share CPU/GPU behaviour fixtures so parity tests exercise the same
   contracts on both backends.
 - Move toward a shared RFI execution core for host and device: the
   decisions are shared, but each strategy's per-sample work is still
   written twice (lib/cpu and lib/cuda).
-- Re-measure GPU throughput on the fused engine.
 
 ## Performance
 
@@ -244,8 +247,8 @@ user documentation is a Sphinx site for Read the Docs. Still to do:
 
 - **Reproducible pins.** `URL_HASH` on every downloaded dependency archive;
   a more reliable source for PSRDADA than SourceForge git. dmt is pinned to
-  the untagged `main` commit that carries `VERSION 0.9.0`, and psrio to a
-  `main` commit after 0.6.0; re-pin both to their next release tags.
+  tag `v0.9.0`; psrio is pinned to a `main` commit after 0.6.0 and should
+  re-pin to its next release tag.
 - **Read the Docs pull-request builds.** Enable them on the `frost` project,
   so documentation changes are checked without CI minutes.
 - **GitHub social preview.** Upload `social-preview.png` from
@@ -315,8 +318,6 @@ range, width in seconds and a per-candidate RFI score.
   lag, long-pulse attenuation and covariance with matched blank and
   injection controls.
 - Per-sub-block channel masks instead of per-gulp masks.
-- More of the RFI suite on the device: moments, IQRM, Kadane, dropout, noise
-  fill, zero-DM, zdot and equalisation currently run on the host.
 
 ### Input and workflow
 

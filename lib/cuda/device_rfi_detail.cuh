@@ -509,7 +509,8 @@ private:
     // (dead channels, broad-band, dropouts, whole-band Kadane rows, zdot
     // fit, Kadane-channel segments), with the same code as RFICleaner;
     // uploads the zdot coefficients and segments.
-    void build_flags(int nsamps,
+    void build_flags(cudaStream_t q,
+                     int nsamps,
                      int nchans,
                      SizeType static_good,
                      std::vector<uint8_t>& time_flags,

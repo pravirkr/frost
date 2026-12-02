@@ -16,7 +16,7 @@ row per event, in two passes:
    events. A second pass lets a bright cluster absorb weaker clusters on its
    DM wings. Each cluster is written as its brightest detection, with
    `members` counting the detections it holds.
-2. **Merging sub-bands.** With `--subband-levels` 1 or 2, rows from
+2. **Merging sub-bands.** With `--subband-levels` above 0, rows from
    different planes are merged when their bands nest and they line up on
    one dispersion curve in time, DM and width. Each sub-band's times refer
    to its own lowest frequency, so they are shifted to the wider band's

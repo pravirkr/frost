@@ -146,6 +146,15 @@ TEST_CASE("contiguous sigproc files read as one stream", "[input]") {
         CHECK_FALSE(from_whole.empty());
         CHECK(run(split_cfg) == from_whole);
     }
+    SECTION("out-of-order files are sorted by start time") {
+        frost::config::InputConfig reversed;
+        reversed.files  = {b, a};
+        auto reordered  = frost::pipeline::open_input(reversed);
+        const auto data = reordered.read_block(kNSamps);
+        REQUIRE(data.size() == samples.size());
+        CHECK(std::equal(samples.begin(), samples.end(),
+                         reinterpret_cast<const uint8_t*>(data.data())));
+    }
     SECTION("a gap between files is rejected") {
         auto late    = second;
         late.tstart  = second.tstart + (10.0 * s.tsamp / 86400.0);
@@ -251,6 +260,31 @@ TEST_CASE("search-mode PSRFITS is searched as calibrated Stokes I",
         REQUIRE(fil_best > 10.0);
         // Requantisation to 8 bits keeps the pulse within a few percent.
         CHECK(sf_best > 0.9 * fil_best);
+    }
+    SECTION("contiguous PSRFITS files join in start-time order") {
+        constexpr SizeType kSplit = 4096;
+        auto second               = s;
+        second.tstart =
+            s.tstart + (static_cast<double>(kSplit) * s.tsamp / 86400.0);
+        const std::span<const uint8_t> all(samples);
+        const auto sf_a = frost::testing::write_fake_psrfits(
+            (dir / "part_a.sf").string(), s, all.first(kSplit * kNChans), 256,
+            12.5);
+        const auto sf_b = frost::testing::write_fake_psrfits(
+            (dir / "part_b.sf").string(), second, all.subspan(kSplit * kNChans),
+            256, 12.5);
+        frost::config::InputConfig out_of_order;
+        out_of_order.files         = {sf_b, sf_a};
+        out_of_order.psrfits_nbits = 32;
+        auto joined                = frost::pipeline::open_input(out_of_order);
+        CHECK(joined.nsamples() == kNSamps);
+        const auto values = joined.read_samples<float>(kNSamps);
+        REQUIRE(values.size() == samples.size());
+        bool equal = true;
+        for (SizeType i = 0; i < samples.size(); ++i) {
+            equal = equal && values[i] == static_cast<float>(samples[i]);
+        }
+        CHECK(equal);
     }
     SECTION("PSRFITS and sigproc files do not join") {
         in.files = {sf, fil};

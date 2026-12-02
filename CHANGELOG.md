@@ -57,12 +57,28 @@ the library API.
 
 ### Changed
 
+- **Breaking (results):** DM trials are spaced by dmt's S/N-loss rule at
+  `--dm-max-snr-loss 0.1` by default (provisional, to be calibrated with
+  injections) instead of `--dm-tol`, which now applies only with
+  `--dm-max-snr-loss 0`. On Parkes UWL (704–4032 MHz) the old rule could
+  lose up to 16% S/N between trials; the new grid has about 20% more
+  trials there. Its last trial is `--dm-max` (the old rule could overshoot
+  it), so a DM range under one sample of delay is refused.
+- **Breaking (results):** a full candidate buffer keeps the brightest
+  detections (`--overflow-policy keep_brightest`, `--max-cands-per-dm 16`;
+  was the first ones and 4096). Under the old policy a finer DM grid on
+  Parkes UWL dropped an FRB.
+- **Breaking (library and configuration):** `InputConfig::sigproc_file`
+  is now `files`, a list. The TOML key `sigproc_file = "x.fil"` is still
+  read as one file; `run.toml` records `files`.
 - "Pending candidate capacity exceeded" now also names the remedies for a
   bright periodic source: a longer `--nsamps-gulp` or `--cluster-mode
   seeded`. The user guide documents both for bright pulsar fields, and
   recommends ranking candidates on `snr_best` and `dm_best`.
 - `--subband-levels` accepts any depth the channel count allows (it was
   limited to 2): depth 4 searches 57 planes, down to sixteenths of the band.
+- Within-plane host clustering runs in parallel across sub-band planes with
+  OpenMP, producing the same candidates in the same order as a single thread.
 - A sub-band search with `--overflow-policy keep_brightest` raises
   `--max-candidates` to `--max-cands-per-dm` detections for every DM row
   each plane searches, so the call-wide limit no longer drops detections the
@@ -83,8 +99,35 @@ the library API.
   2.3 GB of host memory; it needed 16 GiB, with 5.9 GB of host memory at
   the end of input). Startup is faster too: about 2 s instead of 12 s
   before the first gulp.
+- GPU runs check host memory as well as device memory. The default gulp is
+  shortened until both fit (host memory includes the job's cgroup limit),
+  instead of the job being killed when RFI excision runs on the host. An
+  explicit `--nsamps-gulp` is kept, with a warning.
+- The dedispersion engine's memory budget is the device (or host) memory
+  available, or `--memory-mib`, less frost's own buffers. It was a fixed
+  10 GiB without `--memory-mib`, and the whole limit on top of frost's
+  buffers with it. `-v` logs what the engine allocated.
 - A refused memory limit names frost's own share and what FDMTBoxcar
   needs, instead of a total that left FDMTBoxcar out.
+- Sub-band rows are aligned in time at any DM between the two rows' DMs
+  before merging, instead of the wider row's DM only. A Parkes UWL FRB
+  whose 1536–3200 MHz emission fits a DM 3.6 higher was written as two
+  rows; it is now one.
+- Memory planning uses dmt's exact estimate of the dedispersion engine
+  instead of a conservative bound (8.0 GiB against 1.1 GiB used on Parkes
+  UWL). A full-band UWL search now runs within `--memory-mib 10240`.
+- psrio 0.6.0: filterbank files are read with `pread` and a bounded
+  read-ahead instead of `mmap`, so peak memory no longer grows with the
+  file size.
+- dmt `v0.9.0`. On a GPU, kill masks are applied without a block-sized
+  staging copy, plans with very fine DM grids on wide bands no longer fail
+  a 32-bit size check, and `FDMTBoxcar::estimate_memory()` sizes the engine
+  without building it. Faint detections can differ slightly from the
+  previous pin: on a Parkes UWL depth-4 search, 1012 of 1013 rows are
+  unchanged and two faint sub-band rows are added.
+- psrio is pinned to a `main` commit after 0.6.0: several sigproc or
+  PSRFITS files are sorted by their start times, so files given out of
+  order are searched in time order instead of being rejected.
 
 ### Fixed
 
@@ -98,11 +141,9 @@ the library API.
   Parkes UWL data at width 64 it replaced about a third of every gulp,
   halving an FRB's S/N (27.4σ, now 52.4σ). frost now warns when RFI
   excision replaces more than 5% of a gulp's time samples.
-
 - A run no longer fails at the first gulp whose RFI mask changes ("per-call
   kill masks need ... more, over max_memory_bytes"): the memory each
   changed mask needs is planned and reserved before the search starts.
-
 - Channels railed at one value with rare excursions (2-bit PSRFITS after
   requantisation, such as GPS bands) no longer reach S/N 1e14: the
   bandpass scale stopped at the rounding residue of identical samples.
@@ -111,55 +152,8 @@ the library API.
   window is carried over in noise units. It copied the raw level, which
   input with per-row scales (PSRFITS `DAT_SCL`) turned into cells of
   hundreds of sigma.
-
 - A CUDA build no longer links the bundled `libpsrdada` against the CUDA
   runtime, so an installed `frost` starts without the CUDA library path.
-
-### Changed
-
-- **Breaking (results):** DM trials are spaced by dmt's S/N-loss rule at
-  `--dm-max-snr-loss 0.1` by default (provisional, to be calibrated with
-  injections) instead of `--dm-tol`, which now applies only with
-  `--dm-max-snr-loss 0`. On Parkes UWL (704–4032 MHz) the old rule could
-  lose up to 16% S/N between trials; the new grid has about 20% more
-  trials there. Its last trial is `--dm-max` (the old rule could overshoot
-  it), so a DM range under one sample of delay is refused.
-- **Breaking (results):** a full candidate buffer keeps the brightest
-  detections (`--overflow-policy keep_brightest`, `--max-cands-per-dm 16`;
-  was the first ones and 4096). Under the old policy a finer DM grid on
-  Parkes UWL dropped an FRB.
-
-- **Breaking (library and configuration):** `InputConfig::sigproc_file`
-  is now `files`, a list. The TOML key `sigproc_file = "x.fil"` is still
-  read as one file; `run.toml` records `files`.
-- GPU runs check host memory as well as device memory. The default gulp is
-  shortened until both fit (host memory includes the job's cgroup limit),
-  instead of the job being killed when RFI excision runs on the host. An
-  explicit `--nsamps-gulp` is kept, with a warning.
-- The dedispersion engine's memory budget is the device (or host) memory
-  available, or `--memory-mib`, less frost's own buffers. It was a fixed
-  10 GiB without `--memory-mib`, and the whole limit on top of frost's
-  buffers with it. `-v` logs what the engine allocated.
-- Sub-band rows are aligned in time at any DM between the two rows' DMs
-  before merging, instead of the wider row's DM only. A Parkes UWL FRB
-  whose 1536–3200 MHz emission fits a DM 3.6 higher was written as two
-  rows; it is now one.
-- Memory planning uses dmt's exact estimate of the dedispersion engine
-  instead of a conservative bound (8.0 GiB against 1.1 GiB used on Parkes
-  UWL). A full-band UWL search now runs within `--memory-mib 10240`.
-- psrio 0.6.0: filterbank files are read with `pread` and a bounded
-  read-ahead instead of `mmap`, so peak memory no longer grows with the
-  file size.
-- dmt 0.9.0 (pinned to the `main` commit that carries it, until it is
-  tagged). On a GPU, kill masks are applied without a block-sized staging
-  copy, plans with very fine DM grids on wide bands no longer fail a 32-bit
-  size check, and `FDMTBoxcar::estimate_memory()` sizes the engine without
-  building it. Faint detections can differ slightly from the previous pin: on a
-  Parkes UWL depth-4 search, 1012 of 1013 rows are unchanged and two faint
-  sub-band rows are added.
-- psrio is pinned to a `main` commit after 0.6.0: several sigproc or
-  PSRFITS files are sorted by their start times, so files given out of
-  order are searched in time order instead of being rejected.
 
 ## [0.1.0] - 2026-11-12
 

@@ -108,8 +108,9 @@ RfiDeviceOutput DeviceRfi::Impl::execute(std::span<const uint8_t> host,
                                              static_cast<std::size_t>(i_row),
                                          cudaMemcpyHostToDevice, q));
     }
-    m_have_block = true;
-    m_cleaned    = false;
+    m_have_block    = true;
+    m_cleaned       = false;
+    m_apply_pending = false;
     dispatch_dtype(m_layout.dtype, [&]<DataType D>() {
         validate_samples<D>(q, i_ns, i_nch, i_row);
     });
@@ -207,7 +208,7 @@ void DeviceRfi::Impl::clean(cudaStream_t q,
     const SizeType static_good = scan<D>(q, nsamps, nchans, row, report);
 
     std::vector<uint8_t> time_flags;
-    build_flags(nsamps, nchans, static_good, time_flags, report);
+    build_flags(q, nsamps, nchans, static_good, time_flags, report);
 
     apply<D>(q, nsamps, block, nchans, row, time_flags, report);
 }
@@ -241,7 +242,8 @@ void DeviceRfi::Impl::build_static_mask() {
     m_mask_host = m_static;
 }
 
-void DeviceRfi::Impl::build_flags(int nsamps,
+void DeviceRfi::Impl::build_flags(cudaStream_t q,
+                                  int nsamps,
                                   int nchans,
                                   SizeType static_good,
                                   std::vector<uint8_t>& time_flags,
@@ -292,10 +294,13 @@ void DeviceRfi::Impl::build_flags(int nsamps,
     if (static_good > 0 && m_cfg.zero_dm == prepare::rfi::ZeroDMMode::kZdot) {
         std::vector<float> a(n), b(n);
         prepare::rfi::detail::fit_zdot(m_zdot_sums_host, nchunks, n, a, b);
-        FROST_CUDA_CHECK(cudaMemcpy(raw(m_zdot_a), a.data(), n * sizeof(float),
-                                    cudaMemcpyHostToDevice));
-        FROST_CUDA_CHECK(cudaMemcpy(raw(m_zdot_b), b.data(), n * sizeof(float),
-                                    cudaMemcpyHostToDevice));
+        FROST_CUDA_CHECK(cudaMemcpyAsync(raw(m_zdot_a), a.data(),
+                                         n * sizeof(float),
+                                         cudaMemcpyHostToDevice, q));
+        FROST_CUDA_CHECK(cudaMemcpyAsync(raw(m_zdot_b), b.data(),
+                                         n * sizeof(float),
+                                         cudaMemcpyHostToDevice, q));
+        FROST_CUDA_CHECK(cudaStreamSynchronize(q));
     }
     if (m_cfg.kadane_channel.enabled) {
         std::vector<prepare::rfi::detail::Segment> pos(n), neg(n);
@@ -306,12 +311,13 @@ void DeviceRfi::Impl::build_flags(int nsamps,
         }
         fit(m_seg_pos, n);
         fit(m_seg_neg, n);
-        FROST_CUDA_CHECK(cudaMemcpy(raw(m_seg_pos), pos.data(),
-                                    n * sizeof(pos[0]),
-                                    cudaMemcpyHostToDevice));
-        FROST_CUDA_CHECK(cudaMemcpy(raw(m_seg_neg), neg.data(),
-                                    n * sizeof(neg[0]),
-                                    cudaMemcpyHostToDevice));
+        FROST_CUDA_CHECK(cudaMemcpyAsync(raw(m_seg_pos), pos.data(),
+                                         n * sizeof(pos[0]),
+                                         cudaMemcpyHostToDevice, q));
+        FROST_CUDA_CHECK(cudaMemcpyAsync(raw(m_seg_neg), neg.data(),
+                                         n * sizeof(neg[0]),
+                                         cudaMemcpyHostToDevice, q));
+        FROST_CUDA_CHECK(cudaStreamSynchronize(q));
     }
     report.samps_flagged = static_cast<SizeType>(std::count(
         time_flags.begin(), time_flags.end(), static_cast<uint8_t>(1)));
@@ -388,7 +394,8 @@ public:
         if (backend != gpu_backend())
             throw std::invalid_argument("unavailable GPU backend");
         FROST_CUDA_CHECK(cudaSetDevice(device_id));
-        FROST_CUDA_CHECK(cudaStreamCreate(&queue));
+        FROST_CUDA_CHECK(
+            cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
     }
     ~Impl() {
         cudaSetDevice(device.id);

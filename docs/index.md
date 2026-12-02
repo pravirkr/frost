@@ -14,7 +14,7 @@ sd_hide_title: true
       Measure Transform, matched filtering, and a clean list of candidates.
     </p>
     <div class="frost-badges">
-      <span class="frost-badge">Filterbank · HDF5 · PSRDADA</span>
+      <span class="frost-badge">Filterbank · PSRFITS · HDF5 · PSRDADA</span>
       <span class="frost-badge">Sub-band search</span>
       <span class="frost-badge">C++20 · OpenMP</span>
       <span class="frost-badge">CUDA &amp; HIP</span>
@@ -41,16 +41,16 @@ sub-band, and writes one row per candidate to `out/candidates.cand`.
 :::{grid-item-card} Inputs
 :class-card: sd-shadow-sm
 
-- Sigproc filterbank (`.fil`).
+- Sigproc filterbank (`.fil`) and search-mode PSRFITS (`.sf`, `.fits`), single or multi-file.
 - Breakthrough Listen HDF5 filterbank, one beam of a multi-beam file.
-- Live PSRDADA ring buffers (Linux).
+- Live PSRDADA ring buffers (Linux) and multi-beam searches in one process.
 :::
 
 :::{grid-item-card} RFI excision
 :class-card: sd-shadow-sm
 
 - Narrow- and broad-band excision on by default.
-- Opt-in channel moments, IQRM, Kadane runs, dropouts, zero-DM and zdot.
+- Opt-in channel moments, IQRM, Kadane runs, dropouts, zero-DM (subtract, zdot, polynomial).
 - Static zaps by channel or frequency, and sigproc kill files.
 :::
 

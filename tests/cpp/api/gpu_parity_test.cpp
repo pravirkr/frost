@@ -342,3 +342,109 @@ TEST_CASE("device search survives more giants than the per-DM cap",
     }
     CHECK(rows > 4096);
 }
+
+TEST_CASE("device pipeline matches CPU with 8-bit waterfall, kill masks and "
+          "short tail",
+          "[gpu][parity]") {
+    const auto backend = first_gpu_backend();
+    if (backend == dmt::Backend::kCPU) {
+        SKIP("no CUDA or HIP backend in this build");
+    }
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 64;
+    // Two full gulps of 8192 plus a 32-sample warm short tail (< 64 samples).
+    spec.nsamps      = 16416;
+    spec.baseline    = 100;
+    spec.noise_sigma = 3.0F;
+    // Pulses below the 5-sigma per-channel narrow-band threshold so default RFI
+    // keeps them while dedispersion lifts them well above detect_thresh.
+    const std::vector<frost::testing::InjectedPulse> pulses = {
+        {3000, 6, 6.0F, 40.0F},
+        {10000, 6, 8.0F, 30.0F, 0, 15},
+    };
+    auto samples = frost::testing::fake_samples(spec, pulses, 99U);
+    // Make channel 12 dead so per-gulp kill masks differ from static zaps.
+    for (SizeType t = 0; t < spec.nsamps; ++t) {
+        samples[(t * spec.nchans) + 12] = 100;
+    }
+    const auto root = frost::test::unique_temp_dir("gpu_parity_codes_mask");
+    const auto fil  = frost::testing::write_sigproc((root / "obs.fil").string(),
+                                                    spec, samples);
+
+    auto run_case = [&](dmt::Backend which, SizeType nbits,
+                        const std::filesystem::path& out_dir) {
+        frost::config::PipelineConfig cfg;
+        cfg.input.files           = {fil};
+        cfg.dedisp.device         = which;
+        cfg.dedisp.device_id      = 0;
+        cfg.dedisp.dm_min         = 0.0F;
+        cfg.dedisp.dm_max         = 80.0F;
+        cfg.dedisp.dm_tol         = 1.25F;
+        cfg.dedisp.dm_pulse_width = 1000.0F;
+        cfg.rfi.zap_chans.push_back({4, 7});
+        cfg.rfi.moments.enabled    = true;
+        cfg.search.boxcar_max      = 32;
+        cfg.search.detect_thresh   = 6.0F;
+        cfg.search.cand_sep_dm     = 5;
+        cfg.search.subband_levels  = 1;
+        cfg.search.waterfall_nbits = nbits;
+        cfg.nsamps_gulp            = 8192;
+        cfg.baseline_length        = 0.5F;
+        cfg.output.output_dir      = out_dir.string();
+        cfg.output.per_gulp_files  = false;
+        std::filesystem::create_directories(out_dir);
+        std::filesystem::remove(out_dir / "candidates.cand");
+        frost::config::InputConfig input;
+        input.files = {fil};
+        auto source = frost::pipeline::open_input(input);
+        {
+            frost::pipeline::Pipeline pipeline(cfg, source);
+            while (pipeline.execute() != 0) {
+            }
+        }
+        CandRows rows;
+        std::ifstream cand(out_dir / "candidates.cand");
+        REQUIRE(cand.is_open());
+        std::string line;
+        while (std::getline(cand, line)) {
+            if (line.empty() || line[0] == '#') {
+                continue;
+            }
+            std::istringstream in(line);
+            std::vector<double> row;
+            double v = 0.0;
+            while (in >> v) {
+                row.push_back(v);
+            }
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    };
+
+    for (const SizeType nbits : {SizeType{32}, SizeType{8}}) {
+        CAPTURE(nbits);
+        const auto tag = std::to_string(nbits);
+        const auto cpu =
+            run_case(dmt::Backend::kCPU, nbits, root / ("c" + tag));
+        const auto gpu = run_case(backend, nbits, root / ("g" + tag));
+        REQUIRE_FALSE(cpu.empty());
+        REQUIRE(cpu.size() == gpu.size());
+        for (SizeType r = 0; r < cpu.size(); ++r) {
+            REQUIRE(cpu[r].size() == gpu[r].size());
+            CHECK(std::abs(cpu[r][0] - gpu[r][0]) <=
+                  1.0e-3 * std::abs(cpu[r][0]));
+            for (SizeType c = 1; c < cpu[r].size(); ++c) {
+                if (c == 13) {
+                    CHECK(std::abs(cpu[r][c] - gpu[r][c]) <=
+                          1.0e-3 * std::abs(cpu[r][c]));
+                } else if (c == 2 || c == 5 || c == 9 || c == 10 || c == 18 ||
+                           c == 19 || c == 21 || c == 22) {
+                    CHECK(cpu[r][c] == Catch::Approx(gpu[r][c]).epsilon(1e-4));
+                } else {
+                    CHECK(cpu[r][c] == gpu[r][c]);
+                }
+            }
+        }
+    }
+    std::filesystem::remove_all(root);
+}

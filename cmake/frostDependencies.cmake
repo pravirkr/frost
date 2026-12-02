@@ -63,10 +63,10 @@ if(NOT TARGET spdlog::spdlog_header_only)
   message(FATAL_ERROR "spdlog::spdlog_header_only target not available after CPM setup.")
 endif()
 
-# dmt (FDMT and analytical boxcar search), pinned to the main commit that
-# carries VERSION 0.9.0 (not yet tagged): device-only GPU memory budget,
-# kill masks without a staging copy, chan_dm plans, generate_dm_grid(),
-# FDMTBoxcar::estimate_memory() and estimate_minimum_memory().
+# dmt (FDMT and analytical boxcar search), pinned to v0.9.0: device-only
+# GPU memory budget, kill masks without a staging copy, chan_dm plans,
+# generate_dm_grid(), FDMTBoxcar::estimate_memory() and
+# estimate_minimum_memory().
 # Per-call FDMTBoxcar kill masks, candidate frontier and drain() need 0.8.
 # FFTW single precision is found by dmt and is not fetched.
 # dmt selects its backend with DMT_GPU=AUTO|CUDA|HIP|OFF and rejects a
@@ -78,7 +78,7 @@ endif()
 unset(DMT_CUDA CACHE)
 # Development checkouts are opt-in: -DCPM_dmt_SOURCE=/path/to/dmt.
 # An adjacent checkout must not silently replace the pinned dependency.
-set(FROST_DMT_REVISION 714bb3d5d9acd1a0c32ee6ba652013487d8653f7) # main, VERSION 0.9.0
+set(FROST_DMT_REVISION v0.9.0)
 set(FROST_DMT_VERSION 0.9.0)
 CPMAddPackage(
   NAME dmt

@@ -42,11 +42,13 @@ frost's largest buffer: each block is cleaned straight into codes, a chunk
 at a time. With `--rfi-zero-dm subtract` or `zdot`, or `--rfi-equalize`, and
 on a CPU run, the float waterfall is kept beside the codes, so memory grows
 rather than shrinks. S/N changes by about 0.04 sigma per detection, so rows near the
-threshold can differ; see [Running on a GPU](gpu.md) for measured budgets.
+threshold can differ. When memory is not the limit, the dedispersion
+search itself is slower on 8-bit codes (1% on Parkes UWL, 17-31% on
+CryoPAF data); near float32's smallest budget 8-bit is faster. See [Running on a GPU](gpu.md) for measured budgets.
 
 A GPU run is also checked against the host memory available to the job
 (including a batch-system cgroup limit, as under HTCondor or Slurm): raw
-input, and the cleaned data when RFI excision runs on the host, stay in
+input, RFI summaries, plan tables and candidate post-processing stay in
 host memory. With the default gulp, frost shortens the gulp until both fit.
 A gulp set with `--nsamps-gulp` is kept, with a warning when its host
 estimate is over the job's memory. `-v` logs both estimates.
@@ -84,10 +86,11 @@ With 14.9 s gulps (`--nsamps-gulp 65536`) and `--dm-max 2000`, at most
 
 **Parkes UWL at sub-band depth 4 and 5.** 6656 channels at 64 µs, 8-bit,
 DM 100-1100, `--rfi-zero-dm poly --rfi-moments --rfi-iqrm
---rfi-broad-boxcar-max 64 --boxcar-max 128`, default gulp. An 89.7 s file
-takes 40 s at `--subband-levels 4` (57 planes) and 66 s at 5 (120 planes),
-with 17.7 and 18.0 GiB of device memory; depth 5 needs `--memory-mib 10795`
-or more at this gulp. At depth 5, host clustering takes 40 s of the 66 s.
+--rfi-broad-boxcar-max 64 --boxcar-max 128`, default gulp, 8 CPU cores.
+An 89.7 s file takes 27 s at `--subband-levels 4` (57 planes, 3.3× real
+time) and 36 s at 5 (120 planes, 2.5× real time), with 17.7 and 18.0 GiB
+of device memory; depth 5 needs `--memory-mib 10795` or more at this gulp.
+At depth 5, host clustering takes 8.4 s of the 36 s (39 s on 1 core).
 
 ## Profiles
 
