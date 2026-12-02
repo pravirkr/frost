@@ -34,6 +34,23 @@ void require_same_setup(const psrio::BlockSource& first,
     }
 }
 
+// On a GPU backend (or CPU with nthreads == 1), beams run in turn on one
+// host thread so a GPU job needs only one CPU core. On multi-core CPU runs,
+// `outer` beams run in parallel with `inner` threads each, without exceeding
+// `nthreads`.
+struct ThreadSplit {
+    int outer = 1;
+    int inner = 1;
+};
+
+ThreadSplit split_threads(const config::DedispConfig& cfg, SizeType nbeams) {
+    const int total = engine::effective_threads(cfg);
+    const int outer = cfg.device == dmt::Backend::kCPU
+                          ? std::min(static_cast<int>(nbeams), total)
+                          : 1;
+    return {.outer = outer, .inner = std::max(1, total / outer)};
+}
+
 } // namespace
 
 MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
@@ -67,6 +84,7 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
     MultiBeamPlan out;
     out.pool_bytes           = pool;
     out.share_bytes          = pool / nbeams;
+    out.beam_threads         = split_threads(cfg.dedisp, nbeams).inner;
     const SizeType share_mib = out.share_bytes / kMiB;
     if (share_mib == 0) {
         throw std::runtime_error("frost: memory pool too small for " +
@@ -134,15 +152,9 @@ public:
                          dmt::to_string(configs[0].dedisp.device),
                          max_requested);
         }
-        // On a GPU backend (or CPU with nthreads == 1), beams run in turn on
-        // one host thread so a GPU job needs only one CPU core. On multi-core
-        // CPU runs, split `nthreads` across the beams without exceeding it.
-        const int total = engine::effective_threads(configs[0].dedisp);
-        const int n     = static_cast<int>(sources.size());
-        m_outer_threads = configs[0].dedisp.device == dmt::Backend::kCPU
-                              ? std::min(n, total)
-                              : 1;
-        m_inner_threads = std::max(1, total / m_outer_threads);
+        const auto split = split_threads(configs[0].dedisp, sources.size());
+        m_outer_threads  = split.outer;
+        m_inner_threads  = split.inner;
         m_beams.reserve(sources.size());
         for (SizeType k = 0; k < sources.size(); ++k) {
             std::filesystem::create_directories(configs[k].output.output_dir);

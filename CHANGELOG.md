@@ -82,6 +82,9 @@ the library API.
   recommends ranking candidates on `snr_best` and `dm_best`.
 - `--subband-levels` accepts any depth the channel count allows (it was
   limited to 2): depth 4 searches 57 planes, down to sixteenths of the band.
+- **Breaking (configuration):** a CPU run uses 1 thread unless `--nthreads`
+  (`dedisp.nthreads`) asks for more; `OMP_NUM_THREADS` no longer sets the
+  thread count.
 - Within-plane host clustering runs in parallel across sub-band planes when
   `--nthreads` > 1 on CPU, producing the same candidates in the same order
   as a single thread.

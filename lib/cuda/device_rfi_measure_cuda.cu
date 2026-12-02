@@ -174,8 +174,10 @@ __global__ void moment_sums(const uint8_t* in,
                             const float* inv_all,
                             const uint8_t* mask,
                             prepare::rfi::detail::MomentSums* out) {
-    const int c = (blockIdx.x * blockDim.x) + threadIdx.x;
-    const int w = static_cast<int>(blockIdx.y);
+    // Windows on grid x: a short baseline on a long gulp has more of them
+    // than grid y allows.
+    const int c = (blockIdx.y * blockDim.x) + threadIdx.x;
+    const int w = static_cast<int>(blockIdx.x);
     if (c >= nchans || w >= nwin) {
         return;
     }
@@ -224,7 +226,7 @@ void DeviceRfi::Impl::channel_stats(cudaStream_t q,
         static_cast<std::size_t>(nwin) * static_cast<std::size_t>(nchans);
     fit(m_moments, cells);
     upload_mask(q);
-    moment_sums<D><<<dim3(blocks_for(nchans), nwin), kThreads, 0, q>>>(
+    moment_sums<D><<<dim3(nwin, blocks_for(nchans)), kThreads, 0, q>>>(
         raw(m_bytes), row, nsamps, nchans, window_len, nwin, m_clip, raw(m_loc),
         raw(m_inv), raw(m_mask), raw(m_moments));
     check_launch();

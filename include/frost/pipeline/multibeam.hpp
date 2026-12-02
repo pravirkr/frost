@@ -19,6 +19,9 @@ struct MultiBeamPlan {
     // Memory pool split between the beams (bytes) and each beam's share.
     SizeType pool_bytes  = 0;
     SizeType share_bytes = 0;
+    // Host threads each beam's search runs with: its share of
+    // `dedisp.nthreads` on the CPU (`configs` keep the total), 1 on a GPU.
+    int beam_threads = 1;
 };
 
 /**
@@ -38,9 +41,10 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
 
 /** Several beams of one observation searched by one process: one `Pipeline`
  * per beam on the same device, each within its memory share, advanced
- * together one gulp at a time with the beams in parallel (OpenMP threads
- * split evenly between beams). Each beam's output is that of a single-beam
- * run with its configuration. */
+ * together one gulp at a time. On a GPU backend, or with one thread, the
+ * beams run in turn on the calling thread; on the CPU with more threads
+ * they run in parallel, `dedisp.nthreads` split between them. Each beam's
+ * output is that of a single-beam run with its configuration. */
 class MultiBeamPipeline {
 public:
     /** `configs[k]` searches `*sources[k]`; the sources must outlive this
@@ -54,8 +58,9 @@ public:
     ~MultiBeamPipeline();
 
     /** One gulp on every beam that still has data. Returns the new samples
-     * read over all beams (0 once every beam is exhausted). An error in any
-     * beam is rethrown after all beams finish the gulp. */
+     * read over all beams (0 once every beam is exhausted). An error in a
+     * beam is rethrown: at once when the beams run in turn, after all beams
+     * finish the gulp when they run in parallel. */
     SizeType execute();
 
     SizeType nbeams() const;

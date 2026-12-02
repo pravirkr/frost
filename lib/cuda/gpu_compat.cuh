@@ -46,6 +46,7 @@ namespace cuda = ::thrust::hip;
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
 #define cudaEventDisableTiming hipEventDisableTiming
+#define cudaStreamNonBlocking hipStreamNonBlocking
 #define cudaHostAllocDefault hipHostMallocDefault
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin                                \
     hipDeviceAttributeSharedMemPerBlockOptin
@@ -72,6 +73,7 @@ namespace cuda = ::thrust::hip;
 #define cudaMemsetAsync hipMemsetAsync
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaStreamCreate hipStreamCreate
+#define cudaStreamCreateWithFlags hipStreamCreateWithFlags
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamWaitEvent hipStreamWaitEvent

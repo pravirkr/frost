@@ -1,10 +1,10 @@
-// Device RFI core, flags and apply: construction, validation, the
-// per-block clean() dispatcher, the host-only flag combination phase
-// (docs/rfi.md "Dead channels", "Broad-band excision"), the neighbour-fill
-// apply phase (docs/rfi.md "Replacement"), and the public
-// DeviceRfi/WaterfallBuffer wrappers. Bandpass/scan measurement and
-// device normalization live in the sibling device_rfi_measure_cuda.cu;
-// see lib/cuda/device_rfi_detail.cuh for why they stay split that way.
+// Device RFI core and flags: construction, validation, the per-block
+// clean() dispatcher, the host-only flag combination phase (docs/rfi.md
+// "Dead channels", "Broad-band excision"), and the public
+// DeviceRfi/WaterfallBuffer wrappers. Bandpass/scan measurement lives in
+// the sibling device_rfi_measure_cuda.cu; the apply phase (docs/rfi.md
+// "Replacement"), normalization and codes in device_rfi_apply_cuda.cu.
+// See lib/cuda/device_rfi_detail.cuh for why they stay split that way.
 
 #include "lib/cuda/device_rfi_detail.cuh"
 #include "lib/prepare/rfi_validation.hpp"
@@ -108,14 +108,16 @@ RfiDeviceOutput DeviceRfi::Impl::execute(std::span<const uint8_t> host,
                                              static_cast<std::size_t>(i_row),
                                          cudaMemcpyHostToDevice, q));
     }
-    m_have_block    = true;
+    // No block is held until this one has been validated.
+    m_have_block    = false;
     m_cleaned       = false;
     m_apply_pending = false;
     dispatch_dtype(m_layout.dtype, [&]<DataType D>() {
         validate_samples<D>(q, i_ns, i_nch, i_row);
     });
-    m_block  = block;
-    m_nsamps = nsamps;
+    m_block      = block;
+    m_nsamps     = nsamps;
+    m_have_block = true;
 
     prepare::rfi::RfiReport report;
     report.nsamps       = nsamps;
@@ -388,9 +390,7 @@ SizeType available_memory(dmt::Backend backend, int device_id) {
 
 class WaterfallBuffer::Impl {
 public:
-    Impl(dmt::Backend backend, int device_id, SizeType capacity)
-        : device{backend, device_id},
-          capacity(capacity) {
+    Impl(dmt::Backend backend, int device_id) : device{backend, device_id} {
         if (backend != gpu_backend())
             throw std::invalid_argument("unavailable GPU backend");
         FROST_CUDA_CHECK(cudaSetDevice(device_id));
@@ -403,45 +403,14 @@ public:
         cudaStreamDestroy(queue);
     }
     dmt::Device device;
-    SizeType capacity;
     cudaStream_t queue{};
-    gpu::DeviceVector<float> buffer;
-    gpu::DeviceVector<uint8_t> codes;
 };
-WaterfallBuffer::WaterfallBuffer(dmt::Backend backend,
-                                 int device_id,
-                                 SizeType capacity)
-    : m_impl(std::make_unique<Impl>(backend, device_id, capacity)) {}
+WaterfallBuffer::WaterfallBuffer(dmt::Backend backend, int device_id)
+    : m_impl(std::make_unique<Impl>(backend, device_id)) {}
 WaterfallBuffer::~WaterfallBuffer()                          = default;
 WaterfallBuffer::WaterfallBuffer(WaterfallBuffer&&) noexcept = default;
 WaterfallBuffer&
 WaterfallBuffer::operator=(WaterfallBuffer&&) noexcept = default;
-SizeType WaterfallBuffer::memory_usage() const noexcept {
-    return (m_impl->buffer.capacity() * sizeof(float)) +
-           m_impl->codes.capacity();
-}
 dmt::Stream WaterfallBuffer::stream() const { return {m_impl->queue}; }
-dmt::DeviceSpan<const float>
-WaterfallBuffer::upload(std::span<const float> waterfall) {
-    if (waterfall.size() > m_impl->capacity)
-        throw std::invalid_argument("waterfall exceeds device buffer");
-    FROST_CUDA_CHECK(cudaSetDevice(m_impl->device.id));
-    fit(m_impl->buffer, waterfall.size());
-    FROST_CUDA_CHECK(cudaMemcpyAsync(raw(m_impl->buffer), waterfall.data(),
-                                     waterfall.size_bytes(),
-                                     cudaMemcpyHostToDevice, m_impl->queue));
-    return {raw(m_impl->buffer), waterfall.size(), m_impl->device};
-}
-dmt::DeviceSpan<const uint8_t>
-WaterfallBuffer::upload(std::span<const uint8_t> codes) {
-    if (codes.size() > m_impl->capacity)
-        throw std::invalid_argument("waterfall exceeds device buffer");
-    FROST_CUDA_CHECK(cudaSetDevice(m_impl->device.id));
-    fit(m_impl->codes, codes.size());
-    FROST_CUDA_CHECK(cudaMemcpyAsync(raw(m_impl->codes), codes.data(),
-                                     codes.size_bytes(), cudaMemcpyHostToDevice,
-                                     m_impl->queue));
-    return {raw(m_impl->codes), codes.size(), m_impl->device};
-}
 
 } // namespace frost::pipeline::device

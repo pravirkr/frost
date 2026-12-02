@@ -778,7 +778,9 @@ DeviceRfi::Impl::normalize_to_fdmt(SizeType nchans,
         throw std::invalid_argument(
             "device normalization must flip exactly when df < 0");
     }
-    if (m_apply_pending) {
+    // A chunked 8-bit clean never sizes m_normalized, whatever the block's
+    // state.
+    if (m_codes && m_chunk.chunk > 0) {
         throw std::logic_error(
             "DeviceRfi: an 8-bit block goes to codes_to_fdmt");
     }
@@ -805,10 +807,6 @@ DeviceRfi::Impl::normalize_to_fdmt(SizeType nchans,
     }
     // A block too short to clean: calibrate the raw samples directly, with
     // the preceding block's last window when there is one.
-    if (m_codes && m_chunk.chunk > 0) {
-        throw std::logic_error(
-            "DeviceRfi: an 8-bit block goes to codes_to_fdmt");
-    }
     fit(m_normalized, nchans * nsamps);
     normalize_short(q, raw(m_normalized), i_cap, i_nch, i_valid, flip);
     return {raw(m_normalized), nchans * nsamps, {gpu_backend(), m_device_id}};
@@ -922,6 +920,12 @@ DeviceRfi::Impl::codes_to_fdmt(SizeType nchans,
         return chunked_codes(q, i_nch, i_block, i_valid, flip, report);
     }
     if (m_chunk.chunk > 0) {
+        // A cleaned block's codes were written by chunked_codes(); the raw
+        // samples must not be calibrated again as a short tail.
+        if (m_cleaned) {
+            throw std::logic_error(
+                "DeviceRfi: this block's codes were already produced");
+        }
         // A short tail, calibrated into the scratch, never a whole float
         // block.
         fit(m_scratch, nchans * valid);

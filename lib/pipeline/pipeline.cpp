@@ -476,8 +476,7 @@ public:
         m_max_delay = engine::plan_lag(m_engine.get_plan());
 #ifdef FROST_ENABLE_GPU
         if (m_exec.backend != dmt::Backend::kCPU) {
-            m_device_buffer.emplace(m_exec.backend, m_exec.device,
-                                    m_nchans * m_block);
+            m_device_buffer.emplace(m_exec.backend, m_exec.device);
             // On a GPU every block is cleaned on the device and never
             // returns to the host (docs/decisions.md).
             m_device_rfi.emplace(m_exec.backend, m_exec.device, m_cfg.rfi,
@@ -706,13 +705,6 @@ private:
             mask   = m_rfi.channel_mask();
             if (codes)
                 quantise_waterfall(waterfall, m_codes);
-#ifdef FROST_ENABLE_GPU
-            if (m_device_buffer && codes)
-                device_codes =
-                    m_device_buffer->upload(std::span<const uint8_t>(m_codes));
-            else if (m_device_buffer)
-                device_waterfall = m_device_buffer->upload(waterfall);
-#endif
         }
         m_profile.rfi_reserved_bytes =
             std::max(m_profile.rfi_reserved_bytes, m_rfi.memory_usage());
@@ -721,10 +713,6 @@ private:
             m_profile.device_rfi_reserved_bytes =
                 std::max(m_profile.device_rfi_reserved_bytes,
                          m_device_rfi->memory_usage());
-        if (m_device_buffer)
-            m_profile.device_upload_reserved_bytes =
-                std::max(m_profile.device_upload_reserved_bytes,
-                         m_device_buffer->memory_usage());
 #endif
         log_rfi_report(report);
         // Replaced time samples carry data from elsewhere in every channel,

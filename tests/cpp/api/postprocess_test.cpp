@@ -541,7 +541,7 @@ TEST_CASE("parallel per-plane clustering matches single-threaded output",
         };
 
         const auto single   = run_with(1);
-        const auto parallel = run_with(4);
+        const auto parallel = run_with(2);
         REQUIRE_FALSE(single.empty());
         REQUIRE(parallel.size() == single.size());
         for (std::size_t i = 0; i < single.size(); ++i) {

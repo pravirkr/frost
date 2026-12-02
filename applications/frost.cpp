@@ -130,10 +130,13 @@ int run_multibeam(frost::config::PipelineConfig cfg,
     if (cfg.output.provenance) {
         provenance.reserve(plan.configs.size());
         for (std::size_t k = 0; k < plan.configs.size(); ++k) {
+            // Record the threads this beam runs with, not the run's total.
+            auto recorded            = plan.configs[k];
+            recorded.dedisp.nthreads = plan.beam_threads;
             provenance.emplace_back(
                 std::filesystem::path(plan.configs[k].output.output_dir) /
                     "run.toml",
-                plan.configs[k], sources[k], command_line, &plan.checks[k]);
+                recorded, sources[k], command_line, &plan.checks[k]);
             provenance.back().execute("started", {});
         }
     }

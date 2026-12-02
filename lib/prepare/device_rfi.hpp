@@ -2,9 +2,10 @@
 
 // Host-facing device RFI. This header does not include a CUDA or HIP
 // header, so lib/pipeline/pipeline.cpp can include it in a CPU build. The
-// kernels live in lib/cuda/device_rfi_measure_cuda.cu (bandpass, scan,
-// normalization) and lib/cuda/device_rfi_cuda.cu (core, flags, apply),
-// and are linked only when FROST_GPU is CUDA or HIP.
+// kernels live in lib/cuda/device_rfi_measure_cuda.cu (bandpass, scan),
+// lib/cuda/device_rfi_apply_cuda.cu (apply, normalization, codes) and
+// lib/cuda/device_rfi_cuda.cu (core, flags), and are linked only when
+// FROST_GPU is CUDA or HIP.
 
 #include <algorithm>
 #include <cstdint>
@@ -24,8 +25,7 @@ SizeType available_memory(dmt::Backend backend, int device_id);
 /**
  * Absolute margin, in noise units, for device float passes that are not
  * bit-exact with `RFICleaner` under `-ffast-math` / `-use_fast_math`:
- * polynomial zero-DM now, and `fill=noise`, subtract, zdot and equalise
- * if they move to the device.
+ * polynomial zero-DM, `fill=noise`, subtract, zdot and equalise.
  */
 inline constexpr float kFloatFillAbsTol = 1.0e-3F;
 
@@ -141,20 +141,16 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
-/** Owns the pipeline's device queue and the upload buffer for host RFI. */
+/** Owns the pipeline's device queue. */
 class WaterfallBuffer {
 public:
-    WaterfallBuffer(dmt::Backend backend, int device_id, SizeType capacity);
+    WaterfallBuffer(dmt::Backend backend, int device_id);
     ~WaterfallBuffer();
     WaterfallBuffer(WaterfallBuffer&&) noexcept;
     WaterfallBuffer& operator=(WaterfallBuffer&&) noexcept;
     WaterfallBuffer(const WaterfallBuffer&)            = delete;
     WaterfallBuffer& operator=(const WaterfallBuffer&) = delete;
     dmt::Stream stream() const;
-    [[nodiscard]] SizeType memory_usage() const noexcept;
-    dmt::DeviceSpan<const float> upload(std::span<const float> waterfall);
-    /** 8-bit codes of a host-calibrated waterfall. */
-    dmt::DeviceSpan<const uint8_t> upload(std::span<const uint8_t> codes);
 
 private:
     class Impl;

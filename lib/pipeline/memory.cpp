@@ -330,10 +330,8 @@ DeviceOwned device_owned(const config::PipelineConfig& cfg,
 MemoryEstimate gpu_host_estimate(const config::PipelineConfig& cfg,
                                  const psrio::BlockSource& source,
                                  SizeType gulp,
-                                 SizeType threads,
                                  SizeType engine_bytes) {
     MemoryEstimate est;
-    (void)threads;
     const SizeType raw_per_sample =
         saturating_mul(cfg.async_io ? 2 : 1, source.bytes_per_sample());
     est.input_bytes = saturating_mul(raw_per_sample, gulp);
@@ -688,8 +686,7 @@ private:
         e.fixed_bytes      = saturating_sub(
             e.total_bytes, saturating_mul(e.per_sample_bytes, gulp));
         if (m_device) {
-            out.host = gpu_host_estimate(m_cfg, m_source, gulp, m_threads,
-                                         engine_host);
+            out.host = gpu_host_estimate(m_cfg, m_source, gulp, engine_host);
         }
     }
 
