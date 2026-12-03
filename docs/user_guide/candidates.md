@@ -16,10 +16,14 @@ row per event, in two passes:
    events. A second pass lets a bright cluster absorb weaker clusters on its
    DM wings. Each cluster is written as its brightest detection, with
    `members` counting the detections it holds.
-2. **Merging sub-bands.** With `--subband-levels` 1 or 2, rows from
+2. **Merging sub-bands.** With `--subband-levels` above 0, rows from
    different planes are merged when their bands nest and they line up on
-   one dispersion curve in time, DM and width. The row keeps the widest
-   band's coordinates and adds those of the strongest member.
+   one dispersion curve in time, DM and width. Each sub-band's times refer
+   to its own lowest frequency, so they are shifted to the wider band's
+   before comparing, at any DM between the two rows' DMs: a burst whose
+   emission in part of the band fits a slightly different DM still merges.
+   The row keeps the widest band's coordinates and adds those of the
+   strongest member.
 
 `--subband-dedup` chooses how sub-band matches form groups:
 
@@ -32,6 +36,46 @@ row per event, in two passes:
 
 `--no-cluster` skips both passes and writes every detection.
 
+### Bright periodic sources
+
+A bright pulse is detected far from its own DM: its DM wings reach
+further the brighter it is, and for a pulsar with S/N in the hundreds the
+wings of successive pulses overlap in time and DM. Friends-of-friends
+clustering then chains successive pulses into one cluster, and
+`transitive` sub-band merging joins them through sub-band rows, so most
+pulses of such a source are not written.
+
+`--cluster-mode seeded` clusters each plane around its brightest
+detections instead: the brightest detection not yet taken takes every
+remaining detection within the clustering tolerances of itself (not of
+its other members), and so on. It uses the same tolerances as the default,
+so within a plane it never joins detections the default keeps apart; it only splits
+chains. Pulses a period apart stay apart, at the cost of more rows: far
+DM wings beyond the tolerances become rows of their own. Seeded
+clustering needs `--subband-dedup seeded` and selects it unless given.
+
+The engine's per-DM capacity (`--max-cands-per-dm`) is a separate limit:
+it keeps each DM trial's brightest detections per search call, and a
+bright source fills it with its own wings, so a larger value is needed to
+write every pulse. `--peak-mode across_widths` keeps one detection per
+excursion instead of one per width, so the same capacity holds more
+pulses.
+
+For a field with a bright pulsar, use both:
+`--cluster-mode seeded --peak-mode across_widths`. On CryoPAF beams with
+S/N ~300 pulsars this wrote 1.3-1.7 times as many of the pulsar's pulses
+as the defaults, clustered 10-20 times faster and kept injected bursts at
+least as well, but wrote 3.6-7.5 times as many rows. Keep the defaults for
+FRB searches: seeded clustering writes a bright burst as several rows (a
+Parkes UWL FRB at S/N 54 gave about ten rows above S/N 40). Do not use
+`across_widths` with the default clustering in such a field: it can join a
+burst to the pulsar's wing cluster.
+
+With `--subband-levels` and the default (shortest) gulp, a bright pulsar
+keeps chained clusters open across many short gulps; frost then stops
+with "Pending candidate capacity exceeded". Set a longer gulp (for
+example `--nsamps-gulp 65536`) or use seeded clustering.
+
 ### Events across gulp boundaries
 
 A pulse near the end of a gulp may continue into the next one. frost holds
@@ -39,6 +83,13 @@ unfinished clusters until no later detection can join them, then writes
 them. `--max-pending-candidates` bounds how many detections are held
 (default 0, meaning the same as `--max-candidates`); exceeding it stops the
 run with an error rather than dropping candidates.
+
+Sub-band rows wait longer. A narrow sub-band times a pulse at its own
+lowest frequency, up to one dispersion delay before the full band does,
+so the full-band row of the same pulse can come a gulp later. In a
+sub-band search, rows are held until no wider band can still report a
+match, so narrow-band candidates are written up to that delay later.
+These held rows count towards `--max-pending-candidates`.
 
 ## Output files
 
@@ -82,6 +133,12 @@ Without sub-band merging, columns 14–23 repeat the row's own values and
 own frequency plane. For a narrow-band burst they can differ from the
 wide-band row in columns 1–13, and are usually the better estimate of its
 time and DM.
+
+To rank or threshold candidates, use `snr_best` (column 14) and `dm_best`
+(column 20). Columns 1–13 describe the widest band of the group, whose S/N
+carries the fewest trials; near a bright pulsar that band can be a weak DM
+wing far from the pulse's own DM, for example S/N 19 at DM 218 for a pulse
+of S/N 236 at DM 478.
 
 ### Times
 

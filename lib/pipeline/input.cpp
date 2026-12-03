@@ -1,13 +1,18 @@
 #include <filesystem>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
+#include <psrio/digifil.hpp>
 #include <psrio/formats/fbh5.hpp>
+#include <psrio/formats/psrfits.hpp>
+#include <psrio/open.hpp>
 #ifdef FROST_ENABLE_PSRDADA
 #include <psrio/formats/psrdada.hpp>
 #endif
 #include <psrio/formats/sigproc.hpp>
+#include <spdlog/spdlog.h>
 
 #include <frost/pipeline/input.hpp>
 
@@ -27,14 +32,34 @@ void require_searchable(const psrio::BlockSource& source) {
     (void)to_data_type(source.sample_type());
 }
 
+// A search-mode file whose NSTOT ends rows before its last sub-integration
+// (some backends write the planned or first-block count): psrio reads only
+// NSTOT samples, so the rest would go unsearched without a word.
+void warn_short_nstot(const std::vector<std::filesystem::path>& paths) {
+    for (const auto& path : paths) {
+        const psrio::formats::psrfits::SearchFile file(path);
+        const auto rows  = file.nrows();
+        const auto nsblk = file.subint_samples();
+        if (rows < 2 || file.nsamples() >= (rows - 1) * nsblk)
+            continue;
+        spdlog::warn("{}: NSTOT is {} samples but the file holds {} "
+                     "sub-integrations of {} ({} samples); only the first "
+                     "{} ({:.1f} s) are read and searched. Fix NSTOT in the "
+                     "file to search the rest",
+                     path.string(), file.nsamples(), rows, nsblk, rows * nsblk,
+                     file.nsamples(),
+                     static_cast<double>(file.nsamples()) * file.tsamp());
+    }
+}
+
 } // namespace
 
 psrio::BlockSource open_input(const config::InputConfig& input) {
-    const bool have_file = !input.sigproc_file.empty();
+    const bool have_file = !input.files.empty();
     const bool have_dada = !input.dada_key.empty();
     if (have_file == have_dada) {
         throw std::invalid_argument(
-            "frost: pass exactly one of a filterbank file or a PSRDADA key");
+            "frost: pass input files or a PSRDADA key, not both or neither");
     }
 
     if (have_dada) {
@@ -52,18 +77,46 @@ psrio::BlockSource open_input(const config::InputConfig& input) {
 #endif
     }
 
-    const std::filesystem::path path(input.sigproc_file);
-    if (psrio::formats::fbh5::is_hdf5_filterbank(path)) {
-        psrio::formats::fbh5::FilterbankFile reader(path, input.beam);
+    std::vector<std::filesystem::path> paths(input.files.begin(),
+                                             input.files.end());
+    if (psrio::formats::fbh5::is_hdf5_filterbank(paths.front())) {
+        if (paths.size() != 1) {
+            throw std::invalid_argument(
+                "frost: an HDF5 filterbank is searched on its own, not "
+                "joined with other files");
+        }
+        psrio::formats::fbh5::FilterbankFile reader(paths.front(), input.beam);
         reader.set_fswap(input.fswap);
         psrio::BlockSource source(std::move(reader));
         require_searchable(source);
         return source;
     }
 
-    psrio::formats::sigproc::FilterbankReader reader(path);
-    reader.set_fswap(input.fswap);
-    psrio::BlockSource source(std::move(reader));
+    if (psrio::formats::psrfits::is_search_path(paths.front())) {
+        warn_short_nstot(paths);
+        // Calibrated, weighted Stokes I (the reader's default decoding).
+        psrio::BlockSource stream{psrio::formats::psrfits::SearchStream(paths)};
+        if (input.psrfits_nbits == 32) {
+            stream.set_fswap(input.fswap);
+            require_searchable(stream);
+            return stream;
+        }
+        // 8-bit requantisation on read, as `psrio digifil -b 8`: the default
+        // RFI path then runs on a GPU and host buffers are a quarter of the
+        // float32 size.
+        psrio::digifil::Config digifil;
+        digifil.nbits        = 8;
+        digifil.rescale_clip = input.psrfits_rescale_clip;
+        psrio::digifil::Source requantised(std::move(stream), digifil);
+        requantised.set_fswap(input.fswap);
+        psrio::BlockSource source(std::move(requantised));
+        require_searchable(source);
+        return source;
+    }
+
+    // One sigproc file, or contiguous ones joined in start-time order.
+    psrio::BlockSource source = psrio::open_block_source(paths);
+    source.set_fswap(input.fswap);
     require_searchable(source);
     return source;
 }

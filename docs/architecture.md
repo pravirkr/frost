@@ -142,6 +142,16 @@ Release builds use `-O3 -ffast-math` and, by default, `-march=native`.
   normalisation, and masks are reversed with it.
 - Active channels have zero mean and unit noise; masked channels are zero;
   dmt's `noise_sigma` is one.
+- With `--waterfall-nbits 8` the same waterfall goes as packed 8-bit codes
+  (`lib/prepare/waterfall_codes.hpp`, one quantiser for host and device):
+  `input_mean` 128, `noise_sigma` in code units, masked channels and
+  padding at 128. `engine::boxcar_config` sets these for the engine and the
+  planner alike. On a device, `DeviceRfi::codes_to_fdmt` cleans the block
+  straight into codes, one time chunk at a time with a halo of the
+  time-fill radius (`codes_chunk`), so no whole float waterfall exists;
+  zero-DM subtract, zdot and equalise need whole-window output moments and
+  clean the float block first. Codes are those of the float path, cell for
+  cell (device test).
 - Each gulp's channel mask goes to `FDMTBoxcar::execute(waterfall,
   kill_mask)`. Static zaps are the constructor mask; a gulp whose mask
   equals it passes an empty span.
@@ -151,11 +161,25 @@ Release builds use `-O3 -ffast-math` and, by default, `-march=native`.
 
 - `memory_limit_mib` / `--memory-mib` limits only the selected backend's
   pool (host RAM on CPU, device memory on CUDA/HIP); zero means automatic.
-  GPU host buffers are reported, not enforced. Units are MiB (2^20 bytes).
-- An explicit limit is passed to dmt as `max_memory_bytes`.
+  A GPU run is also checked against available host memory (cgroup aware),
+  which the limit does not change: it may shorten a default gulp, but never
+  refuses a run, and an explicit gulp over it only warns. Units are MiB
+  (2^20 bytes).
+- dmt's `max_memory_bytes` is the pool (limit, or available memory) less
+  10% headroom and frost's own buffers in that pool at the planned gulp
+  (`engine_memory_budget`). dmt chooses its path inside it; `drain()` at
+  end of input allocates nothing beyond it.
+- `minimum_memory()` (`FDMTBoxcar::estimate_minimum_memory()` plus frost's
+  own buffers and headroom) gives the smallest `--memory-mib` that plans at
+  a gulp; a refused budget names it, and `-v` logs it with the planned
+  FDMT path, chunk and search latency.
+- FDMTBoxcar's share is `FDMTBoxcar::estimate_memory()` with the plan,
+  configuration, constructor mask and budget the engine will get, so it is
+  exact and allocates nothing. Planning never constructs an engine. frost's
+  own device buffers are exact; host estimates are worst cases (full
+  candidate buffers, cluster and dedup scratch).
 - The budget is checked before constructing `FDMTBoxcar` or allocating large
-  workspaces. Planning uses FDMT plan metadata and never constructs an
-  engine to measure it.
+  workspaces.
 - An explicit gulp that does not fit fails; the default gulp may shrink but
   stays longer than the maximum delay plus the widest boxcar.
 - All candidate storage is bounded. Exceeding pending capacity throws;

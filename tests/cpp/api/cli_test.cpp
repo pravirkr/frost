@@ -6,6 +6,7 @@
 #include <iterator>
 #include <regex>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -92,6 +93,9 @@ TEST_CASE("frost rejects values that would never terminate or overflow",
         run_frost(base + "--dm-max 20 --nsamps-gulp 2048 --boxcar-max 4096");
     CHECK(box.status == 1);
     CHECK_THAT(box.output, ContainsSubstring("boxcar_max"));
+    const auto bad_threads = run_frost(base + kFast + " --nthreads 0");
+    CHECK(bad_threads.status == 1);
+    CHECK_THAT(bad_threads.output, ContainsSubstring("--nthreads"));
 }
 
 TEST_CASE("frost fails on an input with no complete sample", "[cli][robust]") {
@@ -327,24 +331,27 @@ TEST_CASE("CLI provenance is opt-in and records effective overrides",
     const auto run  = [&](const std::string& output, const std::string& extra) {
         return run_frost("--file " + file + " --output-dir " +
                          (dir / output).string() +
-                         " --nsamps-gulp 4096 --boxcar-max 16 --dm-max 10 "
+                         " --nsamps-gulp 4096 --boxcar-max 16 --dm-max 40 "
                          "--detect-thresh 9.5 " +
                          extra);
     };
     const auto ordinary = run("ordinary", "");
     REQUIRE(ordinary.status == 0);
     CHECK_FALSE(std::filesystem::exists(dir / "ordinary/run.toml"));
-    const auto recorded = run("recorded", "--provenance");
+    const auto recorded = run("recorded", "--provenance --nthreads 2");
     INFO(recorded.output);
     REQUIRE(recorded.status == 0);
     const auto metadata =
         toml::parse_file((dir / "recorded/run.toml").string());
     CHECK(metadata["status"].value<std::string>() == "complete");
+    CHECK(metadata["config_effective"]["dedisp"]["nthreads"].value<int64_t>() ==
+          2);
     CHECK(metadata["config_effective"]["search"]["detect_thresh"]
               .value<double>() == 9.5);
     CHECK(metadata["config_effective"]["output"]["provenance"].value<bool>() ==
           true);
     CHECK(metadata["memory_plan"]["pool"].value<std::string>() == "host");
+    CHECK(metadata["run"]["threads"].value<int64_t>() == 2);
     CHECK(metadata["run"]["samples_read"].value<int64_t>().value_or(0) > 0);
     std::filesystem::remove_all(dir);
 }
@@ -398,5 +405,61 @@ TEST_CASE("frost --kill-file zaps stored-order channels and checks the count",
         run("short", "--kill-file " + (dir / "short.txt").string());
     CHECK(short_run.status == 1);
     CHECK_THAT(short_run.output, ContainsSubstring("the input has 16"));
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("frost searches contiguous files listed after --file",
+          "[cli][input]") {
+    const auto dir = frost::test::unique_temp_dir("cli_files");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans        = 16;
+    spec.nsamps        = 4096;
+    spec.noise_sigma   = 5.0F;
+    const auto samples = frost::testing::fake_samples(spec, {});
+    const std::span<const uint8_t> all(samples);
+    const auto half = all.size() / 2;
+    auto second     = spec;
+    second.tstart   = spec.tstart + (2048.0 * spec.tsamp / 86400.0);
+    const auto a = frost::testing::write_sigproc((dir / "a.fil").string(), spec,
+                                                 all.first(half));
+    const auto b = frost::testing::write_sigproc((dir / "b.fil").string(),
+                                                 second, all.subspan(half));
+    const auto both = run_frost("--file " + a + " " + b + " " + kFast +
+                                " --output-dir " + (dir / "o").string());
+    CHECK(both.status == 0);
+    CHECK_THAT(both.output, ContainsSubstring("read 4096 sample"));
+    const auto repeated =
+        run_frost("--file " + a + " --file " + b + " " + kFast +
+                  " --output-dir " + (dir / "o2").string());
+    CHECK(repeated.status == 0);
+    CHECK_THAT(repeated.output, ContainsSubstring("read 4096 sample"));
+}
+
+TEST_CASE("frost searches beams given with --beam-files in one process",
+          "[cli][multibeam]") {
+    const auto dir = frost::test::unique_temp_dir("cli_beams");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans      = 16;
+    spec.nsamps      = 4096;
+    spec.noise_sigma = 5.0F;
+    const auto a     = frost::testing::write_fake_filterbank(
+        (dir / "a.fil").string(), spec, {}, 11U);
+    const auto b = frost::testing::write_fake_filterbank(
+        (dir / "b.fil").string(), spec, {}, 12U);
+    const auto out = dir / "o";
+    const auto run = run_frost(
+        "--beam-files " + a + " --beam-files " + b + " " + kFast +
+        " --memory-mib 2048 --provenance --output-dir " + out.string());
+    CHECK(run.status == 0);
+    CHECK_THAT(run.output, ContainsSubstring("beam 1: searched"));
+    CHECK_THAT(run.output, ContainsSubstring("beam 2: searched"));
+    CHECK_THAT(run.output, ContainsSubstring("gulp cycles"));
+    for (const char* beam : {"beam1", "beam2"}) {
+        CHECK(std::filesystem::exists(out / beam / "candidates.cand"));
+        CHECK(std::filesystem::exists(out / beam / "run.toml"));
+    }
+    const auto mixed = run_frost("--beam-files " + a + " --file " + b + " " +
+                                 kFast + " --output-dir " + out.string());
+    CHECK(mixed.status != 0);
     std::filesystem::remove_all(dir);
 }

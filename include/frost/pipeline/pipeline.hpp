@@ -51,12 +51,35 @@ struct FrequencyAxis {
 
 FrequencyAxis data_frequency_axis(const psrio::BlockSource& data_source);
 
+/** The coherent dedispersion DM the search models: `coherent_dm` when set,
+ * otherwise (`auto`) the input's reference DM (PSRFITS CHAN_DM, sigproc
+ * refdm), or 0 when it records none. */
+double resolve_coherent_dm(const config::DedispConfig& cfg,
+                           const psrio::BlockSource& data_source);
+
 /** Builds the dedispersion plan for `cfg` against `data_source`'s
  * observing setup (nchans, sampling time, frequency axis as in
- * `data_frequency_axis`). */
+ * `data_frequency_axis`, coherent DM as in `resolve_coherent_dm`). */
 dedisp::DedispPlanConfig
 make_dedisp_plan_config(const config::PipelineConfig& cfg,
                         const psrio::BlockSource& data_source);
+
+/** Planes a sub-band search of depth `levels` covers: every depth k <= levels
+ * with 2^k tree bands and 2^k - 1 staggered ones (1, 4, 11, 26, 57, ...). */
+SizeType subband_plane_count(SizeType levels);
+
+/** Global per-call candidate capacity for a search scoring `rows` DM rows
+ * over all its planes. With keep_brightest, a sub-band search keeps at most
+ * max_cands_per_dm per row of every plane, so the global limit is raised to
+ * that bound (rows x max_cands_per_dm): no plane's brightest detections are
+ * dropped globally. Never below max_candidates. */
+SizeType search_call_capacity(const config::SearchConfig& cfg, SizeType rows);
+
+/** Sets cfg.search.max_candidates to `search_call_capacity` for the rows of
+ * the plan `cfg` builds against `data_source` (each sub-band's own trials);
+ * returns the value. Idempotent. */
+SizeType resolve_search_capacity(config::PipelineConfig& cfg,
+                                 const psrio::BlockSource& data_source);
 
 /** Shape and frequency axis of the blocks the RFI stage will see. With
  * `fswap` the reader hands over channels in reverse order, so channel 0 holds

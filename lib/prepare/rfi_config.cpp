@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 #include <fmt/format.h>
 
@@ -70,9 +71,14 @@ void RfiConfig::validate() const {
     case ZeroDMMode::kOff:
     case ZeroDMMode::kSubtract:
     case ZeroDMMode::kZdot:
+    case ZeroDMMode::kPoly:
         break;
     default:
         throw std::invalid_argument("Invalid rfi.zero_dm");
+    }
+    if (zero_dm_degree > kMaxZeroDmDegree) {
+        throw std::invalid_argument("rfi.zero_dm_degree must be <= " +
+                                    std::to_string(kMaxZeroDmDegree));
     }
 }
 

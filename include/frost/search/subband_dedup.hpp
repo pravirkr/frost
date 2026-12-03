@@ -46,7 +46,9 @@ enum class SubbandDedupMode : uint8_t { kTransitive, kSeeded };
  * Deduplicates already within-band-merged giants that lie on one
  * dispersion curve. A pair associates only when the channel ranges
  * nest, the narrower giant's time matches the wider giant's after
- * `subband_time_shift_samples` (using the wider DM), the filter indices
+ * `subband_time_shift_samples` at some DM between the two giants' DMs
+ * (so a narrow band whose emission fits a slightly different DM still
+ * lines up), the filter indices
  * agree, and the physical DMs agree within the wider boxcar's worth of
  * dispersive delay on the narrower band (at least two samples). The
  * written row is the larger channel span
@@ -71,6 +73,15 @@ public:
     std::vector<Giant> execute(std::span<const Giant> candidates,
                                const ClusterTolerances& tol,
                                float tsamp) const;
+    /** The group of each candidate, labelled by its lowest member index.
+     * `execute` is `merge(candidates, groups(candidates, tol, tsamp))`. */
+    std::vector<SizeType> groups(std::span<const Giant> candidates,
+                                 const ClusterTolerances& tol,
+                                 float tsamp) const;
+    /** One row per group of `labels` (as from `groups`), in the order of
+     * the groups' first members. */
+    static std::vector<Giant> merge(std::span<const Giant> candidates,
+                                    std::span<const SizeType> labels);
 
 private:
     SubbandDedupMode m_mode;

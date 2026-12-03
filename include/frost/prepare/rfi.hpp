@@ -79,6 +79,13 @@ enum class ZeroDMMode : uint8_t {
     // a_c * s(t) + b_c of the band-mean series, so channels with a
     // different response to broadband RFI are cleaned properly.
     kZdot,
+    // At every time sample, subtract the least-squares fit of Legendre
+    // polynomials of degree 0..`zero_dm_degree` in frequency across the
+    // active channels (cells clipped at the narrow threshold for the fit).
+    // Removes broadband fluctuations whose spectral shape changes with
+    // time, which kZdot's one fixed shape cannot. Applies to
+    // execute_normalized() output only.
+    kPoly,
 };
 
 /** Narrow-band excision: cells more than `threshold` robust sigma from
@@ -178,6 +185,10 @@ struct RfiConfig {
     KadaneChannelConfig kadane_channel;
     KadaneSpectrumConfig kadane_spectrum;
     ZeroDMMode zero_dm = ZeroDMMode::kOff;
+    // Polynomial degree of ZeroDMMode::kPoly (0 subtracts the band mean),
+    // at most kMaxZeroDmDegree.
+    SizeType zero_dm_degree                    = 8;
+    static constexpr SizeType kMaxZeroDmDegree = 64;
     // Rewrite every channel to a common level and rms: 0 and 1 for float
     // data, 2^(nbits-1) and 2^nbits/16 for integer data.
     bool equalize = false;

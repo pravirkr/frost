@@ -1,13 +1,16 @@
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
 
 #include <dmt/common/candidate.hpp>
+#include <omp.h>
 #include <spdlog/spdlog.h>
 
 #include <frost/common/numeric.hpp>
@@ -22,6 +25,13 @@
 
 namespace frost::search {
 namespace {
+
+// A bright periodic source keeps chained clusters open across short gulps.
+constexpr const char* kPendingOverflow =
+    "Pending candidate capacity exceeded; increase max_pending_candidates or "
+    "reduce candidate production (for a bright periodic source, a longer "
+    "nsamps_gulp or cluster_mode seeded)";
+
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
@@ -50,6 +60,7 @@ public:
     Impl(const config::SearchConfig& cfg, CandidatePostprocessLayout layout)
         : m_cfg(cfg),
           m_layout(layout),
+          m_cluster(cfg.cluster_mode),
           m_dedup(cfg.subband_dedup) {
         if (layout.nchans < 2 || !is_positive_finite(layout.tsamp) ||
             !is_finite(layout.frequency_step) || layout.frequency_step == 0 ||
@@ -57,12 +68,18 @@ public:
             throw std::invalid_argument(
                 "Invalid candidate post-processing layout");
         }
+        if (holds_for_dedup() && !is_positive_finite(layout.f_bottom_mhz)) {
+            throw std::invalid_argument(
+                "Sub-band post-processing needs the band's bottom edge");
+        }
         const auto total = combined_limit(cfg);
         m_incoming.reserve(cfg.max_candidates);
         m_work.reserve(total);
         m_ready.reserve(total);
         m_pending.reserve(pending_limit(cfg));
         m_next_pending.reserve(pending_limit(cfg));
+        if (holds_for_dedup())
+            m_held.reserve(pending_limit(cfg));
     }
     CandidatePostprocessResult execute(dmt::CandidateResultView result,
                                        SizeType samples_read,
@@ -129,6 +146,13 @@ public:
                                    : (m_cfg.cand_sep_time + 1) * width;
         const SizeType watermark =
             candidate_frontier > reach ? candidate_frontier - reach : 0;
+        struct PlaneSlice {
+            SizeType in_begin   = 0;
+            SizeType in_end     = 0;
+            SizeType pend_begin = 0;
+            SizeType pend_end   = 0;
+        };
+        std::vector<PlaneSlice> slices;
         double cluster_s = 0.0, dedup_s = 0.0;
         SizeType i = 0, j = 0;
         // Both streams are in plane order. Keep incoming rows before carried
@@ -139,13 +163,15 @@ public:
                 : j == m_pending.size()
                     ? m_incoming[i].plane
                     : std::min(m_incoming[i].plane, m_pending[j].plane);
-            m_work.clear();
+            PlaneSlice slice;
+            slice.in_begin = i;
             RateLimiter limiter(m_cfg.max_giant_rate);
             limiter.record(0, static_cast<double>(duration_samples) *
                                   m_layout.tsamp);
+            SizeType kept = 0;
             while (i < m_incoming.size() && m_incoming[i].plane == plane) {
                 if (!limiter.exceeded()) {
-                    m_work.push_back(m_incoming[i]);
+                    ++kept;
                     limiter.record(1, 0.0);
                 }
                 ++i;
@@ -154,45 +180,207 @@ public:
                 spdlog::warn("Exceeded max giant rate ({} /min)",
                              m_cfg.max_giant_rate);
             }
+            slice.in_end     = slice.in_begin + kept;
+            slice.pend_begin = j;
             while (j < m_pending.size() && m_pending[j].plane == plane) {
-                m_work.push_back(m_pending[j++]);
+                ++j;
             }
-            if (m_cfg.cluster && !m_work.empty()) {
+            slice.pend_end = j;
+            if (slice.in_end > slice.in_begin ||
+                slice.pend_end > slice.pend_begin) {
+                slices.push_back(slice);
+            }
+        }
+        const auto limit = pending_limit(m_cfg);
+        if (!m_cfg.cluster) {
+            for (const auto& s : slices) {
+                m_ready.insert(m_ready.end(),
+                               m_incoming.begin() +
+                                   static_cast<std::ptrdiff_t>(s.in_begin),
+                               m_incoming.begin() +
+                                   static_cast<std::ptrdiff_t>(s.in_end));
+                m_ready.insert(m_ready.end(),
+                               m_pending.begin() +
+                                   static_cast<std::ptrdiff_t>(s.pend_begin),
+                               m_pending.begin() +
+                                   static_cast<std::ptrdiff_t>(s.pend_end));
+            }
+        } else if (slices.size() <= 1 || omp_get_max_threads() <= 1) {
+            for (const auto& s : slices) {
+                m_work.clear();
+                m_work.insert(m_work.end(),
+                              m_incoming.begin() +
+                                  static_cast<std::ptrdiff_t>(s.in_begin),
+                              m_incoming.begin() +
+                                  static_cast<std::ptrdiff_t>(s.in_end));
+                m_work.insert(m_work.end(),
+                              m_pending.begin() +
+                                  static_cast<std::ptrdiff_t>(s.pend_begin),
+                              m_pending.begin() +
+                                  static_cast<std::ptrdiff_t>(s.pend_end));
                 const auto start = Clock::now();
-                reduce_plane(watermark, final);
+                reduce_plane(m_work, watermark, final, limit, m_ready,
+                             m_next_pending);
                 cluster_s += seconds_since(start);
-            } else {
-                m_ready.insert(m_ready.end(), m_work.begin(), m_work.end());
             }
+        } else {
+            // Planes cluster independently; collect per-plane results in
+            // parallel and merge back in plane order so output is identical
+            // to the single-threaded path.
+            struct PlaneOutput {
+                std::vector<Giant> ready;
+                std::vector<Giant> pending;
+            };
+            const auto start = Clock::now();
+            std::vector<PlaneOutput> outputs(slices.size());
+            std::exception_ptr first_error;
+#pragma omp parallel
+            {
+                std::vector<Giant> work;
+#pragma omp for schedule(dynamic, 1)
+                for (std::ptrdiff_t idx = 0;
+                     idx < static_cast<std::ptrdiff_t>(slices.size()); ++idx) {
+                    const auto& s = slices[static_cast<std::size_t>(idx)];
+                    auto& out     = outputs[static_cast<std::size_t>(idx)];
+                    try {
+                        work.clear();
+                        work.insert(work.end(),
+                                    m_incoming.begin() +
+                                        static_cast<std::ptrdiff_t>(s.in_begin),
+                                    m_incoming.begin() +
+                                        static_cast<std::ptrdiff_t>(s.in_end));
+                        work.insert(
+                            work.end(),
+                            m_pending.begin() +
+                                static_cast<std::ptrdiff_t>(s.pend_begin),
+                            m_pending.begin() +
+                                static_cast<std::ptrdiff_t>(s.pend_end));
+                        reduce_plane(work, watermark, final, limit, out.ready,
+                                     out.pending);
+                    } catch (...) {
+#pragma omp critical
+                        {
+                            if (!first_error) {
+                                first_error = std::current_exception();
+                            }
+                        }
+                    }
+                }
+            }
+            if (first_error) {
+                std::rethrow_exception(first_error);
+            }
+            for (const auto& out : outputs) {
+                if (out.pending.size() > limit - m_next_pending.size()) {
+                    throw std::runtime_error(kPendingOverflow);
+                }
+                m_ready.insert(m_ready.end(), out.ready.begin(),
+                               out.ready.end());
+                m_next_pending.insert(m_next_pending.end(), out.pending.begin(),
+                                      out.pending.end());
+            }
+            cluster_s = seconds_since(start);
         }
         m_pending.swap(m_next_pending);
         if (m_cfg.cluster) {
-            const auto start   = Clock::now();
-            const auto deduped = m_dedup.execute(
-                m_ready, tolerances(), static_cast<float>(m_layout.tsamp));
-            m_ready.assign(deduped.begin(), deduped.end());
+            const auto start = Clock::now();
+            dedup(final, candidate_frontier);
             dedup_s = seconds_since(start);
         }
         return {.candidates         = m_ready,
                 .cluster_s          = cluster_s,
                 .dedup_s            = dedup_s,
-                .pending_candidates = m_pending.size()};
+                .pending_candidates = m_pending.size() + m_held.size()};
     }
     SizeType memory_usage() const noexcept {
         return (m_incoming.capacity() + m_work.capacity() + m_ready.capacity() +
-                m_pending.capacity() + m_next_pending.capacity()) *
+                m_pending.capacity() + m_next_pending.capacity() +
+                m_held.capacity()) *
                sizeof(Giant);
     }
 
 private:
-    void reduce_plane(SizeType watermark, bool final) {
+    bool holds_for_dedup() const noexcept {
+        return m_cfg.cluster && m_cfg.subband_levels > 0;
+    }
+
+    // Latest sample at which a row still meeting `g` could be reported:
+    // a wider band times the same pulse later, by the delay between the
+    // bottom edges at any DM the dedup gate accepts, plus the time window.
+    double dedup_horizon(const Giant& g) const noexcept {
+        const auto tsamp = static_cast<float>(m_layout.tsamp);
+        const double smear =
+            m_cfg.cand_sep_dm_smear > 0.0 ? m_cfg.cand_sep_dm_smear : 1.0;
+        const double widest = static_cast<double>(m_cfg.boxcar_max);
+        const double dm_max = static_cast<double>(g.dm) +
+                              (smear * std::max(2.0, widest) *
+                               subband_dm_step(g.f_low, g.f_high, tsamp));
+        const double shift  = subband_time_shift_samples(
+            static_cast<float>(dm_max),
+            static_cast<float>(m_layout.f_bottom_mhz), g.f_low, tsamp);
+        return static_cast<double>(g.samp_idx) + std::max(shift, 0.0) +
+               (static_cast<double>(m_cfg.cand_sep_time) * widest) + 1.0;
+    }
+
+    // Sub-band dedup of the rows pass 1 finalised. Narrow sub-bands are
+    // timed at their own bottom edge, so the wide row of the same pulse
+    // can arrive in a later call. Groups that a later row could still
+    // join are carried, member by member, and deduplicated again then.
+    void dedup(bool final, SizeType candidate_frontier) {
+        const auto tol   = tolerances();
+        const auto tsamp = static_cast<float>(m_layout.tsamp);
+        if (!m_held.empty()) {
+            m_ready.insert(m_ready.begin(), m_held.begin(), m_held.end());
+            m_held.clear();
+        }
+        if (final || !holds_for_dedup()) {
+            const auto deduped = m_dedup.execute(m_ready, tol, tsamp);
+            m_ready.assign(deduped.begin(), deduped.end());
+            return;
+        }
+        // Later rows peak at or after the frontier; rows of groups pass 1
+        // still holds can be reported earlier, at their members' peaks.
+        auto bound = static_cast<double>(candidate_frontier);
+        for (const auto& g : m_pending)
+            bound = std::min(bound, static_cast<double>(g.samp_idx));
+        const auto labels = m_dedup.groups(m_ready, tol, tsamp);
+        std::vector<uint8_t> open(m_ready.size(), 0);
+        for (SizeType i = 0; i < m_ready.size(); ++i) {
+            if (dedup_horizon(m_ready[i]) >= bound)
+                open[labels[i]] = 1;
+        }
+        // Compact released rows to the front of m_ready, in order.
+        std::vector<SizeType> released_labels;
+        SizeType kept = 0;
+        for (SizeType i = 0; i < m_ready.size(); ++i) {
+            if (open[labels[i]] != 0) {
+                if (m_held.size() + m_pending.size() >= pending_limit(m_cfg)) {
+                    throw std::runtime_error(kPendingOverflow);
+                }
+                m_held.push_back(m_ready[i]);
+            } else {
+                m_ready[kept++] = m_ready[i];
+                released_labels.push_back(labels[i]);
+            }
+        }
+        const auto deduped = SubbandDedupPlan::merge(
+            std::span<const Giant>(m_ready.data(), kept), released_labels);
+        m_ready.assign(deduped.begin(), deduped.end());
+    }
+
+    void reduce_plane(std::span<const Giant> work,
+                      SizeType watermark,
+                      bool final,
+                      SizeType limit,
+                      std::vector<Giant>& ready_out,
+                      std::vector<Giant>& pending_out) const {
         auto tol          = tolerances();
         tol.snr_floor     = 0;
-        const auto labels = m_cluster.execute(m_work, tol);
-        auto merged       = m_merge.execute(m_work, labels);
+        const auto labels = m_cluster.execute(work, tol);
+        auto merged       = m_merge.execute(work, labels);
         // Chain roots are minimum input indices and MergeCandidatesPlan emits
         // them in ascending order. Map each raw member to its merged row.
-        std::vector<SizeType> merged_index(m_work.size());
+        std::vector<SizeType> merged_index(work.size());
         SizeType rank = 0;
         for (SizeType i = 0; i < labels.size(); ++i) {
             if (labels[i] == i)
@@ -207,7 +395,7 @@ private:
                                  ? m_merge.execute(merged, groups)
                                  : std::move(merged);
         if (final) {
-            m_ready.insert(m_ready.end(), reduced.begin(), reduced.end());
+            ready_out.insert(ready_out.end(), reduced.begin(), reduced.end());
             return;
         }
 
@@ -215,27 +403,25 @@ private:
         // than just its brightest representative. A weaker member can be
         // the only edge joining a future peak to this component.
         std::vector<uint8_t> recent(groups.size(), 0);
-        for (SizeType i = 0; i < m_work.size(); ++i) {
-            if (m_work[i].end >= watermark) {
+        for (SizeType i = 0; i < work.size(); ++i) {
+            if (work[i].end >= watermark) {
                 recent[groups[merged_index[labels[i]]]] = 1;
             }
         }
-        for (SizeType i = 0; i < m_work.size(); ++i) {
+        for (SizeType i = 0; i < work.size(); ++i) {
             if (recent[groups[merged_index[labels[i]]]] == 0)
                 continue;
-            if (m_next_pending.size() == pending_limit(m_cfg)) {
-                throw std::runtime_error(
-                    "Pending candidate capacity exceeded; increase "
-                    "max_pending_candidates or reduce candidate production");
+            if (pending_out.size() == limit) {
+                throw std::runtime_error(kPendingOverflow);
             }
-            m_next_pending.push_back(m_work[i]);
+            pending_out.push_back(work[i]);
         }
         rank = 0;
         for (SizeType group = 0; group < groups.size(); ++group) {
             if (groups[group] != group)
                 continue;
             if (recent[group] == 0)
-                m_ready.push_back(reduced[rank]);
+                ready_out.push_back(reduced[rank]);
             ++rank;
         }
     }
@@ -256,7 +442,8 @@ private:
     ClusterLabelPlan m_wings{ClusterMode::kSeeded};
     MergeCandidatesPlan m_merge;
     SubbandDedupPlan m_dedup;
-    std::vector<Giant> m_incoming, m_work, m_ready, m_pending, m_next_pending;
+    std::vector<Giant> m_incoming, m_work, m_ready, m_pending, m_next_pending,
+        m_held;
 };
 CandidatePostprocessPlan::CandidatePostprocessPlan(
     const config::SearchConfig& cfg, CandidatePostprocessLayout layout)

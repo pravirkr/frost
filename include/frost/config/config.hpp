@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,16 +22,28 @@ namespace frost::config {
 // trial-count clustering tolerances.
 
 struct InputConfig {
-    // Sigproc `.fil` or a Breakthrough Listen HDF5 filterbank
+    // Input files in time order: one or more contiguous sigproc `.fil`
+    // files, one or more contiguous search-mode PSRFITS files (`.sf`,
+    // `.fits`, `.sfits`), or one Breakthrough Listen HDF5 filterbank
     // (`.h5` / `.hdf5`). Empty when the input is a PSRDADA ring.
-    std::string sigproc_file;
+    std::vector<std::string> files;
     // Hex PSRDADA ring-buffer key (no 0x required). Empty when the input
-    // is a file. Mutually exclusive with `sigproc_file`.
+    // is a file. Mutually exclusive with `files`.
     std::string dada_key;
     bool fswap = false;
     // 0-based beam/IF index for a multi-beam HDF5 filterbank. Ignored
     // by sigproc and PSRDADA. 0 reads the first beam.
-    SizeType beam                             = 0;
+    SizeType beam = 0;
+    // Search-mode PSRFITS is decoded to calibrated Stokes I (DAT_SCL,
+    // DAT_OFFS, ZERO_OFF and DAT_WTS applied). 8 requantises it to 8 bits
+    // with psrio's digifil (rolling per-channel rescale every 10 s) so the
+    // default RFI path runs on a GPU; 32 searches the float32 values.
+    SizeType psrfits_nbits = 8;
+    // Robust rescale for the 8-bit requantisation: values more than this
+    // many standard deviations from a channel's mean are left out of its
+    // next statistics. 0 (default, as dspsr) uses the plain mean and
+    // variance.
+    float psrfits_rescale_clip                = 0.0F;
     bool operator==(const InputConfig&) const = default;
 };
 
@@ -45,11 +58,27 @@ struct DedispConfig {
     float dm_max         = 1000.0F;
     float dm_tol         = 1.25F;
     float dm_pulse_width = 40.0F; // microseconds
-    DataType dm_dtype    = DataType::kFloat32;
+    // Trial spacing: a loss in (0, 1) uses dmt's generate_dm_grid(),
+    // keeping a pulse halfway between two trials at 1 - loss of its S/N
+    // (which models `coherent_dm`); 0 spaces trials by `dm_tol` (frost's
+    // Levin rule) instead. 0.10 is provisional until calibrated with
+    // injections.
+    float dm_max_snr_loss = 0.10F;
+    // DM the channels were coherently dedispersed to (pc cm^-3); 0 for
+    // ordinary filterbank data. Empty: read it from the input (PSRFITS
+    // CHAN_DM, sigproc refdm), 0 when the input records none.
+    std::optional<float> coherent_dm = 0.0F;
+    // Sub-band searches (subband_levels > 0): 0 searches every sub-band
+    // trial the tree computes; a loss in (0, 1) searches only the trials
+    // dmt's grid needs at that loss in each sub-band.
+    float subband_max_snr_loss = 0.0F;
+    DataType dm_dtype          = DataType::kFloat32;
     // FDMT execution backend. Writes float32; adaptive DM scrunching is
-    // not used. `device_id` is the GPU ordinal for cuda/hip (default 0)
-    // and is ignored on the CPU.
+    // not used. `nthreads` is the OpenMP thread count on CPU (default 1,
+    // superseding OMP_NUM_THREADS; ignored and fixed to 1 on cuda/hip).
+    // `device_id` is the GPU ordinal for cuda/hip (default 0; ignored on CPU).
     dmt::Backend device                        = dmt::Backend::kCPU;
+    int nthreads                               = 1;
     int device_id                              = 0;
     bool operator==(const DedispConfig&) const = default;
 };
@@ -67,7 +96,11 @@ struct SearchConfig {
     dmt::PeakFindingMode peak_mode =
         dmt::PeakFindingMode::kContiguousPeakPerWidth;
     SizeType max_candidates   = 131'072;
-    SizeType max_cands_per_dm = 4096;
+    SizeType max_cands_per_dm = 16;
+    // Which detections survive a full buffer: kKeepBrightest the brightest
+    // per plane and DM trial, then per call (max_cands_per_dm must then be
+    // <= 1024); kDropNew the first ones (unspecified which).
+    dmt::OverflowPolicy overflow_policy = dmt::OverflowPolicy::kKeepBrightest;
     // Retained members of unfinished clusters, not just their winners.
     // 0 uses max_candidates. Exceeding the carry bound fails explicitly.
     SizeType max_pending_candidates = 0;
@@ -87,13 +120,27 @@ struct SearchConfig {
     // extents along the DM curve (widest channel extent). false: write
     // every detection, with neither pass.
     bool cluster = true;
-    // Depth 0 is full band only; higher depths include tree and staggered
-    // bands across their boundaries (depth 1: 4 planes; depth 2: 11).
-    SizeType subband_levels = 0;
+    // Clustering within each FDMT plane (`search::ClusterMode`): kChain
+    // (friends-of-friends, the default) or kSeeded (the brightest
+    // unassigned detection claims those coincident with it, with the same
+    // tolerances; it never chains, so the pulses of a bright periodic
+    // source stay apart). kSeeded needs the seeded sub-band dedup when
+    // subband_levels > 0.
+    search::ClusterMode cluster_mode = search::ClusterMode::kChain;
+    // Depth 0 is full band only; depth d also searches every depth up to d,
+    // each with 2^k tree bands and the 2^k - 1 staggered bands across their
+    // boundaries (depth 1: 4 planes; 2: 11; 3: 26; 4: 57). The deepest
+    // allowed depth depends on the channel count (checked with the plan).
+    SizeType subband_levels                     = 0;
+    static constexpr SizeType kMaxSubbandLevels = 16;
     // How the sub-band dedup groups matches ("transitive" or "seeded"; see
     // `search::SubbandDedupMode`).
     search::SubbandDedupMode subband_dedup =
         search::SubbandDedupMode::kTransitive;
+    // Bits per sample of the calibrated waterfall FDMTBoxcar searches: 32
+    // (float) or 8 (codes 128 + 8 z, clipped; a quarter of the memory, for
+    // small GPUs, at about 0.1% S/N).
+    SizeType waterfall_nbits                   = 32;
     bool operator==(const SearchConfig&) const = default;
 };
 
@@ -146,9 +193,11 @@ struct PipelineConfig {
     void validate() const;
 
     // Sanity ceilings that keep size arithmetic far from SizeType overflow.
-    static constexpr SizeType kMaxBoxcar         = 4096;
-    static constexpr SizeType kMaxGulp           = SizeType{1} << 31;
-    bool operator==(const PipelineConfig&) const = default;
+    static constexpr SizeType kMaxBoxcar = 4096;
+    static constexpr SizeType kMaxGulp   = SizeType{1} << 31;
+    // dmt's per-row store for OverflowPolicy::kKeepBrightest.
+    static constexpr SizeType kMaxKeepBrightestPerDm = 1024;
+    bool operator==(const PipelineConfig&) const     = default;
 };
 
 /** Maps a `dm_nbits` value (8, 16 or 32; 32 means float) to the
@@ -160,6 +209,11 @@ std::uint32_t parse_dada_key(std::string_view text);
 
 dmt::PeakFindingMode peak_mode_from_string(std::string_view s);
 std::string to_string(dmt::PeakFindingMode mode);
+
+/** Parse/format the overflow policy by its config name ("drop_new",
+ * "keep_brightest"). */
+dmt::OverflowPolicy overflow_policy_from_string(std::string_view s);
+std::string to_string(dmt::OverflowPolicy policy);
 
 /** Parse/format the RFI enums by their config names ("neighbour", "mean",
  * "noise"; "off", "subtract", "zdot"). */

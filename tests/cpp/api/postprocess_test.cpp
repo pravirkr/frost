@@ -1,9 +1,13 @@
+#include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
+#include <tuple>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <omp.h>
 
 #include <frost/search/postprocess.hpp>
 
@@ -87,7 +91,9 @@ TEST_CASE(
     raw[1].dm_idx = 100;
     CHECK_THROWS_WITH(plan.execute(view(raw), 110, 110, false, 100),
                       "Pending candidate capacity exceeded; increase "
-                      "max_pending_candidates or reduce candidate production");
+                      "max_pending_candidates or reduce candidate production "
+                      "(for a bright periodic source, a longer nsamps_gulp or "
+                      "cluster_mode seeded)");
     CHECK(plan.memory_usage() == reserved);
     frost::search::CandidatePostprocessPlan bounded(cfg, {8, 0.001, 1.0});
     raw.resize(1);
@@ -202,7 +208,9 @@ TEST_CASE(
     const std::vector<dmt::RawCandidate> raw{first, second};
     CHECK_THROWS_WITH(plan.execute(view(raw), 110, 110, false, 100),
                       "Pending candidate capacity exceeded; increase "
-                      "max_pending_candidates or reduce candidate production");
+                      "max_pending_candidates or reduce candidate production "
+                      "(for a bright periodic source, a longer nsamps_gulp or "
+                      "cluster_mode seeded)");
 }
 
 TEST_CASE("postprocessor rejects nonfinite or degenerate observing geometry",
@@ -285,4 +293,267 @@ TEST_CASE("postprocessor releases groups at the engine candidate frontier",
     REQUIRE(released.candidates.size() == 1);
     CHECK(released.candidates[0].samp_idx == 100);
     CHECK(released.pending_candidates == 0);
+}
+
+TEST_CASE("sub-band dedup merges a narrow row with a wide row of a later call",
+          "[postprocess][streaming][subband]") {
+    // A narrow band is timed at its own bottom edge, so the wide band
+    // reports the same pulse later by the delay between the edges
+    // (about 203 samples here) and often in the next call.
+    frost::config::SearchConfig cfg;
+    cfg.boxcar_max     = 16;
+    cfg.cand_sep_time  = 1;
+    cfg.subband_levels = 1;
+    frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, 1.0, 1000.0});
+    auto narrow          = peak();
+    narrow.peak_sample   = 1000;
+    narrow.begin_sample  = 999;
+    narrow.end_sample    = 1001;
+    narrow.dm            = 100.0F;
+    narrow.chan_begin    = 4;
+    narrow.chan_end      = 8;
+    narrow.f_low_mhz     = 1400.0F;
+    narrow.f_high_mhz    = 1600.0F;
+    narrow.subband_level = 1;
+    narrow.subband_idx   = 1;
+    auto wide            = narrow;
+    wide.peak_sample     = 1203;
+    wide.begin_sample    = 1202;
+    wide.end_sample      = 1204;
+    wide.chan_begin      = 0;
+    wide.f_low_mhz       = 1000.0F;
+    wide.subband_level   = 0;
+    wide.subband_idx     = 0;
+    // Pass 1 has finished with the narrow row, but the wide row of the
+    // same pulse can still come.
+    auto first = plan.execute(view({narrow}), 1100, 1100, false, 1100);
+    CHECK(first.candidates.empty());
+    CHECK(first.pending_candidates == 1);
+    auto second = plan.execute(view({wide}), 5000, 3900, false, 5000);
+    REQUIRE(second.candidates.size() == 1);
+    CHECK(second.candidates[0].samp_idx == 1203);
+    CHECK(second.candidates[0].chan_begin == 0);
+    CHECK(second.candidates[0].members == 2);
+    CHECK(second.pending_candidates == 0);
+}
+
+TEST_CASE("sub-band dedup releases a narrow row no wider row can join",
+          "[postprocess][streaming][subband]") {
+    frost::config::SearchConfig cfg;
+    cfg.boxcar_max     = 16;
+    cfg.cand_sep_time  = 1;
+    cfg.subband_levels = 1;
+    frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, 1.0, 1000.0});
+    auto narrow          = peak();
+    narrow.dm            = 100.0F;
+    narrow.chan_begin    = 4;
+    narrow.chan_end      = 8;
+    narrow.f_low_mhz     = 1400.0F;
+    narrow.f_high_mhz    = 1600.0F;
+    narrow.subband_level = 1;
+    narrow.subband_idx   = 1;
+    // The frontier is past the delay to the bottom edge plus the window.
+    const auto released = plan.execute(view({narrow}), 2000, 2000, false, 2000);
+    REQUIRE(released.candidates.size() == 1);
+    CHECK(released.pending_candidates == 0);
+    CHECK_THROWS(frost::search::CandidatePostprocessPlan(cfg, {8, 0.001, 1.0}));
+}
+
+TEST_CASE("the post-processing estimate covers what the plan reserves",
+          "[postprocess][memory]") {
+    frost::config::SearchConfig cfg;
+    cfg.max_candidates = 100'000;
+    for (const frost::SizeType levels : {0, 4}) {
+        cfg.subband_levels = levels;
+        const frost::search::CandidatePostprocessPlan plan(
+            cfg, {8, 0.001, 1.0, 1000.0});
+        CHECK(plan.memory_usage() <=
+              frost::search::CandidatePostprocessPlan::estimate_memory(cfg));
+    }
+}
+
+namespace {
+// Raw detections of a dispersed pulse train with DM wings on one band
+// (1076-1690 MHz, 455.625 us; 0.214 pc cm^-3 per sample of band delay),
+// in the order an engine could report them, plus scattered noise.
+std::vector<dmt::RawCandidate> raw_train() {
+    constexpr double kStep = 0.2139;
+    std::vector<dmt::RawCandidate> out;
+    unsigned state  = 777U;
+    const auto next = [&state](unsigned mod) {
+        state = (state * 1664525U) + 1013904223U;
+        return (state >> 8U) % mod;
+    };
+    const auto add = [&](frost::SizeType t, float dm, float snr,
+                         frost::SizeType width) {
+        auto r         = peak();
+        r.peak_sample  = t;
+        r.begin_sample = t - std::min<frost::SizeType>(t, width / 2);
+        r.end_sample   = t + width / 2;
+        r.dm           = dm;
+        r.dm_idx       = static_cast<std::uint32_t>(dm / 0.67F);
+        r.snr          = snr;
+        r.width        = width;
+        r.filter_idx   = static_cast<std::uint32_t>(std::countr_zero(width));
+        r.chan_begin   = 0;
+        r.chan_end     = 8;
+        r.f_low_mhz    = 1076.0F;
+        r.f_high_mhz   = 1690.0F;
+        out.push_back(r);
+    };
+    for (frost::SizeType k = 0; k < 12; ++k) {
+        const frost::SizeType t0 = 3000 + (k * 1000);
+        const float bright       = 200.0F + static_cast<float>(next(150));
+        add(t0, 478.5F, bright, 32);
+        for (int j = 0; j < 40; ++j) {
+            const double d     = static_cast<double>(next(400)) - 200.0;
+            const double sweep = d / kStep;
+            const double frac  = static_cast<double>(next(100)) / 100.0;
+            const auto snr     = static_cast<float>(
+                static_cast<double>(bright) *
+                std::sqrt(32.0 / (32.0 + std::abs(sweep))) *
+                (0.5 + (static_cast<double>(next(100)) / 100.0)));
+            add(static_cast<frost::SizeType>(static_cast<double>(t0) +
+                                             (frac * sweep)),
+                static_cast<float>(478.5 + d), std::max(snr, 6.1F),
+                frost::SizeType{1} << (4 + next(4)));
+        }
+    }
+    for (int j = 0; j < 200; ++j) {
+        add(500 + next(14000), static_cast<float>(next(1000)),
+            6.0F + static_cast<float>(next(60)) / 10.0F,
+            frost::SizeType{1} << next(8));
+    }
+    return out;
+}
+} // namespace
+
+TEST_CASE("seeded clustering gives the same rows in any call split",
+          "[postprocess][streaming][robust]") {
+    // Calls end at engine frontiers; a detection is reported in the first
+    // call whose frontier passed its excursion's start.
+    const auto raw = raw_train();
+    frost::config::SearchConfig cfg;
+    cfg.boxcar_max     = 128;
+    cfg.cluster_mode   = frost::search::ClusterMode::kSeeded;
+    cfg.max_candidates = 1U << 16U;
+    const frost::search::CandidatePostprocessLayout layout{8, 455.625e-6, 1.0};
+    const auto run = [&](const std::vector<frost::SizeType>& frontiers) {
+        frost::search::CandidatePostprocessPlan plan(cfg, layout);
+        std::vector<std::uint8_t> sent(raw.size(), 0);
+        std::vector<frost::search::Giant> rows;
+        for (const auto f : frontiers) {
+            std::vector<dmt::RawCandidate> call;
+            for (std::size_t i = 0; i < raw.size(); ++i) {
+                if (sent[i] == 0 && raw[i].begin_sample < f) {
+                    call.push_back(raw[i]);
+                    sent[i] = 1;
+                }
+            }
+            const bool final = f == frontiers.back();
+            const auto r     = plan.execute(view(call), 20'000, 0, final, f);
+            rows.insert(rows.end(), r.candidates.begin(), r.candidates.end());
+        }
+        std::ranges::sort(rows, [](const auto& a, const auto& b) {
+            return std::tie(a.samp_idx, a.dm_idx, a.filter_idx) <
+                   std::tie(b.samp_idx, b.dm_idx, b.filter_idx);
+        });
+        return rows;
+    };
+    const auto one = run({20'000});
+    REQUIRE(one.size() >= 12);
+    for (const auto& split :
+         {std::vector<frost::SizeType>{4000, 8000, 12000, 20'000},
+          std::vector<frost::SizeType>{2500, 3100, 5200, 9000, 9100, 20'000},
+          std::vector<frost::SizeType>{7777, 20'000}}) {
+        const auto rows = run(split);
+        REQUIRE(rows.size() == one.size());
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            CHECK(rows[i].samp_idx == one[i].samp_idx);
+            CHECK(rows[i].dm_idx == one[i].dm_idx);
+            CHECK(rows[i].members == one[i].members);
+            CHECK(rows[i].snr == one[i].snr);
+        }
+    }
+}
+
+TEST_CASE("parallel per-plane clustering matches single-threaded output",
+          "[postprocess][streaming]") {
+    const auto base = raw_train();
+    std::vector<dmt::RawCandidate> multi_plane;
+    const std::vector<std::tuple<std::uint8_t, std::uint32_t, std::uint32_t,
+                                 std::uint32_t, float, float>>
+        planes = {
+            {0, 0, 0, 16, 1000.0F, 1400.0F}, {1, 0, 0, 8, 1000.0F, 1200.0F},
+            {1, 1, 8, 16, 1200.0F, 1400.0F}, {1, 2, 4, 12, 1100.0F, 1300.0F},
+            {2, 0, 0, 4, 1000.0F, 1100.0F},  {2, 1, 4, 8, 1100.0F, 1200.0F},
+    };
+    for (const auto& [lvl, idx, cb, ce, flo, fhi] : planes) {
+        for (auto c : base) {
+            c.subband_level = lvl;
+            c.subband_idx   = idx;
+            c.chan_begin    = cb;
+            c.chan_end      = ce;
+            c.f_low_mhz     = flo;
+            c.f_high_mhz    = fhi;
+            multi_plane.push_back(c);
+        }
+    }
+    const frost::search::CandidatePostprocessLayout layout{16, 455.625e-6, 25.0,
+                                                           1000.0};
+    for (const auto mode : {frost::search::ClusterMode::kChain,
+                            frost::search::ClusterMode::kSeeded}) {
+        frost::config::SearchConfig cfg;
+        cfg.boxcar_max     = 128;
+        cfg.subband_levels = 2;
+        cfg.cluster_mode   = mode;
+        cfg.subband_dedup  = mode == frost::search::ClusterMode::kSeeded
+                                 ? frost::search::SubbandDedupMode::kSeeded
+                                 : frost::search::SubbandDedupMode::kTransitive;
+        cfg.max_candidates = 1U << 16U;
+
+        const auto run_with = [&](int threads) {
+            const int saved = omp_get_max_threads();
+            omp_set_num_threads(threads);
+            std::vector<frost::search::Giant> rows;
+            try {
+                frost::search::CandidatePostprocessPlan plan(cfg, layout);
+                std::vector<std::uint8_t> sent(multi_plane.size(), 0);
+                for (const frost::SizeType f : {4000U, 8000U, 12000U, 20000U}) {
+                    std::vector<dmt::RawCandidate> call;
+                    for (std::size_t i = 0; i < multi_plane.size(); ++i) {
+                        if (sent[i] == 0 && multi_plane[i].begin_sample < f) {
+                            call.push_back(multi_plane[i]);
+                            sent[i] = 1;
+                        }
+                    }
+                    const auto r =
+                        plan.execute(view(call), 20000, 0, f == 20000U, f);
+                    rows.insert(rows.end(), r.candidates.begin(),
+                                r.candidates.end());
+                }
+            } catch (...) {
+                omp_set_num_threads(saved);
+                throw;
+            }
+            omp_set_num_threads(saved);
+            return rows;
+        };
+
+        const auto single   = run_with(1);
+        const auto parallel = run_with(2);
+        REQUIRE_FALSE(single.empty());
+        REQUIRE(parallel.size() == single.size());
+        for (std::size_t i = 0; i < single.size(); ++i) {
+            CHECK(parallel[i].snr == single[i].snr);
+            CHECK(parallel[i].samp_idx == single[i].samp_idx);
+            CHECK(parallel[i].dm_idx == single[i].dm_idx);
+            CHECK(parallel[i].filter_idx == single[i].filter_idx);
+            CHECK(parallel[i].members == single[i].members);
+            CHECK(parallel[i].chan_begin == single[i].chan_begin);
+            CHECK(parallel[i].chan_end == single[i].chan_end);
+            CHECK(parallel[i].best_snr() == single[i].best_snr());
+            CHECK(parallel[i].n_extents == single[i].n_extents);
+        }
+    }
 }

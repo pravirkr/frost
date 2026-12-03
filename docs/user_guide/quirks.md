@@ -33,7 +33,7 @@ automatically; `--zap-freqs` is unaffected.
 
 ## More sub-bands, more false positives
 
-`--subband-levels 2` searches 11 planes at one threshold, so pure noise
+`--subband-levels 2` searches 11 planes (4 searches 57) at one threshold, so pure noise
 crosses it more often than in a full-band search. Expect more weak
 candidates, and raise `--detect-thresh` if they are a problem.
 
@@ -46,6 +46,27 @@ drops the rest, whatever their S/N. Use it as a guard against RFI storms.
 
 `time` counts from the start of the input. Use `--provenance`; `run.toml`
 records the start time.
+
+## A bright pulsar can hide pulses, its own and others
+
+`--max-cands-per-dm` keeps the brightest detections of each DM trial per
+gulp, and clustering joins detections that touch in time and DM. A pulsar
+hundreds of sigma bright fills every DM trial with its own detections and
+links successive pulses into one cluster: on CryoPAF data 26-50% of such a
+pulsar's pulses are written, and a burst in the same gulp can be crowded
+out. A shorter gulp or a larger `--max-cands-per-dm` keeps more pulses, at a
+large cost in clustering time: with `--max-cands-per-dm 128` such a search
+can fall below real time. With `--subband-levels` and the default (shortest)
+gulp, such a source can also overflow the pending candidates and stop the
+run; set `--nsamps-gulp`. For such fields, see
+[Bright periodic sources](candidates.md#bright-periodic-sources).
+
+## `snr` is the widest band's, not the brightest
+
+With `--subband-levels`, column 1 (`snr`) and the other first 13 columns
+are the widest band's detection; the strongest is in `snr_best` and
+`dm_best`. Sort and threshold on those (see
+[The `.cand` format](candidates.md#the-cand-format)).
 
 ## NaN or infinity stops the run
 

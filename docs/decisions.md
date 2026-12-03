@@ -8,8 +8,10 @@ deliberate decision recorded here in the same change.
 - dmt's `FDMTBoxcar` does streaming FDMT (Zackay & Ofek 2017), analytical
   matched filtering and peak finding. Candidates keep dmt's absolute sample
   indices.
-- `--subband-levels 0|1|2` searches 1, 4 or 11 planes: the full band, then
-  the halves and quarters with staggered bands across their boundaries.
+- `--subband-levels d` searches every depth up to `d`, each halving the
+  bands of the one before, with staggered bands across their boundaries
+  (1, 4, 11, 26, 57 planes for d = 0..4). Any depth dmt's plan allows is
+  accepted (one short of the FDMT tree's depth).
   Non-power-of-two channel counts split top-down into balanced halves.
 - One user-provided `--detect-thresh` applies to every plane at every depth.
 - Peaks are reduced per excursion per width (`per_width`) by default.
@@ -21,8 +23,43 @@ deliberate decision recorded here in the same change.
   channels are zero.
 - Channel masks change the noise model inside dmt, per gulp and per row.
   There is no global rescaling of active channels.
+- `--waterfall-nbits 8` hands FDMTBoxcar the calibrated waterfall as
+  8-bit codes `128 + 8 z`, rounded half up and clipped to [0, 255]; dmt
+  reads them as packed input with `input_mean` 128 and `noise_sigma`
+  `sqrt(64 + 1/12)` (the rounding's variance in quadrature). Masked
+  channels and padding sit at 128, the code dmt gives channels a per-call
+  mask kills. Eight codes per sigma is a power of two (the product is
+  exact, so the code never depends on FMA contraction), costs 0.04-0.1% of
+  an injected pulse's S/N (rounding: 1/12 code^2 is 0.13% of the variance),
+  and clips a cell only beyond 16 sigma, far above the narrow-band
+  excision threshold; 4 codes per sigma cost 0.25%, 16 clip at 8 sigma
+  (calibration study "8-bit waterfall codes cost injected pulses little
+  S/N"). On real data each detection's S/N moves by the rounding noise
+  alone, about 0.036 sigma rms with no bias (Parkes UWL depth 4: 0.034
+  rms, mean -0.002), so rows near the threshold differ between the two.
+  The default stays float32; 8 bits is for small GPUs, where the waterfall
+  is frost's largest device buffer. The device cleans each block into codes
+  in time chunks (at least 16384 samples, four time-fill radii) with a
+  halo of the fill radius, rather than keeping a float block beside the
+  codes: on Parkes UWL depth 4 this halves the smallest budget (5367 MiB
+  instead of 10308 for float).
 - Unfinished candidates are held until dmt's candidate frontier minus
   `(cand_sep_time + 1) * boxcar_max`. End of input calls `drain()`.
+- FDMTBoxcar does no preprocessing: it takes a block and returns
+  candidates, and its S/N assumes white input. Making the input white is
+  frost's job, before FDMT.
+- The time baseline is frost's per-channel calibration in
+  `baseline_length` windows (2 s). Removing a linear baseline from every
+  channel equals removing it from every dedispersed series (Heimdall's
+  2 s baseline), and it is unaffected by a pulse, which is weak in any one
+  channel. There is no separate detrending stage: on Parkes UWL, extra
+  per-channel baselines of 0.5–4 s left the dedispersed noise unchanged
+  once polynomial zero-DM was on (the remaining excess is shared across
+  channels).
+- Noise shared across channels at millisecond timescales is removed with
+  zero-DM filtering. On wide bands, `--rfi-zero-dm poly` (a per-sample
+  polynomial across the band) is the mode for it; zdot fits one spectral
+  shape per block and leaves fluctuations whose shape changes with time.
 
 ## RFI and calibration
 
@@ -43,6 +80,10 @@ deliberate decision recorded here in the same change.
   order, `#` comments allowed, any other token or a channel-count mismatch
   is an error. They merge into `zap_chans` and are mirrored under `--fswap`.
 - Non-finite input is rejected, never repaired.
+- Search-mode PSRFITS is decoded to Stokes I and requantised to 8 bits by
+  default, for real-time and offline searches alike: it keeps a quarter of
+  the float32 input memory and I/O, worth the few percent of S/N the second
+  quantisation costs. `--psrfits-nbits 32` stays available.
 
 ## Candidates
 
@@ -57,8 +98,43 @@ deliberate decision recorded here in the same change.
 - Sub-band association is transitive by default (`--subband-dedup
   seeded` is selectable). The written row keeps the widest band's
   coordinates and appends the strongest member's.
+- Bright periodic sources do not change the defaults (chain clustering,
+  transitive association, `per_width` peaks). `--cluster-mode seeded`
+  stays an opt-in for such fields, best with `--peak-mode across_widths`;
+  it is not the default because it splits a bright burst into several
+  rows. `across_widths` is not recommended with chain clustering, which
+  can then join a burst to a pulsar's wing cluster.
+- The sub-band dedup DM window (`cand_sep_dm_smear` x widest boxcar x
+  narrow-band DM step) stays. Wing rows of bright pulsars are accepted
+  and left to known-source filtering downstream; a narrower window would
+  risk splitting band-limited bursts.
+- `.cand` columns 1-13 stay the widest band's: its S/N is the one with
+  the fewest trials. Rank and threshold on `snr_best` and `dm_best`; the
+  format does not change.
+- A full pending store stays an error. Its message names the remedies
+  for bright periodic sources (a longer gulp or seeded clustering); the
+  default sub-band gulp stays the shortest the dispersion delay allows.
+- The last, short gulp stays zero-padded and ended with dmt's `drain()`;
+  `drain(tail, n_tail)` is not adopted unless an end-of-input defect
+  shows up.
+- Sub-band rows are deduplicated across gulps: a row is held, with its
+  dedup group, until the engine frontier passes its time plus the delay
+  from its band's bottom edge to the searched band's at the largest DM the
+  dedup gate accepts. Narrow-band candidates are written up to one
+  dispersion delay late; one pulse is never split into rows by a gulp
+  boundary.
+- A sub-band search sizes `max_candidates` to the per-trial stores of
+  every DM row each plane searches (from the plan) under `keep_brightest`, and with the default gulp starts at the
+  shortest gulp the dispersion delay allows: device memory grows with the
+  plane count, and a longer gulp gains little speed there.
 - `.cand` files have 23 tab-separated columns; the first nine follow the
   common single-pulse layout.
+
+## Dependencies
+
+- dmt and psrio are taken as they are. frost asks them only for bug fixes
+  and API extensions; their speed, numerics and other behaviour are
+  accepted, and frost adapts to them or mitigates in its own code.
 
 ## Packaging
 
@@ -87,6 +163,28 @@ deliberate decision recorded here in the same change.
 
 - One helper derives the frequency axis for both dedispersion and band
   extents.
-- On GPU runs, `FDMTBoxcar` and the default RFI path run on the device;
-  other RFI strategies run on the host and upload; candidate processing and
-  output stay on the host.
+- On GPU runs, each raw block read by psrio is uploaded once, and RFI
+  excision, normalization and the search all run on the device; the data
+  block never comes back to the host. Only reductions (per-sample series,
+  per-channel sums, counts) are downloaded, for decisions made by the same
+  host code as `RFICleaner`. Candidate processing and output stay on the
+  host. Every RFI strategy, on every input sample type, runs on the
+  device.
+- Execution takes three explicit parameters matching `dmt::Exec`:
+  `--device` (`cpu|cuda|hip`), `--nthreads` (default `1`), and
+  `--device-id` (default `0`). User input supersedes `OMP_NUM_THREADS`. On
+  `cuda` and `hip`, `nthreads` is ignored and fixed to `1` (values above `1`
+  are clamped and logged) so GPU cluster jobs need only one CPU core; on
+  `cpu`, `device_id` is ignored and OpenMP loops use `nthreads`.
+- Several beams of one observation run in one process as one `Pipeline`
+  per beam (`MultiBeamPipeline`, `--beam-files`): one device, the memory
+  pool split evenly, one gulp length. On a GPU backend (or CPU with
+  `nthreads == 1`), beams run sequentially in turn on a single host thread
+  so GPU jobs stay on one CPU core; on multi-core CPU runs, `nthreads` is
+  split across beams without exceeding it. Each beam's candidates equal
+  those of a run of its own; no state is shared between beams' engines
+  (dmt has no shared plan).
+- Device RFI parity with `RFICleaner::execute_normalized` (the CPU
+  pipeline's path, which cleans in float): identical channel masks, time
+  flags and counts, normalized output within `kFloatFillAbsTol`, and the
+  same real-data candidates within 1% S/N.

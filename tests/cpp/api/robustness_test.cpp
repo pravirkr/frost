@@ -273,6 +273,24 @@ TEST_CASE("cand_sep_dm_smear loads from TOML", "[config][robust]") {
               .search.cand_sep_dm_smear == 1.5F);
 }
 
+TEST_CASE("cluster_mode loads from TOML and needs the seeded sub-band dedup",
+          "[config][robust]") {
+    using frost::search::ClusterMode;
+    CHECK(load_toml("").search.cluster_mode == ClusterMode::kChain);
+    const auto seeded = load_toml("[search]\ncluster_mode = \"seeded\"\n");
+    CHECK(seeded.search.cluster_mode == ClusterMode::kSeeded);
+    CHECK(
+        load_toml("[search]\ncluster_mode = \"chain\"\n").search.cluster_mode ==
+        ClusterMode::kChain);
+    CHECK_THROWS(load_toml("[search]\ncluster_mode = \"sweep\"\n"));
+    // Transitive sub-band dedup would re-join the events seeded keeps apart.
+    auto cfg                  = seeded;
+    cfg.search.subband_levels = 1;
+    CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
+    cfg.search.subband_dedup = frost::search::SubbandDedupMode::kSeeded;
+    CHECK_NOTHROW(cfg.validate());
+}
+
 TEST_CASE("subband_dedup loads from TOML", "[config][robust]") {
     using frost::search::SubbandDedupMode;
     CHECK(load_toml("").search.subband_dedup == SubbandDedupMode::kTransitive);

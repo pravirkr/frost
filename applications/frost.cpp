@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <CLI/CLI.hpp>
 #include <dmt/common/backend.hpp>
 #include <fmt/core.h>
+#include <fmt/ranges.h>
 #include <spdlog/spdlog.h>
 
 #include <frost/common/version.hpp>
@@ -19,6 +21,7 @@
 #include <frost/pipeline/benchmark.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/memory.hpp>
+#include <frost/pipeline/multibeam.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/pipeline/profile.hpp>
 #include <frost/prepare/rfi.hpp>
@@ -54,6 +57,137 @@ std::string version_text() {
                        info.version, info.revision, info.dmt_revision,
                        info.psrio_revision, info.compiler, info.build_type, gpu,
                        arch);
+}
+
+// Merges a sigproc kill file into zap_chans (stored-order channels; --fswap
+// reverses the delivered order that zap_chans index), so provenance records
+// the effective channels.
+void apply_kill_file(frost::config::PipelineConfig& cfg,
+                     const std::string& kill_file,
+                     frost::SizeType nchans) {
+    if (kill_file.empty())
+        return;
+    const auto killed = frost::prepare::rfi::read_kill_file(kill_file, nchans);
+    frost::SizeType count = 0;
+    for (const auto& range : killed) {
+        count += range.end - range.start + 1;
+        cfg.rfi.zap_chans.push_back(
+            cfg.input.fswap
+                ? frost::prepare::rfi::ChannelRange{nchans - 1 - range.end,
+                                                    nchans - 1 - range.start}
+                : range);
+    }
+    spdlog::info("Kill file {}: {} of {} channels killed", kill_file, count,
+                 nchans);
+}
+
+// What a beam reads, for messages: its files or its PSRDADA key.
+std::string input_label(const frost::config::InputConfig& input) {
+    return input.files.empty()
+               ? "PSRDADA key " + input.dada_key
+               : fmt::format("{}", fmt::join(input.files, ", "));
+}
+
+// Several beams of one observation in one process (--beam-files,
+// --beam-dada-keys): one Pipeline per beam, each in <output-dir>/beam<k>.
+int run_multibeam(frost::config::PipelineConfig cfg,
+                  const std::vector<frost::config::InputConfig>& inputs,
+                  const std::string& kill_file,
+                  bool gulp_is_default,
+                  const std::vector<std::string>& command_line) {
+    std::vector<psrio::BlockSource> sources;
+    sources.reserve(inputs.size());
+    for (const auto& input : inputs)
+        sources.push_back(frost::pipeline::open_input(input));
+    std::vector<psrio::BlockSource*> ptrs;
+    for (auto& source : sources)
+        ptrs.push_back(&source);
+    apply_kill_file(cfg, kill_file,
+                    static_cast<frost::SizeType>(sources.front().nchans()));
+    (void)frost::pipeline::resolve_search_capacity(cfg, sources.front());
+    auto plan = frost::pipeline::plan_multibeam(cfg, ptrs, gulp_is_default);
+    for (std::size_t k = 0; k < plan.configs.size(); ++k)
+        plan.configs[k].input = inputs[k];
+    const auto mib = [](frost::SizeType bytes) {
+        return static_cast<double>(bytes) / 1048576.0;
+    };
+    spdlog::info("{} beams: memory {:.0f} MiB split into {:.0f} MiB per beam; "
+                 "nsamps_gulp {}",
+                 plan.configs.size(), mib(plan.pool_bytes),
+                 mib(plan.share_bytes), plan.configs.front().nsamps_gulp);
+    for (std::size_t k = 0; k < plan.checks.size(); ++k) {
+        const auto& check = plan.checks[k];
+        spdlog::info("Beam {}: estimated {} memory {:.1f} MiB{}{}", k + 1,
+                     check.device_memory ? "device" : "host",
+                     mib(check.estimate.total_bytes),
+                     check.search_path.empty()
+                         ? std::string()
+                         : fmt::format(", FDMTBoxcar {} path, chunk {}",
+                                       check.search_path, check.search_chunk),
+                     check.host_exceeded ? " (host memory over 90%)" : "");
+    }
+    std::vector<frost::output::RunProvenancePlan> provenance;
+    if (cfg.output.provenance) {
+        provenance.reserve(plan.configs.size());
+        for (std::size_t k = 0; k < plan.configs.size(); ++k) {
+            // Record the threads this beam runs with, not the run's total.
+            auto recorded            = plan.configs[k];
+            recorded.dedisp.nthreads = plan.beam_threads;
+            provenance.emplace_back(
+                std::filesystem::path(plan.configs[k].output.output_dir) /
+                    "run.toml",
+                recorded, sources[k], command_line, &plan.checks[k]);
+            provenance.back().execute("started", {});
+        }
+    }
+    try {
+        frost::pipeline::MultiBeamPipeline pipeline(plan.configs, ptrs);
+        frost::SizeType total_read = 0;
+        while (const auto nsamps_read = pipeline.execute())
+            total_read += nsamps_read;
+        if (total_read == 0)
+            throw std::runtime_error("input contained no complete samples");
+        for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
+            fmt::print("frost: beam {}: searched {} samples from {}\n", k + 1,
+                       pipeline.beam(k).nsamps_processed(),
+                       input_label(inputs[k]));
+        }
+        auto cycles = std::vector<double>(pipeline.cycle_seconds().begin(),
+                                          pipeline.cycle_seconds().end());
+        const double gulp_s =
+            static_cast<double>(plan.configs.front().nsamps_gulp) *
+            sources.front().tsamp();
+        if (!cycles.empty()) {
+            const double first = cycles.front();
+            std::vector<double> rest(cycles.begin() + 1, cycles.end());
+            std::sort(rest.begin(), rest.end());
+            fmt::print("frost: {} gulp cycles of {:.2f} s for {} beams: first "
+                       "{:.3f} s; after it median {:.3f} s, max {:.3f} s\n",
+                       cycles.size(), gulp_s, pipeline.nbeams(), first,
+                       rest.empty() ? 0.0 : rest[rest.size() / 2],
+                       rest.empty() ? 0.0 : rest.back());
+        }
+        for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
+            if (!provenance.empty())
+                provenance[k].execute("complete", pipeline.beam(k).profile());
+            if (cfg.profile) {
+                fmt::print("beam {}:\n{}", k + 1,
+                           frost::pipeline::format_run_profile(
+                               pipeline.beam(k).profile()));
+            }
+        }
+    } catch (const std::exception& e) {
+        for (auto& p : provenance) {
+            try {
+                p.execute("failed", {}, e.what());
+            } catch (const std::exception& metadata_error) {
+                spdlog::warn("Failed to update run provenance: {}",
+                             metadata_error.what());
+            }
+        }
+        throw;
+    }
+    return 0;
 }
 
 } // namespace
@@ -93,15 +227,43 @@ int main(int argc, char** argv) {
     app.add_option("--config", config_path,
                    "Path to a TOML pipeline config file");
     auto* file_opt =
-        app.add_option("--file", cfg.input.sigproc_file,
-                       "Sigproc (.fil) or Breakthrough Listen HDF5 (.h5/.hdf5) "
-                       "filterbank");
+        app.add_option("--file", cfg.input.files,
+                       "Input file; repeat, or list several, for contiguous "
+                       "files in time order: sigproc (.fil), search-mode "
+                       "PSRFITS (.sf/.fits) or one Breakthrough Listen HDF5 "
+                       "(.h5/.hdf5) filterbank")
+            ->expected(1, -1);
+    app.add_option("--psrfits-nbits", cfg.input.psrfits_nbits,
+                   "Bits searched from PSRFITS: 8 requantises the calibrated "
+                   "Stokes I (default), 32 keeps float32")
+        ->check(CLI::IsMember({8, 32}));
+    app.add_option("--psrfits-rescale-clip", cfg.input.psrfits_rescale_clip,
+                   "Sigma clip of the 8-bit PSRFITS rescale statistics; 0 "
+                   "uses the plain mean and variance (default)");
     app.add_option("--input-beam", cfg.input.beam,
                    "0-based beam index in a multi-beam HDF5 filterbank "
                    "(default 0). Ignored for sigproc and PSRDADA");
+    std::vector<std::vector<std::string>> beam_files;
+    auto* beam_files_opt =
+        app.add_option("--beam-files", beam_files,
+                       "One beam's input file(s); repeat once per beam to "
+                       "search several beams of one observation in one "
+                       "process (output in <output-dir>/beam<k>)")
+            ->expected(1, -1)
+            ->excludes(file_opt);
     auto* dada_opt =
         app.add_option("-k,--dada-key", cfg.input.dada_key,
                        "PSRDADA ring-buffer key (hex, optional 0x prefix)");
+    std::vector<std::string> beam_dada_keys;
+    auto* beam_dada_opt =
+        app.add_option("--beam-dada-keys", beam_dada_keys,
+                       "PSRDADA keys, one per beam, to search several beams "
+                       "of one observation in one process (output in "
+                       "<output-dir>/beam<k>)")
+            ->expected(1, -1)
+            ->excludes(file_opt)
+            ->excludes(beam_files_opt)
+            ->excludes(dada_opt);
     bool benchmark = false;
     app.add_flag("--benchmark", benchmark,
                  "Run the frozen synthetic benchmark and print its profile");
@@ -168,8 +330,10 @@ int main(int argc, char** argv) {
     app.add_option("--rfi-seed", rfi.seed, "Seed for random RFI replacement");
     std::string zero_dm_str = frost::config::to_string(rfi.zero_dm);
     app.add_option("--rfi-zero-dm", zero_dm_str,
-                   "Zero-DM filter (off|subtract|zdot)")
-        ->check(CLI::IsMember({"off", "subtract", "zdot"}));
+                   "Zero-DM filter (off|subtract|zdot|poly)")
+        ->check(CLI::IsMember({"off", "subtract", "zdot", "poly"}));
+    app.add_option("--rfi-zero-dm-degree", rfi.zero_dm_degree,
+                   "Polynomial degree in frequency of --rfi-zero-dm poly");
     app.add_flag("--rfi-equalize,!--no-rfi-equalize", rfi.equalize,
                  "Rewrite every channel to a common level and rms");
     app.add_flag("--rfi-dropout,!--no-rfi-dropout", rfi.dropout.enabled,
@@ -192,14 +356,33 @@ int main(int argc, char** argv) {
     app.add_option("--device,--dedisp-backend", device_name,
                    "Execution backend (cpu|cuda|hip). --dedisp-backend "
                    "is an alias of --device");
+    app.add_option("--nthreads", cfg.dedisp.nthreads,
+                   "OpenMP threads on CPU (default 1; overrides "
+                   "OMP_NUM_THREADS; ignored and fixed to 1 on cuda/hip)");
     app.add_option("--device-id", cfg.dedisp.device_id,
-                   "GPU ordinal passed to cuda or hip (default 0)");
+                   "GPU ordinal passed to cuda or hip (default 0; ignored "
+                   "on cpu)");
     app.add_option("--dm-min", cfg.dedisp.dm_min, "Minimum DM to search");
     app.add_option("--dm-max", cfg.dedisp.dm_max, "Maximum DM to search");
-    app.add_option("--dm-tol", cfg.dedisp.dm_tol,
-                   "Smear tolerance factor between DM trials");
+    auto* dm_tol_opt = app.add_option(
+        "--dm-tol", cfg.dedisp.dm_tol,
+        "Smear tolerance factor between DM trials (Levin spacing); used "
+        "only with --dm-max-snr-loss 0");
     app.add_option("--dm-pulse-width", cfg.dedisp.dm_pulse_width,
                    "Expected intrinsic pulse width (microseconds)");
+    app.add_option("--dm-max-snr-loss", cfg.dedisp.dm_max_snr_loss,
+                   "Space DM trials by dmt's S/N-loss rule: the largest "
+                   "fractional S/N loss between two trials, in (0, 1) "
+                   "(default 0.1). 0 spaces them by --dm-tol instead");
+    std::string coherent_dm;
+    auto* coherent_opt = app.add_option(
+        "--coherent-dm", coherent_dm,
+        "DM the channels were coherently dedispersed to, or 'auto' to read "
+        "it from the input (PSRFITS CHAN_DM, sigproc refdm). Default 0");
+    app.add_option("--subband-max-snr-loss", cfg.dedisp.subband_max_snr_loss,
+                   "Search only the sub-band DM trials needed at this "
+                   "fractional S/N loss, in (0, 1); 0 (default) searches "
+                   "every sub-band trial");
     int dm_nbits = frost::is_floating(cfg.dedisp.dm_dtype)
                        ? 32
                        : frost::bits_of(cfg.dedisp.dm_dtype);
@@ -225,6 +408,13 @@ int main(int argc, char** argv) {
                    "Candidate capacity per engine call");
     app.add_option("--max-cands-per-dm", cfg.search.max_cands_per_dm,
                    "Candidate capacity per plane and DM");
+    std::string overflow_policy =
+        frost::config::to_string(cfg.search.overflow_policy);
+    app.add_option("--overflow-policy", overflow_policy,
+                   "Detections kept when a capacity is reached: drop_new "
+                   "(the first ones) or keep_brightest (the brightest; needs "
+                   "--max-cands-per-dm <= 1024)")
+        ->check(CLI::IsMember({"drop_new", "keep_brightest"}));
     app.add_option("--detect-thresh", cfg.search.detect_thresh,
                    "Detection threshold (std. dev.)");
     app.add_option("--cand-sep-time", cfg.search.cand_sep_time,
@@ -244,36 +434,76 @@ int main(int argc, char** argv) {
         cfg.search.subband_dedup == frost::search::SubbandDedupMode::kSeeded
             ? "seeded"
             : "transitive";
-    app.add_option("--subband-dedup", subband_dedup_str,
-                   "How sub-band dedup groups matches: transitive (a nested "
-                   "row may join two wide rows, absorbing DM wings) or "
-                   "seeded (each row joins one group; no bridging)")
-        ->check(CLI::IsMember({"transitive", "seeded"}));
+    auto* subband_dedup_opt =
+        app.add_option(
+               "--subband-dedup", subband_dedup_str,
+               "How sub-band dedup groups matches: transitive (a nested "
+               "row may join two wide rows, absorbing DM wings) or "
+               "seeded (each row joins one group; no bridging)")
+            ->check(CLI::IsMember({"transitive", "seeded"}));
+    std::string cluster_mode_str =
+        cfg.search.cluster_mode == frost::search::ClusterMode::kSeeded
+            ? "seeded"
+            : "chain";
+    app.add_option("--cluster-mode", cluster_mode_str,
+                   "Clustering within each FDMT plane: chain (friends-of-"
+                   "friends) or seeded (the brightest detection takes those "
+                   "within the tolerances of it; no chaining, so the pulses "
+                   "of a bright periodic source stay apart; selects "
+                   "--subband-dedup seeded unless given)")
+        ->check(CLI::IsMember({"chain", "seeded"}));
     app.add_flag("--cluster,!--no-cluster", cfg.search.cluster,
                  "Cluster before writing: friends-of-friends within each "
                  "FDMT plane, then deduplicate nested sub-bands on the "
                  "DM curve. --no-cluster writes every detection");
     int subband_levels = static_cast<int>(cfg.search.subband_levels);
     app.add_option("--subband-levels", subband_levels,
-                   "FDMT sub-band search depth: 0 full band only, "
-                   "1 searches full band and 3 half bands, "
-                   "2 also searches 7 quarter bands (including overlaps)")
-        ->check(CLI::Range(0, 2));
+                   "FDMT sub-band search depth d: every depth k <= d, "
+                   "each with 2^k bands and 2^k - 1 staggered bands "
+                   "(1: 4 planes, 2: 11, 3: 26, 4: 57)")
+        ->check(CLI::Range(
+            0,
+            static_cast<int>(frost::config::SearchConfig::kMaxSubbandLevels)));
+    app.add_option("--waterfall-nbits", cfg.search.waterfall_nbits,
+                   "Bits per sample of the calibrated waterfall FDMT "
+                   "searches: 32 float (default), or 8 (128 + 8 codes per "
+                   "sigma, clipped): a quarter of the memory")
+        ->check(CLI::IsMember({8, 32}));
 
     CLI11_PARSE(app, argc, argv);
     // An input given on the command line replaces the other kind of input
     // a --config file may have set; naming both on the command line stays
     // an error below.
-    if (file_opt->count() > 0 && dada_opt->count() == 0) {
+    if (beam_files_opt->count() > 0) {
+        // Beam 1's input stands for the input in validation and logs; each
+        // beam opens its own.
+        cfg.input.files = beam_files.front();
+        if (dada_opt->count() == 0)
+            cfg.input.dada_key.clear();
+    } else if (beam_dada_opt->count() > 0) {
+        cfg.input.dada_key = beam_dada_keys.front();
+        cfg.input.files.clear();
+    } else if (file_opt->count() > 0 && dada_opt->count() == 0) {
         cfg.input.dada_key.clear();
     } else if (dada_opt->count() > 0 && file_opt->count() == 0) {
-        cfg.input.sigproc_file.clear();
+        cfg.input.files.clear();
     }
     if (verbose_count > 0) {
         cfg.verbosity = verbose_count;
     }
     cfg.search.subband_levels = static_cast<frost::SizeType>(subband_levels);
     cfg.search.peak_mode      = frost::config::peak_mode_from_string(peak_mode);
+    cfg.search.overflow_policy =
+        frost::config::overflow_policy_from_string(overflow_policy);
+    cfg.search.cluster_mode = cluster_mode_str == "seeded"
+                                  ? frost::search::ClusterMode::kSeeded
+                                  : frost::search::ClusterMode::kChain;
+    // Seeded clustering needs the seeded sub-band dedup (a transitive dedup
+    // re-joins the events it keeps apart): select it unless given.
+    if (cfg.search.cluster_mode == frost::search::ClusterMode::kSeeded &&
+        subband_dedup_opt->count() == 0) {
+        subband_dedup_str = "seeded";
+    }
     cfg.search.subband_dedup =
         subband_dedup_str == "seeded"
             ? frost::search::SubbandDedupMode::kSeeded
@@ -284,9 +514,38 @@ int main(int argc, char** argv) {
         fmt::print(stderr, "frost: error: {}\n", err.what());
         return 1;
     }
+    if (cfg.dedisp.nthreads < 1) {
+        fmt::print(stderr, "frost: error: --nthreads must be >= 1\n");
+        return 1;
+    }
     if (cfg.dedisp.device_id < 0) {
         fmt::print(stderr, "frost: error: --device-id must be >= 0\n");
         return 1;
+    }
+    if (coherent_opt->count() > 0) {
+        if (coherent_dm == "auto") {
+            cfg.dedisp.coherent_dm.reset();
+        } else {
+            try {
+                std::size_t used       = 0;
+                cfg.dedisp.coherent_dm = std::stof(coherent_dm, &used);
+                if (used != coherent_dm.size())
+                    throw std::invalid_argument(coherent_dm);
+            } catch (const std::exception&) {
+                fmt::print(stderr,
+                           "frost: error: --coherent-dm must be a number or "
+                           "'auto', not '{}'\n",
+                           coherent_dm);
+                return 1;
+            }
+        }
+    }
+    if (dm_tol_opt->count() > 0 && cfg.dedisp.dm_max_snr_loss != 0.0F) {
+        fmt::print(stderr,
+                   "frost: warning: --dm-tol has no effect while "
+                   "--dm-max-snr-loss is {} (dmt's grid); pass "
+                   "--dm-max-snr-loss 0 to space trials by --dm-tol\n",
+                   cfg.dedisp.dm_max_snr_loss);
     }
     cfg.dedisp.dm_dtype = frost::config::dm_dtype_from_nbits(dm_nbits);
     if (dm_nbits != 32) {
@@ -317,13 +576,14 @@ int main(int argc, char** argv) {
     rfi.fill    = frost::config::fill_mode_from_string(fill_str);
     rfi.zero_dm = frost::config::zero_dm_from_string(zero_dm_str);
 
-    const bool have_file = !cfg.input.sigproc_file.empty();
+    const bool have_file = !cfg.input.files.empty();
     const bool have_dada = !cfg.input.dada_key.empty();
     const int n_sources =
         (have_file ? 1 : 0) + (have_dada ? 1 : 0) + (benchmark ? 1 : 0);
     if (n_sources != 1) {
         fmt::print(stderr, "frost: error: pass exactly one of --file, "
-                           "--dada-key, or --benchmark\n");
+                           "--beam-files, --dada-key, --beam-dada-keys, or "
+                           "--benchmark\n");
         return 1;
     }
 
@@ -333,6 +593,14 @@ int main(int argc, char** argv) {
         command_line.emplace_back(argv[i]);
     try {
         set_log_level(cfg.verbosity);
+        if (cfg.dedisp.device != dmt::Backend::kCPU &&
+            cfg.dedisp.nthreads > 1) {
+            spdlog::warn("Backend {} ignores nthreads ({}); using 1 host "
+                         "thread",
+                         dmt::to_string(cfg.dedisp.device),
+                         cfg.dedisp.nthreads);
+            cfg.dedisp.nthreads = 1;
+        }
         if (benchmark) {
             fmt::print(stderr, "frost: running the frozen benchmark\n");
             const auto report = frost::pipeline::run_benchmark(cfg);
@@ -340,48 +608,85 @@ int main(int argc, char** argv) {
             return 0;
         }
         cfg.validate();
+        const bool gulp_is_default =
+            gulp_opt->count() == 0 &&
+            cfg.nsamps_gulp == frost::config::PipelineConfig{}.nsamps_gulp;
+        if (beam_files_opt->count() > 0 || beam_dada_opt->count() > 0) {
+            std::vector<frost::config::InputConfig> inputs;
+            for (const auto& files : beam_files) {
+                inputs.push_back(cfg.input);
+                inputs.back().files = files;
+                inputs.back().dada_key.clear();
+            }
+            for (const auto& key : beam_dada_keys) {
+                inputs.push_back(cfg.input);
+                inputs.back().files.clear();
+                inputs.back().dada_key = key;
+                (void)frost::config::parse_dada_key(key);
+            }
+            return run_multibeam(cfg, inputs, kill_file, gulp_is_default,
+                                 command_line);
+        }
 
         auto source = frost::pipeline::open_input(cfg.input);
-        if (!kill_file.empty()) {
-            // Stored-order channels; --fswap reverses the delivered order
-            // that zap_chans index. Merged into zap_chans, so provenance
-            // records the effective channels.
-            const auto nchans = static_cast<frost::SizeType>(source.nchans());
-            const auto killed =
-                frost::prepare::rfi::read_kill_file(kill_file, nchans);
-            frost::SizeType count = 0;
-            for (const auto& range : killed) {
-                count += range.end - range.start + 1;
-                cfg.rfi.zap_chans.push_back(
-                    cfg.input.fswap
-                        ? frost::prepare::rfi::ChannelRange{nchans - 1 -
-                                                                range.end,
-                                                            nchans - 1 -
-                                                                range.start}
-                        : range);
+        apply_kill_file(cfg, kill_file,
+                        static_cast<frost::SizeType>(source.nchans()));
+        {
+            const auto requested = cfg.search.max_candidates;
+            const auto capacity =
+                frost::pipeline::resolve_search_capacity(cfg, source);
+            if (capacity != requested) {
+                spdlog::info(
+                    "Sub-band search: global candidate capacity {} (the DM "
+                    "rows of {} planes x {} per DM), so no plane's brightest "
+                    "detections are dropped globally",
+                    capacity,
+                    frost::pipeline::subband_plane_count(
+                        cfg.search.subband_levels),
+                    cfg.search.max_cands_per_dm);
             }
-            spdlog::info("Kill file {}: {} of {} channels killed", kill_file,
-                         count, nchans);
         }
         frost::pipeline::MemoryCheck memory;
         {
             // The default gulp (262144 samples) needs tens of GB at
             // wideband channel counts: fit it to the machine, or refuse
             // clearly, instead of being OOM-killed with no message.
-            const bool gulp_is_default =
-                gulp_opt->count() == 0 &&
-                cfg.nsamps_gulp == frost::config::PipelineConfig{}.nsamps_gulp;
             memory =
                 frost::pipeline::check_memory(cfg, source, gulp_is_default);
+            const auto gib = [](frost::SizeType bytes) {
+                return static_cast<double>(bytes) / 1073741824.0;
+            };
+            if (memory.subband_floor) {
+                spdlog::info("Sub-band search: nsamps_gulp {} (the shortest "
+                             "the dispersion delay allows) instead of {}; set "
+                             "--nsamps-gulp for a longer, slightly faster one",
+                             cfg.nsamps_gulp, memory.gulp_requested);
+            }
             if (memory.lowered) {
                 spdlog::warn(
-                    "Default nsamps_gulp {} needs about {:.1f} GiB; "
-                    "using {} to fit {:.1f} GiB of available memory "
-                    "(set --nsamps-gulp to choose)",
-                    memory.gulp_requested,
-                    static_cast<double>(memory.requested_bytes) / 1073741824.0,
-                    memory.gulp_used,
-                    static_cast<double>(memory.available_bytes) / 1073741824.0);
+                    "Default nsamps_gulp {} does not fit; using {} ({} memory "
+                    "{:.1f} of {:.1f} GiB available{}; set --nsamps-gulp to "
+                    "choose)",
+                    memory.gulp_requested, memory.gulp_used,
+                    memory.device_memory ? "device" : "host",
+                    gib(memory.estimate.total_bytes),
+                    gib(memory.available_bytes),
+                    memory.device_memory
+                        ? fmt::format(", host memory {:.1f} of {:.1f} GiB",
+                                      gib(memory.host_estimate.total_bytes),
+                                      gib(memory.host_available_bytes))
+                        : std::string());
+            }
+            if (memory.host_exceeded) {
+                spdlog::warn(
+                    "Estimated host memory {:.1f} GiB at nsamps_gulp {} is "
+                    "over 90% of the {:.1f} GiB available (input {:.1f}, host "
+                    "RFI {:.1f} GiB); the job may be killed. A shorter "
+                    "--nsamps-gulp needs less",
+                    gib(memory.host_estimate.total_bytes), memory.gulp_used,
+                    gib(memory.host_available_bytes),
+                    gib(memory.host_estimate.input_bytes),
+                    gib(memory.host_estimate.rfi_bytes));
             }
             spdlog::info(
                 "Memory components (MiB): input {:.1f}, RFI {:.1f}, "
@@ -396,10 +701,49 @@ int main(int argc, char** argv) {
                          static_cast<double>(memory.estimate.total_bytes) /
                              1073741824.0,
                          cfg.nsamps_gulp);
+            if (memory.device_memory) {
+                spdlog::info(
+                    "Estimated host memory {:.2f} GiB of {:.2f} GiB available "
+                    "(input {:.1f}, host RFI {:.1f}, plan and candidates "
+                    "{:.1f}, postprocess {:.1f} MiB)",
+                    static_cast<double>(memory.host_estimate.total_bytes) /
+                        1073741824.0,
+                    static_cast<double>(memory.host_available_bytes) /
+                        1073741824.0,
+                    memory.host_estimate.input_bytes / 1048576.0,
+                    memory.host_estimate.rfi_bytes / 1048576.0,
+                    memory.host_estimate.fdmt_bytes / 1048576.0,
+                    memory.host_estimate.postprocess_bytes / 1048576.0);
+            }
+        }
+        if (!memory.search_path.empty()) {
+            spdlog::info(
+                "FDMTBoxcar plan: {} path, chunk {} samples, "
+                "search latency {} samples ({:.2f} s)",
+                memory.search_path, memory.search_chunk, memory.search_latency,
+                static_cast<double>(memory.search_latency) * source.tsamp());
+        }
+        if (cfg.verbosity >= 1) {
+            // A few seconds on wide bands: only when asked for (-v).
+            try {
+                const auto minimum =
+                    frost::pipeline::minimum_memory(cfg, source);
+                spdlog::info(
+                    "Smallest --memory-mib for nsamps_gulp {}: {} (frost "
+                    "{:.1f} MiB, FDMTBoxcar {:.1f} MiB, {} path, chunk {})",
+                    cfg.nsamps_gulp, minimum.memory_mib,
+                    static_cast<double>(minimum.owned_bytes) / 1048576.0,
+                    static_cast<double>(minimum.engine_bytes) / 1048576.0,
+                    minimum.search_path, minimum.search_chunk);
+            } catch (const std::exception& e) {
+                spdlog::info("Smallest --memory-mib not available: {}",
+                             e.what());
+            }
         }
         // A component budget is computed without constructing an FDMT engine.
         const std::string label =
-            have_file ? cfg.input.sigproc_file : cfg.input.dada_key;
+            have_file ? fmt::format("{}", fmt::join(cfg.input.files, ", "))
+                      : cfg.input.dada_key;
         if (cfg.output.provenance) {
             provenance.emplace(std::filesystem::path(cfg.output.output_dir) /
                                    "run.toml",

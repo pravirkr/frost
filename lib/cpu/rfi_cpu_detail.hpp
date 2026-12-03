@@ -19,6 +19,8 @@
 #include <frost/prepare/rfi.hpp>
 
 #include "lib/cpu/rfi_kernels.hpp"
+#include "lib/prepare/channel_stats.hpp"
+#include "lib/prepare/rfi_decisions.hpp"
 
 namespace frost::prepare::rfi {
 
@@ -34,11 +36,6 @@ constexpr SizeType kMinWindow       = 5;    // measure_bandpass minimum
 constexpr SizeType kMinBlockSamps = 64;
 constexpr int kMaxDraws           = 10; // neighbour-fill resample attempts
 constexpr SizeType kChanBlock     = 64;
-// The row scan is split into a fixed number of chunks that depends only
-// on nsamps, so per-chunk partial sums combine identically whatever the
-// thread count.
-constexpr SizeType kMaxChunks    = 64;
-constexpr SizeType kMinChunkRows = 1024;
 
 // Random-stream tags, so draws for different purposes never collide.
 enum Stream : uint64_t {
@@ -55,46 +52,6 @@ enum CellState : uint8_t {
     kNarrow,
     kKadaneSpectrum,
     kKadaneChannel,
-};
-
-struct MomentSums {
-    double n   = 0.0;
-    double s1  = 0.0;
-    double s2  = 0.0;
-    double s3  = 0.0;
-    double s4  = 0.0;
-    double lag = 0.0; // sum of z_t * z_{t-1}
-    double nc  = 0.0; // clipped (|z| <= clip) sums
-    double c1  = 0.0;
-    double c2  = 0.0;
-};
-
-struct ZdotSums {
-    double n   = 0.0;
-    double sz  = 0.0;
-    double ss  = 0.0;
-    double sss = 0.0;
-    double szs = 0.0;
-};
-
-struct Span {
-    int32_t lo = -1;
-    int32_t hi = -1;
-
-    bool contains(SizeType c) const {
-        return lo >= 0 && static_cast<int32_t>(c) >= lo &&
-               static_cast<int32_t>(c) <= hi;
-    }
-};
-
-struct Segment {
-    IndexType start = 0;
-    IndexType end   = -1;
-
-    bool contains(SizeType t) const {
-        const auto i = static_cast<IndexType>(t);
-        return i >= start && i <= end;
-    }
 };
 
 inline SizeType count_zeros(std::span<const uint8_t> v) {
@@ -158,6 +115,8 @@ private:
     std::vector<float> m_tail_loc, m_tail_scale;
     std::vector<float> m_tail_output_loc, m_tail_output_scale;
     void normalize_short(SizeType capacity, SizeType valid);
+    // ZeroDMMode::kPoly on m_normalized ([channel][capacity], FDMT order).
+    void remove_polynomial(SizeType capacity, SizeType valid);
 
     // Current block.
     uint8_t* m_data   = nullptr;
@@ -212,11 +171,7 @@ private:
     }
     const uint8_t* row(SizeType t) const { return m_data + (t * m_row_bytes); }
     uint8_t* row(SizeType t) { return m_data + (t * m_row_bytes); }
-    SizeType chunk_count() const {
-        const SizeType by_rows =
-            (m_nsamps + detail::kMinChunkRows - 1) / detail::kMinChunkRows;
-        return std::clamp<SizeType>(by_rows, 1, detail::kMaxChunks);
-    }
+    SizeType chunk_count() const { return detail::chunk_count(m_nsamps); }
 
     // Robust per-window bandpass level and rms (lib/cpu/rfi_cpu_measure.cpp).
     template <typename C> void measure_bandpass();
@@ -226,7 +181,6 @@ private:
     // (lib/cpu/rfi_cpu_measure.cpp).
     template <typename C> void measure_moments();
     void build_channel_mask();
-    void flag_moment_outliers(std::span<uint8_t> flags) const;
 
     // One pass over every row feeding the time- and cell-level detectors:
     // zero-DM series, spectral spread, Kadane along frequency and time,

@@ -74,6 +74,18 @@ std::string format_run_profile(const RunProfile& profile) {
         profile.peak_pending_candidates);
     out += fmt::format("candidate drops: per-DM {}, global {}\n",
                        profile.dropped_per_dm, profile.dropped_global);
+    if (profile.planes.size() > 1) {
+        out += "plane  band (MHz)            detected    emitted  drop/DM  "
+               "drop/global\n";
+        for (const auto& p : profile.planes) {
+            out +=
+                fmt::format("{:<6} {:8.2f}-{:<10.2f} {:10} {:10} {:8} {:12}\n",
+                            fmt::format("{}.{}{}", p.subband_level,
+                                        p.subband_idx, p.staggered ? "s" : ""),
+                            p.f_low_mhz, p.f_high_mhz, p.detected, p.emitted,
+                            p.dropped_per_dm, p.dropped_global);
+        }
+    }
     if (profile.device_rfi_reserved_bytes ||
         profile.device_upload_reserved_bytes)
         out +=

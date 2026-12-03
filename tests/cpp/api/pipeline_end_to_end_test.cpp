@@ -95,9 +95,9 @@ RunResult run(const frost::config::PipelineConfig& cfg,
               const std::string& fil) {
     RunResult result;
     frost::config::InputConfig input;
-    input.sigproc_file = fil;
-    auto source        = frost::pipeline::open_input(input);
-    auto engine        = frost::dedisp::make_dmt_fdmt_plan(
+    input.files = {fil};
+    auto source = frost::pipeline::open_input(input);
+    auto engine = frost::dedisp::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
     result.max_delay = engine.get_dt_max();
     {
@@ -173,8 +173,8 @@ TEST_CASE("Pipeline carries the gulp overlap: a pulse straddling a gulp "
     const SizeType nsamps = (4 * 4096) + 1500; // ends in a partial gulp
     const auto spec       = wide_band_spec(nsamps);
     frost::config::InputConfig probe_input;
-    probe_input.sigproc_file =
-        write_fake_filterbank((dir / "probe.fil").string(), spec, {});
+    probe_input.files = {
+        write_fake_filterbank((dir / "probe.fil").string(), spec, {})};
     auto probe = frost::pipeline::open_input(probe_input);
     const SizeType max_delay =
         frost::dedisp::make_dmt_fdmt_plan(

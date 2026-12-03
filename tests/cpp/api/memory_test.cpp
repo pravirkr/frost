@@ -1,9 +1,11 @@
 // Memory pre-flight: the estimate tracks stage workspaces and the check
 // refuses, or lowers a default gulp, before anything is allocated.
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -91,8 +93,8 @@ TEST_CASE("check_host_memory lowers a default gulp and refuses an explicit one",
     const auto fil   = frost::testing::write_fake_filterbank(
         (dir / "m.fil").string(), spec, {});
     frost::config::InputConfig in;
-    in.sigproc_file = fil;
-    auto source     = frost::pipeline::open_input(in);
+    in.files    = {fil};
+    auto source = frost::pipeline::open_input(in);
 
     PipelineConfig cfg; // default gulp 262144
     cfg.dedisp.dm_max     = 50.0F;
@@ -187,8 +189,8 @@ TEST_CASE("check_host_memory never lowers the gulp below max_delay + "
     const auto fil   = frost::testing::write_fake_filterbank(
         (dir / "d.fil").string(), spec, {});
     frost::config::InputConfig in;
-    in.sigproc_file = fil;
-    auto source     = frost::pipeline::open_input(in);
+    in.files    = {fil};
+    auto source = frost::pipeline::open_input(in);
 
     PipelineConfig cfg; // default gulp 262144
     cfg.dedisp.dm_max     = 2000.0F;
@@ -226,8 +228,8 @@ TEST_CASE("backend memory budget controls only the selected memory pool",
     spec.nchans = 16;
     spec.nsamps = 1024;
     PipelineConfig cfg;
-    cfg.input.sigproc_file = frost::testing::write_fake_filterbank(
-        (dir / "in.fil").string(), spec, {});
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
     cfg.nsamps_gulp       = 4096;
     cfg.search.boxcar_max = 16;
     cfg.dedisp.dm_max     = 40.0F;
@@ -261,7 +263,8 @@ TEST_CASE("synchronous input budgets one raw buffer", "[memory]") {
                                    async.reserve_bytes);
 }
 
-TEST_CASE("FDMT preflight bounds reported allocations at every sub-band depth",
+TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
+          "depth and DM grid",
           "[memory][dedisp]") {
     const auto dir = frost::test::unique_temp_dir("fdmt_budget");
     struct RestoreThreads {
@@ -273,35 +276,287 @@ TEST_CASE("FDMT preflight bounds reported allocations at every sub-band depth",
         spec.nchans = nchans;
         spec.nsamps = 4096;
         PipelineConfig cfg;
-        cfg.input.sigproc_file = frost::testing::write_fake_filterbank(
-            (dir / "in.fil").string(), spec, {});
+        cfg.input.files           = {frost::testing::write_fake_filterbank(
+            (dir / "in.fil").string(), spec, {})};
         cfg.search.boxcar_max     = 16;
         cfg.search.max_candidates = 64;
         cfg.dedisp.dm_max         = 200.0F;
         auto source               = frost::pipeline::open_input(cfg.input);
         for (const auto threads : {1, 4}) {
-            omp_set_num_threads(threads);
+            // Set a conflicting global OpenMP thread count to confirm that
+            // dedisp.nthreads supersedes OMP_NUM_THREADS during planning.
+            omp_set_num_threads(threads == 1 ? 4 : 1);
+            cfg.dedisp.nthreads = threads;
             for (const auto gulp : {128U, 4096U}) {
                 cfg.nsamps_gulp = gulp;
-                for (const auto depth : {0U, 1U, 2U}) {
-                    cfg.search.subband_levels = depth;
+                for (const auto& [depth, coherent, nbits] :
+                     {std::tuple{0U, false, 32U}, std::tuple{1U, false, 32U},
+                      std::tuple{2U, false, 32U}, std::tuple{0U, true, 32U},
+                      std::tuple{2U, true, 32U}, std::tuple{0U, false, 8U},
+                      std::tuple{2U, true, 8U}}) {
+                    cfg.search.subband_levels  = depth;
+                    cfg.search.waterfall_nbits = nbits;
+                    // A coherent DM, dmt's grid and pruned sub-band grids.
+                    cfg.dedisp.coherent_dm          = coherent ? 60.0F : 0.0F;
+                    cfg.dedisp.dm_max_snr_loss      = coherent ? 0.1F : 0.0F;
+                    cfg.dedisp.subband_max_snr_loss = coherent ? 0.2F : 0.0F;
                     INFO("channels=" << nchans << " threads=" << threads
-                                     << " gulp=" << gulp << " depth=" << depth);
+                                     << " gulp=" << gulp << " depth=" << depth
+                                     << " coherent=" << coherent
+                                     << " nbits=" << nbits);
                     const auto budget = frost::pipeline::check_memory(
                         cfg, source, false, 4 * kGiB);
                     dmt::BoxcarConfig search;
-                    search.max_boxcar     = cfg.search.boxcar_max;
-                    search.max_candidates = cfg.search.max_candidates;
+                    search.max_boxcar       = cfg.search.boxcar_max;
+                    search.max_candidates   = cfg.search.max_candidates;
+                    search.max_cands_per_dm = cfg.search.max_cands_per_dm;
+                    search.overflow_policy  = cfg.search.overflow_policy;
+                    search.per_call_masks   = true;
+                    if (nbits == 8) {
+                        // Codes 128 + 8 z: unit noise is 8 codes, plus the
+                        // rounding's 1/12 code^2.
+                        search.input_nbits = 8;
+                        search.input_mean  = 128.0F;
+                        search.noise_sigma =
+                            static_cast<float>(std::sqrt(64.0 + (1.0 / 12.0)));
+                    }
+                    // Built as Pipeline builds it, with the budget frost
+                    // gives it: the plan is dmt's exact allocation, which
+                    // drain() stays within at end of input.
                     const dmt::algorithms::FDMTBoxcar engine(
                         frost::dedisp::make_dmt_fdmt_plan(
                             frost::pipeline::make_dedisp_plan_config(cfg,
                                                                      source)),
-                        search, true, {.nthreads = threads});
-                    CHECK(engine.get_memory_usage().total() <=
+                        search, true, {.nthreads = threads}, 1,
+                        dmt::algorithms::kFDMTAutoFuse, 0,
+                        frost::pipeline::engine_memory_budget(cfg, source,
+                                                              4 * kGiB));
+                    CHECK(engine.get_memory_usage().total() ==
                           budget.estimate.fdmt_bytes);
                 }
             }
         }
     }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("engine budget is the pool less headroom and frost's own buffers",
+          "[memory]") {
+    const auto dir = frost::test::unique_temp_dir("engine_budget");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 64;
+    spec.nsamps = 1024;
+    PipelineConfig cfg;
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.nsamps_gulp       = 8192;
+    cfg.search.boxcar_max = 16;
+    cfg.dedisp.dm_max     = 40.0F;
+    auto source           = frost::pipeline::open_input(cfg.input);
+
+    // GPU run: RFI runs on the device, so frost's device buffers are at
+    // least the float waterfall handed to FDMTBoxcar and the raw block,
+    // plus the fixed 64 MiB base, all with 10% headroom. Planning only: no
+    // toolkit or engine is needed.
+    cfg.dedisp.device     = dmt::Backend::kCUDA;
+    const SizeType pool   = 4 * kGiB;
+    const SizeType upload = sizeof(float) * spec.nchans * cfg.nsamps_gulp;
+    const SizeType raw    = source.bytes_per_sample() * cfg.nsamps_gulp;
+    const SizeType least  = (64 * kMiB) + upload + raw;
+    const SizeType budget =
+        frost::pipeline::engine_memory_budget(cfg, source, pool);
+    CHECK(budget <= pool - (pool / 10) - (least + (least / 10)));
+    CHECK(budget > pool / 2);
+
+    // An explicit limit caps the pool; it is no longer handed to the engine
+    // whole on top of frost's buffers.
+    cfg.memory_limit_mib = 1024;
+    const SizeType capped =
+        frost::pipeline::engine_memory_budget(cfg, source, pool);
+    CHECK(capped ==
+          budget - (pool - (pool / 10)) + (1024 * kMiB - (1024 * kMiB / 10)));
+
+    // Strategies with chunk tables (zdot, Kadane channel) take more.
+    cfg.rfi.zero_dm                = frost::prepare::rfi::ZeroDMMode::kZdot;
+    cfg.rfi.kadane_channel.enabled = true;
+    CHECK(frost::pipeline::engine_memory_budget(cfg, source, pool) < capped);
+
+    // frost's buffers alone fill a small pool: refuse, naming the gulp.
+    cfg.memory_limit_mib = 64;
+    CHECK_THROWS_WITH(frost::pipeline::engine_memory_budget(cfg, source, pool),
+                      ContainsSubstring("lower nsamps_gulp"));
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a GPU run is also checked against host memory", "[memory]") {
+    const auto dir = frost::test::unique_temp_dir("gpu_host_memory");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 512;
+    spec.nsamps = 4096;
+    PipelineConfig cfg; // default gulp 262144
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.device     = dmt::Backend::kCUDA;
+    cfg.dedisp.dm_max     = 50.0F;
+    cfg.search.boxcar_max = 64;
+    auto source           = frost::pipeline::open_input(cfg.input);
+
+    // Ample device and host memory: unchanged. RFI runs on the device, so
+    // the host keeps the raw input and small reductions, not a float
+    // waterfall.
+    auto roomy    = cfg;
+    const auto ok = frost::pipeline::check_memory(roomy, source, true,
+                                                  1024 * kGiB, 1024 * kGiB);
+    CHECK_FALSE(ok.lowered);
+    CHECK(ok.host_available_bytes == 1024 * kGiB);
+    CHECK(ok.host_estimate.rfi_bytes > 0);
+    CHECK(ok.host_estimate.rfi_bytes <
+          sizeof(float) * spec.nchans * cfg.nsamps_gulp / 4);
+    CHECK(ok.host_estimate.input_bytes >=
+          source.bytes_per_sample() * cfg.nsamps_gulp);
+
+    // Ample device memory but too little host memory for the default gulp's
+    // raw input: the gulp shrinks until the host part fits (the budget is
+    // 90% of what is available).
+    const SizeType tight =
+        ((ok.host_estimate.total_bytes - (ok.host_estimate.input_bytes / 2)) /
+         9 * 10);
+    auto small = cfg;
+    const auto low =
+        frost::pipeline::check_memory(small, source, true, 1024 * kGiB, tight);
+    CHECK(low.lowered);
+    CHECK(small.nsamps_gulp < cfg.nsamps_gulp);
+    CHECK(low.host_estimate.total_bytes <= tight - (tight / 10));
+
+    // Host memory never refuses a GPU run: an explicit gulp is kept and
+    // reported for the caller to warn about.
+    auto fixed = cfg;
+    const auto over =
+        frost::pipeline::check_memory(fixed, source, false, 1024 * kGiB, tight);
+    CHECK(over.host_exceeded);
+    CHECK_FALSE(over.lowered);
+    CHECK(fixed.nsamps_gulp == cfg.nsamps_gulp);
+
+    // A default gulp stops at its floor (max_delay + boxcar_max, rounded up
+    // to 1024) when even that is over the host budget.
+    auto floor             = cfg;
+    const auto floor_check = frost::pipeline::check_memory(
+        floor, source, true, 1024 * kGiB, 64 * kMiB);
+    CHECK(floor_check.lowered);
+    CHECK(floor_check.host_exceeded);
+    CHECK(floor.nsamps_gulp % 1024 == 0);
+    CHECK(floor.nsamps_gulp < small.nsamps_gulp);
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("sub-band searches size the global capacity to every plane",
+          "[memory][subband]") {
+    using frost::pipeline::search_call_capacity;
+    using frost::pipeline::subband_plane_count;
+    CHECK(subband_plane_count(0) == 1);
+    CHECK(subband_plane_count(1) == 4);
+    CHECK(subband_plane_count(2) == 11);
+    CHECK(subband_plane_count(3) == 26);
+    CHECK(subband_plane_count(4) == 57);
+
+    frost::config::SearchConfig search; // keep_brightest, 16 per DM
+    REQUIRE(search.overflow_policy == dmt::OverflowPolicy::kKeepBrightest);
+    const SizeType rows = 60'000; // DM rows over every plane
+    // Full band: the configured capacity.
+    CHECK(search_call_capacity(search, rows) == search.max_candidates);
+    // Sub-bands: every plane may keep 16 per DM row.
+    search.subband_levels = 4;
+    CHECK(search_call_capacity(search, rows) == rows * 16);
+    // Never below an explicit, larger capacity.
+    search.max_candidates = 10'000'000;
+    CHECK(search_call_capacity(search, rows) == 10'000'000);
+    // drop_new has no per-DM bound to size from.
+    search.max_candidates  = 131'072;
+    search.overflow_policy = dmt::OverflowPolicy::kDropNew;
+    CHECK(search_call_capacity(search, rows) == 131'072);
+}
+
+TEST_CASE("a default gulp of a sub-band search starts at its floor",
+          "[memory][subband]") {
+    const auto dir = frost::test::unique_temp_dir("subband_floor");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 256;
+    spec.nsamps = 4096;
+    PipelineConfig cfg; // default gulp 262144
+    cfg.input.files           = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.dm_max         = 200.0F;
+    cfg.search.subband_levels = 4;
+    auto source               = frost::pipeline::open_input(cfg.input);
+    const SizeType floor      = frost::pipeline::floor_gulp(cfg, source);
+    REQUIRE(floor < cfg.nsamps_gulp);
+    CHECK(floor % 1024 == 0);
+
+    auto chosen      = cfg;
+    const auto check = frost::pipeline::check_memory(chosen, source, true,
+                                                     1024 * kGiB, 1024 * kGiB);
+    CHECK(check.subband_floor);
+    CHECK_FALSE(check.lowered);
+    CHECK(chosen.nsamps_gulp == floor);
+
+    // An explicit gulp is kept, and a full-band search keeps the default.
+    auto explicit_gulp = cfg;
+    CHECK_FALSE(frost::pipeline::check_memory(explicit_gulp, source, false,
+                                              1024 * kGiB, 1024 * kGiB)
+                    .subband_floor);
+    CHECK(explicit_gulp.nsamps_gulp == cfg.nsamps_gulp);
+    auto full_band                  = cfg;
+    full_band.search.subband_levels = 0;
+    CHECK_FALSE(frost::pipeline::check_memory(full_band, source, true,
+                                              1024 * kGiB, 1024 * kGiB)
+                    .subband_floor);
+    CHECK(full_band.nsamps_gulp == cfg.nsamps_gulp);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("minimum_memory is the smallest limit that plans",
+          "[memory][subband]") {
+    const auto dir = frost::test::unique_temp_dir("minimum_memory");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 256;
+    spec.nsamps = 4096;
+    PipelineConfig cfg;
+    cfg.input.files           = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.dm_max         = 200.0F;
+    cfg.search.subband_levels = 2;
+    cfg.search.boxcar_max     = 64;
+    auto source               = frost::pipeline::open_input(cfg.input);
+    cfg.nsamps_gulp           = frost::pipeline::floor_gulp(cfg, source);
+    const auto minimum        = frost::pipeline::minimum_memory(cfg, source);
+    REQUIRE(minimum.memory_mib > 0);
+    CHECK(minimum.engine_bytes > 0);
+    CHECK(minimum.owned_bytes > 0);
+    CHECK_FALSE(minimum.search_path.empty());
+    // The pool frost hands out is 90% of the limit.
+    const SizeType pool = minimum.memory_mib * kMiB;
+    CHECK(pool - (pool / 10) >= minimum.owned_bytes + minimum.engine_bytes);
+
+    auto at_minimum             = cfg;
+    at_minimum.memory_limit_mib = minimum.memory_mib;
+    const auto fits =
+        frost::pipeline::check_memory(at_minimum, source, false, 1024 * kGiB);
+    CHECK(fits.estimate.total_bytes <= pool);
+    CHECK_FALSE(fits.search_path.empty());
+    CHECK(fits.search_chunk > 0);
+
+    auto below                 = cfg;
+    below.memory_limit_mib     = minimum.memory_mib - 1;
+    const std::string smallest = "the smallest --memory-mib for nsamps_gulp " +
+                                 std::to_string(cfg.nsamps_gulp) + " is " +
+                                 std::to_string(minimum.memory_mib);
+    CHECK_THROWS_WITH(
+        frost::pipeline::check_memory(below, source, false, 1024 * kGiB),
+        ContainsSubstring(smallest));
+    // A default gulp is refused at its floor with the same minimum.
+    CHECK_THROWS_WITH(
+        frost::pipeline::check_memory(below, source, true, 1024 * kGiB),
+        ContainsSubstring(smallest));
     std::filesystem::remove_all(dir);
 }

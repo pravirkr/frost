@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <fstream>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -68,31 +69,14 @@ dispersion_delay(const FakeFilterbankSpec& spec, SizeType c, float dm) {
 } // namespace detail
 
 /**
- * Writes a synthetic 8-bit sigproc filterbank at `path`: a Gaussian-noise
- * baseline plus boxcar-shaped pulses, each dispersed by its own DM.
- * Returns `path` for convenience.
+ * Synthetic 8-bit samples, time-major (`nsamps * nchans`, channel 0 first):
+ * a Gaussian-noise baseline plus boxcar-shaped pulses, each dispersed by
+ * its own DM.
  */
-inline std::string
-write_fake_filterbank(const std::string& path,
-                      const FakeFilterbankSpec& spec,
-                      const std::vector<InjectedPulse>& pulses,
-                      unsigned seed = 1234) {
-    std::ofstream os(path, std::ios::binary);
-
-    detail::write_string_field(os, "HEADER_START");
-    detail::write_kv(os, "telescope_id", 4);
-    detail::write_kv(os, "machine_id", 10);
-    detail::write_kv(os, "data_type", 1);
-    detail::write_kv(os, "fch1", spec.fch1);
-    detail::write_kv(os, "foff", spec.foff);
-    detail::write_kv(os, "nchans", static_cast<int>(spec.nchans));
-    detail::write_kv(os, "nbits", 8);
-    detail::write_kv(os, "nifs", 1);
-    detail::write_kv(os, "tsamp", spec.tsamp);
-    detail::write_kv(os, "tstart", spec.tstart);
-    detail::write_kv(os, "ibeam", 0);
-    detail::write_string_field(os, "HEADER_END");
-
+inline std::vector<uint8_t>
+fake_samples(const FakeFilterbankSpec& spec,
+             const std::vector<InjectedPulse>& pulses,
+             unsigned seed = 1234) {
     std::vector<float> excess(spec.nsamps * spec.nchans, 0.0F);
     for (const auto& pulse : pulses) {
         const SizeType c_end = std::min(pulse.chan_end, spec.nchans - 1);
@@ -109,19 +93,57 @@ write_fake_filterbank(const std::string& path,
     std::mt19937 rng(seed);
     std::normal_distribution<float> noise(0.0F,
                                           std::max(spec.noise_sigma, 1e-12F));
-    std::vector<uint8_t> row(spec.nchans);
+    std::vector<uint8_t> samples(spec.nsamps * spec.nchans);
     for (SizeType t = 0; t < spec.nsamps; ++t) {
         for (SizeType c = 0; c < spec.nchans; ++c) {
             const float n     = spec.noise_sigma > 0.0F ? noise(rng) : 0.0F;
             const float value = static_cast<float>(spec.baseline) +
                                 excess[(t * spec.nchans) + c] + n;
-            row[c]            = static_cast<uint8_t>(
+            samples[(t * spec.nchans) + c] = static_cast<uint8_t>(
                 std::clamp(std::round(value), 0.0F, 255.0F));
         }
-        os.write(reinterpret_cast<const char*>(row.data()),
-                 static_cast<std::streamsize>(row.size()));
     }
+    return samples;
+}
+
+/**
+ * Writes `samples` (time-major, `spec.nchans` per spectrum) as an 8-bit
+ * sigproc filterbank whose header follows `spec`; `spec.nsamps` is not
+ * used. Returns `path`.
+ */
+inline std::string write_sigproc(const std::string& path,
+                                 const FakeFilterbankSpec& spec,
+                                 std::span<const uint8_t> samples) {
+    std::ofstream os(path, std::ios::binary);
+    detail::write_string_field(os, "HEADER_START");
+    detail::write_kv(os, "telescope_id", 4);
+    detail::write_kv(os, "machine_id", 10);
+    detail::write_kv(os, "data_type", 1);
+    detail::write_kv(os, "fch1", spec.fch1);
+    detail::write_kv(os, "foff", spec.foff);
+    detail::write_kv(os, "nchans", static_cast<int>(spec.nchans));
+    detail::write_kv(os, "nbits", 8);
+    detail::write_kv(os, "nifs", 1);
+    detail::write_kv(os, "tsamp", spec.tsamp);
+    detail::write_kv(os, "tstart", spec.tstart);
+    detail::write_kv(os, "ibeam", 0);
+    detail::write_string_field(os, "HEADER_END");
+    os.write(reinterpret_cast<const char*>(samples.data()),
+             static_cast<std::streamsize>(samples.size()));
     return path;
+}
+
+/**
+ * Writes a synthetic 8-bit sigproc filterbank at `path` (fake_samples()).
+ * Returns `path` for convenience.
+ */
+inline std::string
+write_fake_filterbank(const std::string& path,
+                      const FakeFilterbankSpec& spec,
+                      const std::vector<InjectedPulse>& pulses,
+                      unsigned seed = 1234) {
+    const auto samples = fake_samples(spec, pulses, seed);
+    return write_sigproc(path, spec, samples);
 }
 
 /** Undispersed-pulse convenience overload. */

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
 
 #include <psrio/block_source.hpp>
 
@@ -52,13 +53,45 @@ SizeType available_host_memory(const std::filesystem::path& proc_root,
                                const std::filesystem::path& cgroup_root);
 
 struct MemoryCheck {
-    MemoryEstimate estimate;
+    MemoryEstimate estimate; // the selected backend's pool
     SizeType requested_bytes = 0;
     SizeType available_bytes = 0; // 0: unknown, nothing was enforced
-    SizeType gulp_requested  = 0;
-    SizeType gulp_used       = 0;
-    bool lowered             = false;
-    bool device_memory       = false;
+    // GPU runs only: host memory of the run (raw input, host RFI, plan
+    // tables, candidates) and the host memory available (0: unknown).
+    MemoryEstimate host_estimate;
+    SizeType host_available_bytes = 0;
+    // GPU runs only: host_estimate exceeds 90% of host_available_bytes at
+    // gulp_used (an explicit gulp, or a default one already at its floor).
+    // Host memory never refuses a GPU run; the caller should warn.
+    bool host_exceeded      = false;
+    SizeType gulp_requested = 0;
+    SizeType gulp_used      = 0;
+    bool lowered            = false;
+    bool device_memory      = false;
+    // A default gulp of a sub-band search starts at its floor (max_delay +
+    // boxcar_max, rounded up to 1024): frost's buffers grow with the gulp
+    // and dmt streams the blocks, so a longer gulp only buys a little speed.
+    bool subband_floor = false;
+    // FDMTBoxcar's plan at gulp_used and its budget, from
+    // FDMTBoxcar::estimate_memory(): the transform path ("tree" for the
+    // tree path), the chunk, and the search latency (samples a sample
+    // waits before every row has searched it; drain() searches the last
+    // ones at end of input). Empty/0 when FDMTBoxcar did not fit.
+    std::string search_path;
+    SizeType search_chunk   = 0;
+    SizeType search_latency = 0;
+};
+
+/** The smallest memory limit for one configuration at its nsamps_gulp. */
+struct MinimumMemory {
+    // Smallest --memory-mib (MiB, rounded up) that plans: frost's own
+    // buffers in the selected pool plus FDMTBoxcar's minimum, over the
+    // 90% that frost hands out.
+    SizeType memory_mib   = 0;
+    SizeType owned_bytes  = 0; // frost's buffers, with their headroom
+    SizeType engine_bytes = 0; // FDMTBoxcar's smallest max_memory_bytes
+    std::string search_path;   // FDMTBoxcar's path at that budget
+    SizeType search_chunk = 0;
 };
 
 /**
@@ -78,14 +111,46 @@ MemoryCheck check_host_memory(config::PipelineConfig& cfg,
                               bool gulp_is_default,
                               SizeType available_bytes = 0);
 
-/** Plans large buffers before allocating them. Enforces only the selected
- * backend's pool: host RAM on CPU, device memory on GPU. memory_limit_mib=0
- * uses available memory; an explicit limit is also capped by availability.
- * Plan metadata is constructed, but no FDMT engine/workspace is allocated. */
+/** Plans large buffers before allocating them. The selected backend's pool
+ * (host RAM on CPU, device memory on GPU) is checked against
+ * memory_limit_mib, or available memory when it is 0; an explicit limit is
+ * also capped by availability. A GPU run is also checked against available
+ * host memory (`available_host_bytes`, 0 queries `available_host_memory()`),
+ * which memory_limit_mib does not change. When the selected pool does not
+ * fit, the gulp is lowered or this throws, as for check_host_memory(). When
+ * only host memory of a GPU run does not fit, a default gulp is lowered as
+ * far as its floor; otherwise `host_exceeded` is set and nothing throws. Plan
+ * metadata is constructed, but no FDMT engine/workspace is allocated. */
+/**
+ * The smallest memory limit (`memory_limit_mib`) at which `cfg` plans at
+ * cfg.nsamps_gulp on its selected backend, from
+ * `FDMTBoxcar::estimate_minimum_memory()` (a few seconds on wide bands:
+ * call it once per configuration). It ignores what the machine has.
+ * Throws as `check_memory()` would for anything but the budget.
+ */
+MinimumMemory minimum_memory(const config::PipelineConfig& cfg,
+                             const psrio::BlockSource& source);
+
+/** The smallest gulp `cfg` accepts: the plan's max_delay (with the
+ * coherent causal delay) plus boxcar_max, rounded up to 1024 samples. */
+SizeType floor_gulp(const config::PipelineConfig& cfg,
+                    const psrio::BlockSource& source);
+
 MemoryCheck check_memory(config::PipelineConfig& cfg,
                          const psrio::BlockSource& source,
                          bool gulp_is_default,
-                         SizeType available_bytes = 0);
+                         SizeType available_bytes      = 0,
+                         SizeType available_host_bytes = 0);
+
+/** `max_memory_bytes` for FDMTBoxcar: the selected pool (`available_bytes`,
+ * 0 queries it; capped by memory_limit_mib) less 10% headroom and frost's
+ * own buffers in that pool at cfg.nsamps_gulp (input, RFI work and, on the
+ * CPU, post-processing). dmt picks its fastest path inside it. dmt's default
+ * (10 GiB) when availability is unknown and no limit is set. Throws
+ * `std::runtime_error` when frost's buffers alone fill the pool. */
+SizeType engine_memory_budget(const config::PipelineConfig& cfg,
+                              const psrio::BlockSource& source,
+                              SizeType available_bytes = 0);
 
 SizeType available_device_memory(dmt::Exec exec);
 } // namespace frost::pipeline

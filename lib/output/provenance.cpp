@@ -56,6 +56,25 @@ public:
                     },
                     {"reserve_bytes", static_cast<int64_t>(e.reserve_bytes)},
                 });
+            if (memory->device_memory) {
+                const auto& h = memory->host_estimate;
+                m_record["memory_plan"].as_table()->insert(
+                    "host",
+                    toml::table{
+                        {
+                            "available_bytes",
+                            static_cast<int64_t>(memory->host_available_bytes),
+                        },
+                        {"estimated_bytes",
+                         static_cast<int64_t>(h.total_bytes)},
+                        {"input_bytes", static_cast<int64_t>(h.input_bytes)},
+                        {"rfi_bytes", static_cast<int64_t>(h.rfi_bytes)},
+                        {"plan_and_candidates_bytes",
+                         static_cast<int64_t>(h.fdmt_bytes)},
+                        {"postprocess_bytes",
+                         static_cast<int64_t>(h.postprocess_bytes)},
+                    });
+            }
         }
         m_record.insert("config_effective", toml::parse(cfg.to_toml_string()));
         toml::array command;
@@ -85,6 +104,9 @@ public:
                 {"channel_step_mhz", axis.df},
                 {"start_mjd", source.tstart()},
                 {"utc_start_unix", static_cast<int64_t>(source.utc_start())},
+                {"refdm", source.refdm().value_or(0.0)},
+                {"coherent_dm",
+                 pipeline::resolve_coherent_dm(cfg.dedisp, source)},
                 {"channel_order", "original reader order after fswap"},
                 {
                     "sample_reference",

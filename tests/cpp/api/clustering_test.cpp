@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -6,6 +8,7 @@
 #include <frost/common/policies.hpp>
 #include <frost/search/candidate.hpp>
 #include <frost/search/clustering.hpp>
+#include <frost/search/subband_dedup.hpp>
 
 using frost::SizeType;
 using frost::search::ClusterLabelPlan;
@@ -252,4 +255,82 @@ TEST_CASE("Seeded clustering is bounded by the brightest member and does "
     CHECK(seeded[1] == 1);
     CHECK(seeded[2] == 1);
     CHECK(seeded[3] == 3); // 6 trials from the seed: its own cluster
+}
+
+namespace {
+
+// A dispersed pulse train on a CryoPAF-like full band (1076-1690 MHz at
+// 455.625 us: one sample of delay across the band is 0.214 pc cm^-3). Each
+// pulse (S/N 300, 32 samples) is its first detection; at a DM offset d the
+// trial's sweep crosses the pulse somewhere in the band, so its detections
+// peak anywhere between the pulse's time and that time plus the delay
+// d / step, with the S/N of a pulse smeared over that delay. With a period
+// shorter than the wings' delay, the wings of successive pulses meet.
+std::vector<Giant> pulse_train(SizeType npulses, SizeType period) {
+    const double step =
+        frost::search::subband_dm_step(1076.0F, 1690.0F, 455.625e-6F);
+    std::vector<Giant> out;
+    const auto add = [&](double t, double d, double snr, SizeType width) {
+        Giant g;
+        g.snr          = static_cast<float>(snr);
+        g.samp_idx     = static_cast<SizeType>(t);
+        g.filter_width = width;
+        g.filter_idx   = width == 128 ? 7 : 5;
+        g.dm           = static_cast<float>(478.5 + d);
+        g.dm_idx       = static_cast<SizeType>(g.dm / 0.67F);
+        g.f_low        = 1076.0F;
+        g.f_high       = 1690.0F;
+        g.chan_begin   = 0;
+        g.chan_end     = 1151;
+        out.push_back(g);
+    };
+    for (SizeType k = 0; k < npulses; ++k) {
+        const auto t0 = static_cast<double>(5000 + (k * period));
+        add(t0, 0.0, 300.0, 32);
+        for (int j = -40; j <= 40; ++j) {
+            if (j == 0) {
+                continue;
+            }
+            const double d     = 5.0 * static_cast<double>(j);
+            const double delay = d / step;
+            const double snr =
+                300.0 * std::sqrt(32.0 / (32.0 + std::abs(delay)));
+            for (const double frac : {0.0, 0.25, 0.5, 0.75, 1.0}) {
+                add(t0 + (frac * delay), d, snr, std::abs(j) > 10 ? 128 : 32);
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("Seeded clustering keeps the pulses of a bright periodic source "
+          "apart",
+          "[clustering]") {
+    // Five pulses 1000 samples apart, DM wings +-200 pc cm^-3 (a delay of
+    // +-935 samples). Chained, the wings link successive pulses into one
+    // cluster; seeded, every pulse's peak is a seed (a period is beyond the
+    // time tolerance) and no cluster holds two peaks.
+    const auto cands         = pulse_train(5, 1000);
+    const SizeType per_pulse = cands.size() / 5;
+    const ClusterTolerances tol{3, 3, 200, 8.0, 455.625e-6};
+    const auto chain =
+        ClusterLabelPlan{ClusterMode::kChain}.execute(cands, tol);
+    const auto seeded =
+        ClusterLabelPlan{ClusterMode::kSeeded}.execute(cands, tol);
+    for (SizeType k = 1; k < 5; ++k) {
+        CHECK(chain[0] == chain[k * per_pulse]);
+    }
+    for (SizeType k = 0; k < 5; ++k) {
+        const SizeType peak = k * per_pulse; // each pulse's first detection
+        CHECK(seeded[peak] == peak);
+        // Every seeded cluster is inside one chain cluster: seeding only
+        // splits what chaining joins.
+        for (SizeType i = 0; i < cands.size(); ++i) {
+            if (seeded[i] == seeded[peak]) {
+                CHECK(chain[i] == chain[peak]);
+            }
+        }
+    }
 }

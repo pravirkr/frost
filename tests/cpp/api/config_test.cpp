@@ -109,7 +109,7 @@ TEST_CASE("PipelineConfig::from_toml loads every field", "[config]") {
     CHECK(cfg.nsamps_gulp == 4096);
     CHECK(cfg.baseline_length == 0.5F);
 
-    CHECK(cfg.input.sigproc_file == "foo.fil");
+    CHECK(cfg.input.files == std::vector<std::string>{"foo.fil"});
     CHECK(cfg.input.dada_key == "0xdada");
     CHECK(cfg.input.fswap);
     CHECK(cfg.input.beam == 2);
@@ -192,7 +192,7 @@ TEST_CASE("PipelineConfig::from_toml keeps struct defaults for omitted "
     const PipelineConfig defaults; // struct defaults, for comparison
     const auto cfg = PipelineConfig::from_toml(path);
 
-    CHECK(cfg.input.sigproc_file == "bar.fil");
+    CHECK(cfg.input.files == std::vector<std::string>{"bar.fil"});
     CHECK(cfg.input.dada_key.empty());
     CHECK(cfg.input.beam == 0);
     CHECK(cfg.async_io);
@@ -233,6 +233,7 @@ TEST_CASE("PipelineConfig defaults are the documented search defaults",
     CHECK(cfg.search.cluster);
     CHECK(cfg.search.subband_levels == 0);
     CHECK(cfg.dedisp.device == dmt::Backend::kCPU);
+    CHECK(cfg.dedisp.nthreads == 1);
     CHECK(cfg.dedisp.device_id == 0);
     CHECK(cfg.input.dada_key.empty());
     CHECK(cfg.async_io);
@@ -289,11 +290,19 @@ TEST_CASE("PipelineConfig::from_toml parses the FDMT device", "[config]") {
 
     {
         std::ofstream out(path);
-        out << "[dedisp]\ndevice = \"cpu\"\ndevice_id = 0\n";
+        out << "[dedisp]\ndevice = \"cpu\"\nnthreads = 4\ndevice_id = 0\n";
     }
     const auto cpu = PipelineConfig::from_toml(path);
     CHECK(cpu.dedisp.device == dmt::Backend::kCPU);
+    CHECK(cpu.dedisp.nthreads == 4);
     CHECK(cpu.dedisp.device_id == 0);
+    std::remove(path.c_str());
+
+    {
+        std::ofstream out(path);
+        out << "[dedisp]\nnthreads = 0\n";
+    }
+    CHECK_THROWS_AS(PipelineConfig::from_toml(path), std::invalid_argument);
     std::remove(path.c_str());
 
     {
@@ -311,12 +320,17 @@ TEST_CASE("PipelineConfig::from_toml parses the FDMT device", "[config]") {
     std::remove(path.c_str());
 }
 
-TEST_CASE("PipelineConfig::from_toml rejects subband_levels above 2",
+TEST_CASE("PipelineConfig::from_toml accepts deep sub-band searches",
           "[config]") {
     const std::string path = "config_test_bad_subband.toml";
     {
         std::ofstream out(path);
-        out << "[search]\nsubband_levels = 3\n";
+        out << "[search]\nsubband_levels = 4\n";
+    }
+    CHECK(PipelineConfig::from_toml(path).search.subband_levels == 4);
+    {
+        std::ofstream out(path);
+        out << "[search]\nsubband_levels = 17\n";
     }
     CHECK_THROWS_AS(PipelineConfig::from_toml(path), std::invalid_argument);
     std::remove(path.c_str());

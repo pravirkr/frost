@@ -331,8 +331,8 @@ TEST_CASE("HDF5 magic selects the filterbank reader without a .h5 suffix",
     CHECK(gulp == cube);
 
     frost::config::InputConfig input;
-    input.sigproc_file = file.path;
-    auto opened        = frost::pipeline::open_input(input);
+    input.files = {file.path};
+    auto opened = frost::pipeline::open_input(input);
     CHECK(opened.nchans() == 4);
     CHECK(opened.sample_type() == psrio::SampleType::kUInt8);
     std::vector<std::uint8_t> via_open(4);

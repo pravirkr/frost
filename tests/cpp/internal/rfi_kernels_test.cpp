@@ -1,6 +1,7 @@
 #include "lib/cpu/rfi_kernels.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <random>
@@ -12,6 +13,8 @@
 #include <psrio/packed.hpp>
 
 #include <frost/common/policies.hpp>
+
+#include "lib/cpu/bandpass_kernels.hpp"
 using frost::DataType;
 using frost::IndexType;
 using frost::SizeType;
@@ -119,4 +122,34 @@ TEST_CASE("Codec reads the sigproc packing and round-trips every dtype",
     CHECK(kernels::Codec<DataType::kUInt8>::quantise(-4.0F) == 0.0F);
     CHECK(kernels::Codec<DataType::kUInt2>::quantise(2.6F) == 3.0F);
     CHECK(kernels::Codec<DataType::kFloat32>::quantise(-4.25F) == -4.25F);
+}
+
+TEST_CASE("bandpass refinement keeps a real scale for a railed channel",
+          "[rfi][bandpass]") {
+    // A channel stuck at one code but for rare excursions (CryoPAF 2-bit
+    // GPS channels after 8-bit requantisation): the MAD is 0 and the
+    // second clip keeps only the stuck code. Its centred sum of squares
+    // is rounding residue; the scale must not collapse to it.
+    std::vector<float> v;
+    v.insert(v.end(), 4231, 0.0F);
+    v.insert(v.end(), 145, 5.0F);
+    v.insert(v.end(), 13, 20.0F);
+    std::shuffle(v.begin(), v.end(), std::mt19937(3));
+    v.resize(3125); // the rows the bandpass samples
+    const auto zeros = std::ranges::count(v, 0.0F);
+    const auto fives = std::ranges::count(v, 5.0F);
+    float loc        = 0.0F; // remedian median
+    float scale      = 0.0F; // remedian MAD
+    REQUIRE(frost::prepare::rfi::detail::refine_bandpass(v.data(), v.size(), 1,
+                                                         loc, scale));
+    // The first clip (4.5 sigma of the full rms) keeps the zeros and fives:
+    // their mean and rms; the second keeps only zeros and stops there.
+    const double n    = static_cast<double>(zeros + fives);
+    const double mean = 5.0 * static_cast<double>(fives) / n;
+    const double rms =
+        std::sqrt((static_cast<double>(zeros) * mean * mean +
+                   static_cast<double>(fives) * (5.0 - mean) * (5.0 - mean)) /
+                  n);
+    CHECK(loc == Catch::Approx(mean).epsilon(1e-6));
+    CHECK(scale == Catch::Approx(rms).epsilon(1e-6));
 }

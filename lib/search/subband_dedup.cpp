@@ -139,10 +139,23 @@ bool on_same_curve(const Giant& a,
             return false;
         }
     }
-    const double shift =
+    // The DMs passed the gate above, so align the narrow row at every DM
+    // between the two rows' DMs: a pulse whose narrow-band emission fits a
+    // slightly different DM (spectro-temporal drift, intra-band smearing)
+    // projects a time off by the delay of that DM difference across the
+    // bands. The narrow row matches when that interval of aligned times
+    // comes within the window of the wide row's time.
+    const double shift_wide =
         subband_time_shift_samples(wide.dm, wide.f_low, narrow.f_low, tsamp);
-    const double aligned = static_cast<double>(narrow.samp_idx) + shift;
-    const double delta = std::abs(aligned - static_cast<double>(wide.samp_idx));
+    const double shift_narrow =
+        subband_time_shift_samples(narrow.dm, wide.f_low, narrow.f_low, tsamp);
+    const double narrow_time = static_cast<double>(narrow.samp_idx);
+    const double lo          = narrow_time + std::min(shift_wide, shift_narrow);
+    const double hi          = narrow_time + std::max(shift_wide, shift_narrow);
+    const double wide_time   = static_cast<double>(wide.samp_idx);
+    const double delta       = wide_time < lo
+                                   ? lo - wide_time
+                                   : (wide_time > hi ? wide_time - hi : 0.0);
     const double widest =
         static_cast<double>(std::max(boxcar_width(wide), boxcar_width(narrow)));
     const double time_window = static_cast<double>(tol.time_tol) * widest;
@@ -194,6 +207,13 @@ double subband_dm_step(float f_low, float f_high, float tsamp) noexcept {
 std::vector<Giant> SubbandDedupPlan::execute(std::span<const Giant> candidates,
                                              const ClusterTolerances& tol,
                                              float tsamp) const {
+    return merge(candidates, groups(candidates, tol, tsamp));
+}
+
+std::vector<SizeType>
+SubbandDedupPlan::groups(std::span<const Giant> candidates,
+                         const ClusterTolerances& tol,
+                         float tsamp) const {
     const SizeType n = candidates.size();
     if (n == 0) {
         return {};
@@ -258,7 +278,18 @@ std::vector<Giant> SubbandDedupPlan::execute(std::span<const Giant> candidates,
         SizeType& first = first_member[group_of[i]];
         first           = std::min(first, i);
     }
+    for (SizeType i = 0; i < n; ++i) {
+        group_of[i] = first_member[group_of[i]];
+    }
+    return group_of;
+}
 
+std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
+                                           std::span<const SizeType> labels) {
+    if (labels.size() != candidates.size()) {
+        throw std::invalid_argument("sub-band dedup labels do not match");
+    }
+    const SizeType n = candidates.size();
     struct Group {
         Giant winner;
         float best_snr      = 0.0F;
@@ -270,7 +301,7 @@ std::vector<Giant> SubbandDedupPlan::execute(std::span<const Giant> candidates,
     std::map<SizeType, Group> best;
     for (SizeType i = 0; i < n; ++i) {
         const auto& cand      = candidates[i];
-        const SizeType label  = first_member[group_of[i]];
+        const SizeType label  = labels[i];
         auto [it, inserted]   = best.try_emplace(label);
         Group& group          = it->second;
         const float cand_best = cand.best_snr();

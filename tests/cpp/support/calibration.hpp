@@ -383,11 +383,26 @@ struct RecoveryRun {
     SizeType raw_count = 0, final_count = 0, masked = 0, broad = 0;
     SizeType narrow = 0, fallbacks = 0, reused = 0;
 };
+// 8-bit search input as `--waterfall-nbits` would give it, written here
+// independently of frost's quantiser: code = 128 + per_sigma * z, rounded
+// half up and clipped to a byte; its noise is per_sigma with the rounding's
+// 1/12 code^2 in quadrature.
+inline uint8_t waterfall_code(float z, float per_sigma) {
+    const double y = 128.0 + (static_cast<double>(per_sigma) * z);
+    return static_cast<uint8_t>(std::floor(std::clamp(y, 0.0, 255.0) + 0.5));
+}
+inline float waterfall_code_sigma(float per_sigma) {
+    return static_cast<float>(
+        std::sqrt((static_cast<double>(per_sigma) * per_sigma) + (1.0 / 12.0)));
+}
+
 // The same public stages and settings drive baseline and stress studies.
+// `codes_per_sigma` > 0 searches the calibrated waterfall as 8-bit codes.
 inline RecoveryRun run_recovery(
     const Scenario& scenario,
     const Observation& observation,
-    const std::function<void(const frost::search::Giant&)>& record = {}) {
+    const std::function<void(const frost::search::Giant&)>& record = {},
+    float codes_per_sigma                                          = 0.0F) {
     const auto fdmt_plan = frost::dedisp::make_dmt_fdmt_plan(observing_setup());
     frost::config::SearchConfig cfg;
     cfg.boxcar_max       = 16;
@@ -400,10 +415,18 @@ inline RecoveryRun run_recovery(
     search.detect_thresh    = cfg.detect_thresh;
     search.max_candidates   = cfg.max_candidates;
     search.max_cands_per_dm = cfg.max_cands_per_dm;
+    if (codes_per_sigma > 0.0F) {
+        search.input_nbits    = 8;
+        search.input_mean     = 128.0F;
+        search.noise_sigma    = waterfall_code_sigma(codes_per_sigma);
+        search.per_call_masks = true;
+    }
     dmt::algorithms::FDMTBoxcar engine(fdmt_plan, search);
+    std::vector<uint8_t> codes;
     RFICleaner cleaner(scenario.config, layout(), 2.0F);
     frost::search::CandidatePostprocessPlan postprocess(
-        cfg, {kChannels, kTsamp, kChannelStep});
+        cfg, {kChannels, kTsamp, kChannelStep,
+              kFirstFrequency - (kChannelStep / 2)});
     std::vector<Recovery> recovered(std::size(kPulses));
     SizeType raw_count = 0, final_count = 0, masked = 0, broad = 0;
     auto consume = [&](dmt::CandidateResultView found, SizeType end,
@@ -478,8 +501,16 @@ inline RecoveryRun run_recovery(
             reused += cleaner.report().calibration_reused;
             kill_mask = cleaner.channel_mask();
         }
-        consume(engine.execute(normalized, kill_mask), begin + valid, valid,
-                false);
+        if (codes_per_sigma > 0.0F) {
+            codes.resize(normalized.size());
+            for (SizeType i = 0; i < normalized.size(); ++i)
+                codes[i] = waterfall_code(normalized[i], codes_per_sigma);
+            consume(engine.execute(std::span<const uint8_t>(codes), kill_mask),
+                    begin + valid, valid, false);
+        } else {
+            consume(engine.execute(normalized, kill_mask), begin + valid, valid,
+                    false);
+        }
     }
     consume(engine.drain(), observation.nsamps, 0, true);
     return {std::move(recovered),

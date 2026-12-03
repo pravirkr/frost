@@ -1,37 +1,12 @@
+#include <cstdint>
+#include <random>
+#include <vector>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <frost/prepare/rfi.hpp>
 
 #include "lib/prepare/device_rfi.hpp"
-
-TEST_CASE("default integer neighbour is the device RFI path", "[device]") {
-    using frost::pipeline::device::DeviceRfi;
-    using frost::pipeline::device::kFloatFillAbsTol;
-    frost::prepare::rfi::RfiConfig cfg;
-    CHECK(DeviceRfi::default_integer_neighbour(cfg, frost::DataType::kUInt8));
-    CHECK(DeviceRfi::default_integer_neighbour(cfg, frost::DataType::kUInt4));
-    CHECK_FALSE(
-        DeviceRfi::default_integer_neighbour(cfg, frost::DataType::kFloat32));
-
-    cfg.fill = frost::prepare::rfi::FillMode::kNoise;
-    CHECK_FALSE(
-        DeviceRfi::default_integer_neighbour(cfg, frost::DataType::kUInt8));
-    cfg.fill    = frost::prepare::rfi::FillMode::kNeighbour;
-    cfg.zero_dm = frost::prepare::rfi::ZeroDMMode::kSubtract;
-    CHECK_FALSE(
-        DeviceRfi::default_integer_neighbour(cfg, frost::DataType::kUInt8));
-    cfg.zero_dm = frost::prepare::rfi::ZeroDMMode::kZdot;
-    CHECK_FALSE(
-        DeviceRfi::default_integer_neighbour(cfg, frost::DataType::kUInt8));
-    cfg.zero_dm  = frost::prepare::rfi::ZeroDMMode::kOff;
-    cfg.equalize = true;
-    CHECK_FALSE(
-        DeviceRfi::default_integer_neighbour(cfg, frost::DataType::kUInt8));
-    // fill=noise, zero-DM, zdot and equalise are not bit-exact. A device
-    // comparison of those passes uses this absolute margin on the unpacked
-    // sample. They stay on the host cleaner.
-    CHECK(kFloatFillAbsTol == 1.0e-3F);
-}
 
 TEST_CASE("broadband flags use whole-series noise and retain existing flags",
           "[device][rfi][mad]") {
@@ -52,4 +27,28 @@ TEST_CASE("broadband flags use whole-series noise and retain existing flags",
     for (frost::SizeType t = 0; t < kCount; ++t) {
         CHECK(flags[t] == (t == 10 || t == 6000 || t == 7000 ? 1 : 0));
     }
+}
+
+TEST_CASE("broadband boxcars use each width's own noise on red series",
+          "[device][rfi][mad]") {
+    // White noise plus a slower random walk-like component: boxcar sums
+    // grow faster than sqrt(width). A 64-sample burst must still be found,
+    // and red noise alone must not be flagged wholesale.
+    constexpr frost::SizeType kCount = 65536;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> white(0.0F, 1.0F);
+    std::vector<float> series(kCount);
+    float red = 0.0F;
+    for (auto& v : series) {
+        red = 0.98F * red + 0.4F * white(rng);
+        v   = white(rng) + red;
+    }
+    for (frost::SizeType t = 40000; t < 40064; ++t)
+        series[t] += 15.0F; // about 6 sigma of the width-64 sums
+    std::vector<uint8_t> flags(kCount, 0);
+    const auto count = frost::pipeline::device::broadband_time_flags(
+        series, kCount, 5, 64, flags);
+    // Scaling the width-1 noise by sqrt(width) flagged most of this series.
+    CHECK(count < kCount / 100);
+    CHECK(flags[40032] == 1);
 }

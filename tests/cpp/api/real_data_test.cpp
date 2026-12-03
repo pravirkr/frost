@@ -69,7 +69,7 @@ void inject(const std::filesystem::path& dst) {
         static_cast<std::size_t>(it - raw.begin()) + kEnd.size();
 
     frost::config::InputConfig input;
-    input.sigproc_file       = data_file().string();
+    input.files              = {data_file().string()};
     const auto src           = frost::pipeline::open_input(input);
     const auto nch           = static_cast<std::size_t>(src.nchans());
     const double ts          = src.tsamp();
@@ -105,9 +105,9 @@ std::vector<Row> run(const std::string& fil,
                      const std::filesystem::path& out_dir,
                      frost::SizeType levels) {
     frost::config::PipelineConfig cfg;
-    cfg.input.sigproc_file = fil;
-    cfg.dedisp.dm_max      = 250.0F;
-    cfg.search.boxcar_max  = 32;
+    cfg.input.files       = {fil};
+    cfg.dedisp.dm_max     = 250.0F;
+    cfg.search.boxcar_max = 32;
     // This recording needs channel-outlier rejection before analytical
     // normalization; production RFI defaults remain unchanged.
     cfg.rfi.moments.enabled = true;

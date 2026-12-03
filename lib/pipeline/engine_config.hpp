@@ -1,0 +1,113 @@
+#pragma once
+
+// How Pipeline constructs FDMTBoxcar, shared with the memory planner so
+// that FDMTBoxcar::estimate_memory() sees exactly the constructor's
+// arguments.
+
+#include <algorithm>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include <dmt/common/backend.hpp>
+#include <dmt/common/candidate.hpp>
+#include <dmt/common/plans.hpp>
+#include <omp.h>
+
+#include <frost/config/config.hpp>
+
+#include "lib/prepare/waterfall_codes.hpp"
+
+namespace frost::pipeline::engine {
+
+inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
+    dmt::BoxcarConfig out;
+    out.max_boxcar       = cfg.boxcar_max;
+    out.wtsp             = cfg.wtsp;
+    out.use_trapezoid    = cfg.use_trapezoid;
+    out.detect_thresh    = cfg.detect_thresh;
+    out.noise_sigma      = 1.0F;
+    out.peak_mode        = cfg.peak_mode;
+    out.max_candidates   = cfg.max_candidates;
+    out.max_cands_per_dm = cfg.max_cands_per_dm;
+    out.overflow_policy  = cfg.overflow_policy;
+    out.skip_cold_prefix = true;
+    out.input_nbits      = 32;
+    out.input_mean       = 0.0F;
+    if (cfg.waterfall_nbits == 8) {
+        // Codes of the calibrated waterfall (lib/prepare/waterfall_codes.hpp):
+        // killed channels read the whole-number mean code.
+        out.input_nbits = 8;
+        out.input_mean  = prepare::codes::kMean;
+        out.noise_sigma = prepare::codes::noise_sigma();
+    }
+    // Any gulp can pass its own kill mask (dead channels are found in every
+    // run), so its noise tables are reserved and estimated up front rather
+    // than charged at the first changed mask.
+    out.per_call_masks = true;
+    return out;
+}
+
+inline int effective_threads(const config::DedispConfig& cfg) noexcept {
+    return cfg.device == dmt::Backend::kCPU ? std::max(cfg.nthreads, 1) : 1;
+}
+
+inline dmt::Exec execution(const config::DedispConfig& cfg) {
+    return {.backend  = cfg.device,
+            .nthreads = effective_threads(cfg),
+            .device   = cfg.device == dmt::Backend::kCPU ? 0 : cfg.device_id};
+}
+
+// Pins this thread's OpenMP team size for the scope and restores the caller's
+// count on exit, so explicit `nthreads` supersedes OMP_NUM_THREADS.
+class ThreadScope {
+public:
+    explicit ThreadScope(int threads) noexcept
+        : m_saved(omp_get_max_threads()) {
+        omp_set_num_threads(std::max(threads, 1));
+    }
+    ~ThreadScope() { omp_set_num_threads(m_saved); }
+    ThreadScope(const ThreadScope&)            = delete;
+    ThreadScope& operator=(const ThreadScope&) = delete;
+
+private:
+    int m_saved;
+};
+
+// Samples of history a plan needs before its first full output: the
+// largest delay plus, with chan_dm, the level-0 causal delay.
+inline SizeType plan_lag(const dmt::plans::FDMTPlan& plan) {
+    return static_cast<SizeType>(plan.get_dt_max()) +
+           static_cast<SizeType>(plan.get_level0_causal_delay());
+}
+
+// DM rows FDMTBoxcar scores over every searched plane: each sub-band's
+// own trials (fewer in narrow bands), or the plan's pruned selection.
+inline SizeType searched_rows(const dmt::plans::FDMTPlan& plan) {
+    const auto& pc       = plan.get_container();
+    const SizeType root  = plan.get_niters();
+    const SizeType depth = plan.get_subband_depth();
+    SizeType rows        = 0;
+    for (SizeType l = root - depth; l <= root; ++l) {
+        for (const auto& grid : pc.grids[l])
+            rows +=
+                grid.search_rows.empty() ? grid.ndt : grid.search_rows.size();
+    }
+    return rows;
+}
+
+// FDMT order (low frequency first) for an RFI mask in input channel order.
+// Empty when it matches `same`, so dmt keeps its constructor-mask path.
+inline std::span<const uint8_t> fdmt_kill_mask(std::span<const uint8_t> mask,
+                                               std::span<const uint8_t> same,
+                                               bool descending,
+                                               std::vector<uint8_t>& out) {
+    if (std::ranges::equal(mask, same))
+        return {};
+    out.assign(mask.begin(), mask.end());
+    if (descending)
+        std::ranges::reverse(out);
+    return out;
+}
+
+} // namespace frost::pipeline::engine
