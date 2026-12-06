@@ -52,15 +52,50 @@ then does three things:
 
 1. dedisperses each subband coherently at a few coarse DMs;
 2. dedisperses the channels of each coarse DM with FDMT, at fine DM steps;
-3. searches every fine DM with boxcars up to `--boxcar-max` output samples.
+3. searches every fine DM with boxcars up to `--boxcar-max` output samples
+   (default 128, unlike the intensity search's 4096).
 
 Each channel is normalised to zero mean and unit noise within a block. On a
 GPU, each block is uploaded once and searched on the device. The last, short
 block is searched as it is, without padding.
 
+## RFI excision
+
+Inside the search the channels are already dedispersed, so a broad-band
+burst at zero DM is smeared over the sweep. frost therefore looks for RFI
+in a zero-DM view of the voltages before they are searched:
+
+1. Each stretch of voltages is channelised into a filterbank view with the
+   search's own channels (*n_p* per subband, which must be even and at
+   least 8) and rows of about 0.5 ms, on the GPU for a GPU run.
+2. The intensity search's RFI cleaner analyses the view, with the
+   `[rfi]` strategies that flag channels or time samples: dead channels,
+   `moments`, `iqrm` and `mask_grow` for channels, `broad`, `dropout` and
+   whole-band `kadane_spectrum` for time. `frost baseband` turns `moments`
+   and `iqrm` on unless the configuration file sets them. Cell-level
+   excision, fills, zero-DM filtering and equalisation do not apply.
+3. Flagged time samples, and samples the recorder lost, are overwritten in
+   the ring with noise that matches each subband's polarisations in level
+   and in the sample encoding (2, 4 or 8 bits), before any block reads them.
+4. Each search block leaves out the channels the cleaner flagged in the
+   data that block reads, subband by subband. The analysis therefore runs
+   ahead of the search by a block and the largest subband offset.
+
+The search re-prepares its noise model whenever the channel mask changes,
+which is expensive, so blocks are long: frost asks for blocks of which at
+least 90% is new output (the rest is the overlap the next block reads
+again), and the mask changes at most once per block. If the memory pool
+cannot hold such blocks, frost tries 75%, 50% and 25% in turn and logs a
+warning: shorter blocks mean more mask changes and a slower search. On the
+first 22.9 s of scan 0006 of AGBT24B_066_01 (96 subbands of 64 channels,
+blocks of 1.7 s) about 21% of the channels were left out on average.
+
 `--zap-freqs` removes frequency ranges from every block before the channel
-statistics. The other RFI strategies of the intensity search do not apply to
-raw voltages.
+statistics, at the search's own frequency resolution.
+
+A switched calibration noise diode is not RFI: it changes the power of the
+whole band about half of the time, and the search responds to its edges at
+every DM.
 
 ## Candidates
 
@@ -76,8 +111,9 @@ DM trials, block and stride, and the time of output sample 0).
 
 ## Memory
 
-The ring holds the largest subband offset plus one block and one stride of
-voltages for every subband. That grows with `--dm-min` and with the
-bandwidth. `-v` logs its size and the engine's memory. dmt sizes the block to
+The ring holds the largest subband offset plus one block, one stride and
+one RFI analysis block of voltages for every subband. That grows with
+`--dm-min`, with the bandwidth and with the block, which is long (see
+"RFI excision"). `-v` logs its size and the engine's memory. dmt sizes the block to
 fit the memory pool: the device on a GPU run, host RAM on a CPU run, or
 `--memory-mib`. The pool keeps 10% headroom and also holds frost's buffers.

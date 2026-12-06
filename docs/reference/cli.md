@@ -161,13 +161,18 @@ ones listed after it. An intensity-only option, on the command line or in a
 |---|---|---|---|
 | `--file PATH...` | | `input.files` | GUPPI RAW files of one scan: every bank's files, in any order. Banks are joined in frequency and trimmed to their common time span. |
 | `--sideband SIDE` | required | `baseband.sideband` | `upper` or `lower`. Headers do not record it; GBT Breakthrough Listen data are `lower`. The wrong one searches noise. |
-| `--tsamp US` | required | `baseband.tsamp` | Target time resolution in microseconds. It is rounded to *n_p* subband samples, and the search has *n_p* channels per subband. |
+| `--tsamp US` | required | `baseband.tsamp` | Target time resolution in microseconds. It is rounded to *n_p* subband samples, and the search has *n_p* channels per subband. The RFI view uses the same channels (*n_p* in `[1, 4096]`). |
 | `--freq-range LO HI` | all subbands | `baseband.freq_range` | Search only the subbands whose centre lies in `LO`..`HI` MHz; the rest are not read. |
 | `--zap-freqs LO HI` | | `rfi.zap_freqs` | Remove `LO`..`HI` MHz from every block before the channel statistics. Repeatable. |
+| `--boxcar-max N` | `128` | `search.boxcar_max` | Widest matched filter, output samples (at most 4096). |
+| `--rfi-moments`, `--no-rfi-moments` | on | `rfi.moments.enabled` | Mask channels with outlying temporal moments on the view (on by default in baseband). |
+| `--rfi-iqrm`, `--no-rfi-iqrm` | on | `rfi.iqrm.enabled` | Mask channels flagged by IQRM on their standard deviation on the view (on by default in baseband). |
 
 Shared with the intensity search: `--config`, `-v`, `--dm-min`, `--dm-max`,
-`--device`, `--nthreads`, `--device-id`, `--memory-mib`, `--boxcar-max`
-(output samples), `--wtsp`, `--peak-mode`, `--detect-thresh`,
+`--baseline-length`, `--clean-broad`, `--rfi-tol` (broad-band threshold on the
+view), `--rfi-broad-boxcar-max`, `--rfi-dropout`, `--rfi-mask-grow`,
+`--rfi-kadane-spectrum`, `--device`, `--nthreads`, `--device-id`,
+`--memory-mib`, `--wtsp`, `--peak-mode`, `--detect-thresh`,
 `--max-candidates` and `--max-cands-per-dm` (per block), `--overflow-policy`,
 `--max-pending-candidates`, `--cand-sep-time`, `--cand-sep-filter`,
 `--cand-sep-dm`, `--cand-sep-dm-smear`, `--max-giant-rate`, `--cluster-mode`,

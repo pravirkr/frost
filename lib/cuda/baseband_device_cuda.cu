@@ -100,4 +100,46 @@ BasebandUpload::upload(dmt::Stream stream) {
 
 SizeType BasebandUpload::device_bytes() const noexcept { return m_impl->total; }
 
+class DeviceFloats::Impl {
+public:
+    Impl(dmt::Backend backend, int device_id, SizeType count)
+        : device{backend, device_id} {
+        if (backend != kGpuBackend)
+            throw std::invalid_argument("unavailable GPU backend");
+        FROST_CUDA_CHECK(cudaSetDevice(device_id));
+        dev.resize(count);
+    }
+
+    dmt::Device device;
+    gpu::DeviceVector<float> dev;
+};
+
+DeviceFloats::DeviceFloats(dmt::Backend backend, int device_id, SizeType count)
+    : m_impl(std::make_unique<Impl>(backend, device_id, count)) {}
+DeviceFloats::DeviceFloats(DeviceFloats&&) noexcept            = default;
+DeviceFloats& DeviceFloats::operator=(DeviceFloats&&) noexcept = default;
+DeviceFloats::~DeviceFloats()                                  = default;
+
+dmt::DeviceSpan<float> DeviceFloats::device() {
+    return {thrust::raw_pointer_cast(m_impl->dev.data()), m_impl->dev.size(),
+            m_impl->device};
+}
+
+void DeviceFloats::download(std::span<float> host, dmt::Stream stream) {
+    if (stream.native == nullptr)
+        throw std::invalid_argument(
+            "baseband download needs the pipeline's explicit stream");
+    if (host.size() > m_impl->dev.size())
+        throw std::invalid_argument("baseband download larger than buffer");
+    auto* queue = static_cast<cudaStream_t>(stream.native);
+    FROST_CUDA_CHECK(cudaMemcpyAsync(
+        host.data(), thrust::raw_pointer_cast(m_impl->dev.data()),
+        host.size() * sizeof(float), cudaMemcpyDeviceToHost, queue));
+    FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
+}
+
+SizeType DeviceFloats::device_bytes() const noexcept {
+    return m_impl->dev.size() * sizeof(float);
+}
+
 } // namespace frost::pipeline::device

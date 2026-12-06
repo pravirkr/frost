@@ -149,6 +149,12 @@ struct SearchConfig {
 // baseband search must be told; kUnset is refused there.
 enum class Sideband : uint8_t { kUnset, kUpper, kLower };
 
+// `frost baseband`'s --boxcar-max when neither the command line nor the
+// configuration file sets search.boxcar_max (docs/decisions.md). The
+// subcommand also turns on the moments and IQRM channel strategies unless
+// the configuration file sets them.
+inline constexpr SizeType kBasebandBoxcarMax = 128;
+
 // Settings read only by `frost baseband` (coherent search of raw voltages
 // with dmt's CohFDMTBoxcar). In an intensity run they keep their defaults.
 struct BasebandConfig {

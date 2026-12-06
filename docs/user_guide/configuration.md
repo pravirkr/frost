@@ -66,7 +66,7 @@ subband_max_snr_loss = 0.0  # (0, 1): prune sub-band trials; 0 searches all
 dm_nbits       = 32         # FDMT writes float32; only 32 is accepted
 
 [search]
-boxcar_max             = 4096          # widest matched filter, samples (<= 4096)
+boxcar_max             = 4096          # widest matched filter, samples (<= 4096; 128 in frost baseband)
 wtsp                   = 2.0           # width spacing: 2 doubles, 1 every width
 use_trapezoid          = false         # trapezoids for widths >= 3
 detect_thresh          = 6.0           # S/N threshold
@@ -120,7 +120,7 @@ enabled          = false
 min_std_fraction = 0.1
 
 [rfi.moments]
-enabled      = false
+enabled      = false        # true in frost baseband unless set here
 threshold    = 4.0
 mean         = true
 std          = true
@@ -130,7 +130,7 @@ autocorr     = true
 kurtosis_max = 0.0
 
 [rfi.iqrm]
-enabled   = false
+enabled   = false           # true in frost baseband unless set here
 threshold = 3.0
 radius    = 0               # 0 = nchans / 10
 

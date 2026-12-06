@@ -12,10 +12,17 @@ the library API.
 
 - `frost baseband`: coherent search of GUPPI RAW voltages with dmt's
   `CohFDMTBoxcar`, with its own options. Pass every bank's files of a scan;
-  `--sideband` and `--tsamp` are required, and `--freq-range` keeps only the
-  subbands in range. The candidates go through the same clustering and
-  `.cand` output, and `--provenance` records the stream and the search plan
-  (`[baseband]` configuration table).
+  `--sideband` and `--tsamp` are required, `--freq-range` keeps only the
+  subbands in range, and `--boxcar-max` defaults to 128. The candidates go
+  through the same clustering and `.cand` output, and `--provenance`
+  records the stream and the search plan (`[baseband]` configuration
+  table). RFI is found in a zero-DM view of the
+  voltages, channelised like the search, by the `[rfi]` channel and time
+  strategies (`moments` and `iqrm` on by default): flagged times and
+  samples the recorder lost are replaced with matched noise, and flagged
+  channels are masked per search block. Blocks are long (90% new output,
+  less with a warning when the memory pool cannot hold them), so the mask
+  changes rarely.
 - `--nthreads` (`dedisp.nthreads`, default `1`): explicit OpenMP thread
   count on `--device cpu`, overriding `OMP_NUM_THREADS`. On `cuda` and
   `hip`, `nthreads` is fixed to `1` (values above `1` are clamped with a

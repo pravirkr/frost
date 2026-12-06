@@ -13,6 +13,7 @@
 #include <fmt/core.h>
 #include <fmt/ranges.h>
 #include <spdlog/spdlog.h>
+#include <toml++/toml.h>
 
 #include <frost/common/version.hpp>
 #include <frost/config/config.hpp>
@@ -233,6 +234,14 @@ int run_baseband(frost::config::PipelineConfig cfg,
         throw;
     }
     return 0;
+}
+
+// Whether the TOML file at `path` (empty: none) sets the dotted `key`.
+bool config_sets(const std::string& path, std::string_view key) {
+    if (path.empty())
+        return false;
+    const auto doc = toml::parse_file(path);
+    return doc.at_path(key).node() != nullptr;
 }
 
 } // namespace
@@ -548,6 +557,38 @@ int main(int argc, char** argv) {
                    "Remove LO..HI MHz from every block (inclusive); "
                    "repeatable")
         ->allow_extra_args(false);
+    bb->add_option("--baseline-length", cfg.baseline_length,
+                   "RFI view bandpass baseline window in seconds");
+    bool bb_clean_broad      = rfi.broad.enabled;
+    auto* bb_clean_broad_opt = bb->add_flag(
+        "--clean-broad,!--no-clean-broad", bb_clean_broad,
+        "Broad-band (zero-DM time-sample) RFI excision on the view");
+    float bb_rfi_tol = rfi.broad.threshold;
+    auto* bb_rfi_tol_opt =
+        bb->add_option("--rfi-tol", bb_rfi_tol,
+                       "Broad-band RFI threshold on the view (sigma)");
+    bb->add_option("--rfi-broad-boxcar-max", rfi.broad.boxcar_max,
+                   "Widest zero-DM boxcar the broad-band cleaner flags");
+    bool bb_dropout = rfi.dropout.enabled;
+    auto* bb_dropout_opt =
+        bb->add_flag("--rfi-dropout,!--no-rfi-dropout", bb_dropout,
+                     "Flag dropped/blanked time samples");
+    bool bb_moments = true;
+    auto* bb_moments_opt =
+        bb->add_flag("--rfi-moments,!--no-rfi-moments", bb_moments,
+                     "Mask channels with outlying mean/std/skewness/kurtosis/"
+                     "autocorrelation (on by default in baseband)");
+    bool bb_iqrm      = true;
+    auto* bb_iqrm_opt = bb->add_flag(
+        "--rfi-iqrm,!--no-rfi-iqrm", bb_iqrm,
+        "Mask channels flagged by IQRM on their standard deviation "
+        "(on by default in baseband)");
+    bb->add_option("--rfi-mask-grow", rfi.mask_grow,
+                   "Widen moments/IQRM channel masks by N channels each side");
+    bool bb_kadane_spectrum      = rfi.kadane_spectrum.enabled;
+    auto* bb_kadane_spectrum_opt = bb->add_flag(
+        "--rfi-kadane-spectrum,!--no-rfi-kadane-spectrum", bb_kadane_spectrum,
+        "Flag whole-band runs across frequency in each view spectrum (Kadane)");
     bb->add_option("--device", device_name, "Execution backend (cpu|cuda|hip)");
     bb->add_option("--nthreads", cfg.dedisp.nthreads,
                    "OpenMP threads on CPU (default 1; overrides "
@@ -558,8 +599,11 @@ int main(int argc, char** argv) {
     bb->add_option("--memory-mib", cfg.memory_limit_mib,
                    "Memory limit in MiB for the selected backend (RAM on CPU, "
                    "device memory on GPU); 0 automatic");
-    bb->add_option("--boxcar-max", cfg.search.boxcar_max,
-                   "Maximum boxcar width (output samples)");
+    auto* bb_boxcar_opt =
+        bb->add_option("--boxcar-max", cfg.search.boxcar_max,
+                       fmt::format("Maximum boxcar width (output samples); "
+                                   "default {}",
+                                   frost::config::kBasebandBoxcarMax));
     bb->add_option("--wtsp", cfg.search.wtsp,
                    "Boxcar width spacing (>=1). 2 doubles, 1 is every "
                    "integer, 1.5 is geometric");
@@ -649,7 +693,31 @@ int main(int argc, char** argv) {
             cfg.output.provenance = bb_provenance;
         if (bb_profile_opt->count() > 0)
             cfg.profile = bb_profile;
+        if (bb_clean_broad_opt->count() > 0)
+            cfg.rfi.broad.enabled = bb_clean_broad;
+        if (bb_rfi_tol_opt->count() > 0)
+            cfg.rfi.broad.threshold = bb_rfi_tol;
+        if (bb_dropout_opt->count() > 0)
+            cfg.rfi.dropout.enabled = bb_dropout;
+        if (bb_kadane_spectrum_opt->count() > 0)
+            cfg.rfi.kadane_spectrum.enabled = bb_kadane_spectrum;
         verbose_count = bb_verbose_count;
+        // Baseband defaults where neither the CLI nor the configuration file
+        // sets them.
+        if (bb_boxcar_opt->count() == 0 &&
+            !config_sets(config_path, "search.boxcar_max")) {
+            cfg.search.boxcar_max = frost::config::kBasebandBoxcarMax;
+        }
+        if (bb_moments_opt->count() > 0) {
+            cfg.rfi.moments.enabled = bb_moments;
+        } else if (!config_sets(config_path, "rfi.moments.enabled")) {
+            cfg.rfi.moments.enabled = true;
+        }
+        if (bb_iqrm_opt->count() > 0) {
+            cfg.rfi.iqrm.enabled = bb_iqrm;
+        } else if (!config_sets(config_path, "rfi.iqrm.enabled")) {
+            cfg.rfi.iqrm.enabled = true;
+        }
     }
     // An input given on the command line replaces the other kind of input
     // a --config file may have set; naming both on the command line stays

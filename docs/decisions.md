@@ -157,6 +157,39 @@ deliberate decision recorded here in the same change.
   (`CohFDMTPlan::get_row_owned()`). The owned rows are numbered without gaps,
   so DM adjacency in clustering spans coarse seams, and DMs come from
   `get_dm(k, r)` in double precision.
+- RFI is found on a zero-DM view of each stretch of voltages (dmt's
+  `BasebandFilterbank`, on the search backend) by the unchanged
+  `RFICleaner`, on the host on every backend: a GPU run downloads the view.
+  This is an exception to the rule in "Platform" that every RFI strategy
+  runs on the device. Inside
+  `CohFDMTBoxcar` the channels are already aligned at a coarse DM, so a
+  zero-DM burst is smeared there; the view is the only place it is a spike.
+- The view has the search's channels (`n_v` = `n_p`), always.
+- Channel RFI follows a two-pass model per search block: the analysis runs
+  ahead, and each block gets one channel mask, all channels flagged in the
+  data that block reads (per subband, its own read window). dmt rebuilds
+  its noise tables for each new mask (0.175 s at 6144 channels and 6629 DM
+  trials), so blocks are long: `min_useful_fraction` 0.9, falling back to
+  0.75, 0.5 and 0.25 (with a warning) when the memory pool cannot hold the
+  block. On scan 0006 the dmt default (0.25, 0.235 s blocks) made 349 mask
+  changes and a 68 s search; 0.9 (1.7 s blocks) makes 14 and 5 s. A mask
+  held over a 2 s chunk instead masked about 45% of the channels against
+  21% per block. Cheaper mask changes are asked of dmt. `frost baseband` turns the
+  `moments` and `iqrm` strategies on unless the configuration file sets
+  them: on scan 0006 they remove the wide-boxcar flood of narrow-band RFI.
+- The cleaner's time flags
+  and the recorder's gaps are written over in the ring with noise matched to
+  each subband's polarisations and components, in the sample encoding,
+  before any block reads them: dmt takes no time mask, and zeros would bias
+  its channel statistics. The noise is seeded per stream sample, so it does
+  not depend on how the stream is read. Cell-level strategies, fills and
+  transforms do not apply.
+- `--boxcar-max` defaults to 128 output samples in baseband mode (4096 in
+  the intensity search), unless the command line or the configuration file
+  sets it. On the first 22.9 s of scan 0006 of AGBT24B_066_01 (DM 495-525,
+  21.85 us), before channel RFI was masked, every value from 256 up
+  overflowed the pending candidates, while pure noise of the same geometry
+  was clean at 1024: wide boxcars picked up narrow-band RFI.
 - `.cand` DMs are written with six decimals in both modes. Fine coherent
   trials can be closer than six significant digits. An intensity DM is the
   shortest decimal of its float trial, so 411.1 is written as 411.100000.

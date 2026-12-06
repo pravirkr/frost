@@ -41,4 +41,27 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
+/**
+ * A device float32 buffer the GPU fills (the RFI filterbank view) and the
+ * host reads back: `download()` copies it on the caller's stream and waits.
+ */
+class DeviceFloats {
+public:
+    DeviceFloats(dmt::Backend backend, int device_id, SizeType count);
+    DeviceFloats(const DeviceFloats&)            = delete;
+    DeviceFloats& operator=(const DeviceFloats&) = delete;
+    DeviceFloats(DeviceFloats&&) noexcept;
+    DeviceFloats& operator=(DeviceFloats&&) noexcept;
+    ~DeviceFloats();
+
+    [[nodiscard]] dmt::DeviceSpan<float> device();
+    /** Copies the first `host.size()` floats to `host` and synchronises. */
+    void download(std::span<float> host, dmt::Stream stream);
+    [[nodiscard]] SizeType device_bytes() const noexcept;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
 } // namespace frost::pipeline::device

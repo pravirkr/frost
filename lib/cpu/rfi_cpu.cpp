@@ -78,8 +78,9 @@ void RFICleaner::Impl::execute(std::span<uint8_t> block, bool validated) {
     }
     if (!validated && is_floating(m_layout.dtype))
         detail::validate_float_samples(block, m_nchans);
-    m_report              = RfiReport{};
-    m_report.nsamps       = nsamps;
+    m_report        = RfiReport{};
+    m_report.nsamps = nsamps;
+    m_time_flags.clear();
     m_mask                = m_static_mask;
     m_report.chans_zapped = detail::count_zeros(m_static_mask);
     m_report.chans_masked = m_report.chans_zapped;
@@ -188,6 +189,7 @@ RFICleaner::Impl::execute_normalized(std::span<uint8_t> block, SizeType valid) {
     const bool short_block =
         valid < std::max(detail::kMinWindow, detail::kMinBlockSamps);
     if (short_block && m_tail_ready) {
+        m_time_flags.clear();
         normalize_short(capacity, valid);
         remove_polynomial(capacity, valid);
         return m_normalized;
@@ -815,6 +817,10 @@ std::span<const float> RFICleaner::execute_normalized(std::span<uint8_t> block,
 
 std::span<const uint8_t> RFICleaner::channel_mask() const {
     return m_impl->channel_mask();
+}
+
+std::span<const uint8_t> RFICleaner::time_flags() const {
+    return m_impl->time_flags();
 }
 
 const RfiReport& RFICleaner::report() const { return m_impl->report(); }

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -8,11 +9,13 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <dmt/algorithms/cfdmt_boxcar.hpp>
 #include <dmt/common/backend.hpp>
+#include <dmt/common/types.hpp>
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
 
@@ -22,10 +25,11 @@
 #include <frost/search/candidate.hpp>
 #include <frost/search/postprocess.hpp>
 
+#include "lib/pipeline/baseband_rfi.hpp"
 #include "lib/pipeline/engine_config.hpp"
 #ifdef FROST_ENABLE_GPU
 #include "lib/pipeline/baseband_device.hpp"
-#include "lib/prepare/device_rfi.hpp"
+#include "lib/prepare/device_rfi.hpp" // WaterfallBuffer: the explicit stream
 #endif
 
 namespace frost::pipeline {
@@ -134,10 +138,13 @@ public:
         m_block          = m_engine.get_block_nsamps();
         m_stride         = m_engine.get_stride_nsamps();
         m_max_offset = *std::max_element(m_offsets.begin(), m_offsets.end());
-        // The ring keeps every sample a block reads, from the block start to
-        // its latest subband's end, plus one read of a stride ahead.
-        m_capacity = m_max_offset + m_block + m_stride;
         allocate_buffers();
+        m_rfi.emplace(m_cfg, m_source, plan, m_exec, m_groups, m_stride);
+        // The ring keeps every sample a block reads, from the block start to
+        // its latest subband's end, one analysis block and one read of a
+        // stride.
+        m_capacity = m_max_offset + m_block + m_stride + m_rfi->view().block;
+        allocate_ring();
         build_notches();
         if (!m_cfg.output.per_gulp_files) {
             m_writer.emplace(std::filesystem::path(m_cfg.output.output_dir) /
@@ -150,6 +157,8 @@ public:
         const auto usage                     = m_engine.get_memory_usage();
         m_profile.engine_reported_bytes      = usage.total();
         m_profile.input_reserved_bytes       = host_buffer_bytes();
+        m_profile.rfi_reserved_bytes         = m_rfi->memory().host;
+        m_profile.device_rfi_reserved_bytes  = m_rfi->memory().device;
         m_profile.postprocess_reserved_bytes = m_postprocess.memory_usage();
         m_profile.threads                    = m_exec.nthreads;
         m_profile.tsamp     = static_cast<float>(plan.get_tbin());
@@ -165,14 +174,13 @@ public:
         const auto start  = Clock::now();
         const auto before = m_read_end;
         const auto need   = m_position + m_max_offset + m_block;
-        while (m_read_end < need && !m_eof)
-            read_chunk();
-        if (m_read_end >= need) {
+        clean_to(need);
+        if (m_clean_end >= need) {
             search_block(m_block + m_max_offset);
             m_position += m_stride;
         } else {
             // End of the stream: the rest is shorter than a block.
-            const auto valid = m_read_end - m_position;
+            const auto valid = m_clean_end - m_position;
             search_tail(valid);
             m_done = true;
             finish();
@@ -196,33 +204,115 @@ private:
         return out;
     }
 
-    // Constructs the engine within the backend's pool (10% headroom) less
-    // frost's own buffers in that pool, which grow with the block the
-    // engine chooses: the budget shrinks by the overshoot until both fit.
+    // At least this fraction of a block is new output, the rest the overlap
+    // the next block reads again. 0.5 balances device/ring memory, I/O copies
+    // and candidate capacity per block; where the memory budget cannot hold
+    // that, 0.25 is tried.
+    static constexpr std::array<float, 2> kUsefulFractions{0.5F, 0.25F};
+
     dmt::algorithms::CohFDMTBoxcar build_engine() {
+        for (std::size_t i = 0; i + 1 < kUsefulFractions.size(); ++i) {
+            bool host_limited = false;
+            try {
+                if (auto config =
+                        plan_engine(kUsefulFractions[i], false, host_limited))
+                    return dmt::algorithms::CohFDMTBoxcar(*config, m_exec);
+            } catch (const dmt::MemoryBudgetError&) {
+                // dmt: that fraction's block is over the budget.
+            }
+            if (host_limited) {
+                spdlog::warn("Blocks with {:.0f}% useful output exceed "
+                             "available host memory; trying {:.0f}% with more "
+                             "overlap",
+                             kUsefulFractions[i] * 100.0F,
+                             kUsefulFractions[i + 1] * 100.0F);
+            } else {
+                spdlog::warn("Blocks with {:.0f}% useful output do not fit in "
+                             "the memory budget; trying {:.0f}% with more "
+                             "overlap (raise --memory-mib to avoid)",
+                             kUsefulFractions[i] * 100.0F,
+                             kUsefulFractions[i + 1] * 100.0F);
+            }
+        }
+        try {
+            bool host_limited = false;
+            return dmt::algorithms::CohFDMTBoxcar(
+                *plan_engine(kUsefulFractions.back(), true, host_limited),
+                m_exec);
+        } catch (const dmt::MemoryBudgetError& e) {
+            throw std::runtime_error(fmt::format(
+                "frost baseband: CohFDMTBoxcar needs at least {:.1f} MiB of {} "
+                "memory but only {:.1f} MiB is available for the engine; "
+                "narrow the DM range, raise --tsamp or --memory-mib",
+                mib(e.required_bytes()),
+                m_exec.backend == dmt::Backend::kCPU ? "host" : "device",
+                mib(e.budget_bytes())));
+        }
+    }
+
+    // Plans the engine within the backend's pool (10% headroom) less frost's
+    // own buffers in that pool, which grow with the block the engine chooses:
+    // the budget shrinks by the overshoot until both fit, without allocating
+    // engine buffers. On a GPU run, also checks available host memory (cgroup
+    // aware), shortening to the next rung before warning. Returns nothing (or
+    // throws, when `last`) if the backend pool cannot hold it.
+    std::optional<dmt::CohFDMTBoxcarConfig>
+    plan_engine(float useful, bool last, bool& host_limited) {
+        host_limited      = false;
         const auto pool   = pool_bytes(m_cfg, m_exec);
         const auto target = pool - (pool / 10);
-        auto budget       = target;
+        const auto postproc =
+            search::CandidatePostprocessPlan::estimate_memory(m_cfg.search);
+        auto budget = target;
         for (int attempt = 0; attempt < 4; ++attempt) {
-            const auto config = make_cohfdmt_config(m_cfg, m_source, budget);
-            dmt::algorithms::CohFDMTBoxcar engine(config, m_exec);
-            const auto block   = engine.get_block_nsamps();
-            const auto stride  = engine.get_stride_nsamps();
-            const auto& offs   = engine.get_plan().get_subband_read_offsets();
+            auto config = make_cohfdmt_config(m_cfg, m_source, budget);
+            config.cfdmt.min_useful_fraction = useful;
+            const auto est =
+                dmt::algorithms::CohFDMTBoxcar::estimate_plan(config, m_exec);
+            const auto block   = est.plan.get_block_nsamps();
+            const auto stride  = est.plan.get_stride_nsamps();
+            const auto& offs   = est.plan.get_subband_read_offsets();
             const auto max_off = *std::max_element(offs.begin(), offs.end());
             const auto nsub    = static_cast<SizeType>(m_source.nchan());
-            // In the backend's pool: the device copy of a block on a GPU;
-            // on the CPU the ring, the read chunk and the block staging.
-            const auto own =
-                m_exec.backend == dmt::Backend::kCPU
-                    ? nsub * m_slot *
-                          ((max_off + block + stride) + stride + block)
-                    : nsub * m_slot * block;
-            const auto used = engine.get_memory_usage().budgeted() + own;
-            if (used <= target)
-                return engine;
+            const auto n_p     = est.plan.get_n_p();
+            const auto rfi     = baseband::BasebandRfi::estimate_memory(
+                m_cfg, m_source, m_exec, m_groups, n_p, stride);
+            const auto rfi_block =
+                baseband::BasebandRfi::geometry(m_source, n_p, stride).block;
+            const auto ring_and_io =
+                nsub * m_slot *
+                ((max_off + block + stride + rfi_block) + stride + block);
+            // In the backend's pool: the device copy of a block and the RFI
+            // view on a GPU; on the CPU the ring, read chunk, staging, RFI
+            // view and candidate post-processing.
+            const auto own  = m_exec.backend == dmt::Backend::kCPU
+                                  ? ring_and_io + rfi.host + postproc
+                                  : (nsub * m_slot * block) + rfi.device;
+            const auto used = est.memory.budgeted() + own;
+            if (used <= target) {
+                if (m_exec.backend != dmt::Backend::kCPU) {
+                    const auto host_used =
+                        ring_and_io + rfi.host + est.memory.host + postproc;
+                    const auto host_avail = available_host_memory();
+                    const auto host_room  = host_avail - (host_avail / 10);
+                    if (host_avail > 0 && host_used > host_room) {
+                        if (!last) {
+                            host_limited = true;
+                            return std::nullopt;
+                        }
+                        spdlog::warn(
+                            "frost baseband: estimated host memory ({:.1f} "
+                            "MiB) exceeds 90% of available host memory "
+                            "({:.1f} MiB)",
+                            mib(host_used), mib(host_room));
+                    }
+                }
+                return config;
+            }
             const auto over = used - target;
             if (own >= target || over >= budget) {
+                if (!last)
+                    return std::nullopt;
                 throw std::runtime_error(fmt::format(
                     "frost baseband: the search needs {:.1f} MiB of {} memory "
                     "({:.1f} MiB frost buffers) but {:.1f} MiB is available; "
@@ -233,6 +323,8 @@ private:
             }
             budget -= over;
         }
+        if (!last)
+            return std::nullopt;
         throw std::runtime_error(
             "frost baseband: could not fit the search in the memory budget");
     }
@@ -269,7 +361,6 @@ private:
         std::vector<SizeType> block_bytes(ngroups);
         for (std::size_t g = 0; g < ngroups; ++g) {
             const auto nchan = static_cast<SizeType>(m_groups[g]);
-            m_ring[g].resize(nchan * m_capacity * m_slot);
             m_read[g].resize(nchan * m_stride * m_slot);
             m_read_spans[g] = m_read[g];
             block_bytes[g]  = nchan * m_block * m_slot;
@@ -295,6 +386,13 @@ private:
         for (std::size_t g = 0; g < ngroups; ++g) {
             m_staging[g].resize(block_bytes[g]);
             m_staging_spans[g] = m_staging[g];
+        }
+    }
+
+    void allocate_ring() {
+        for (std::size_t g = 0; g < m_groups.size(); ++g) {
+            m_ring[g].resize(static_cast<SizeType>(m_groups[g]) * m_capacity *
+                             m_slot);
         }
     }
 
@@ -341,6 +439,94 @@ private:
         m_profile.samples_read += got;
     }
 
+    // Reads and analyses until the ring is clean up to stream sample
+    // `need`, or to the end of the stream. An analysis block runs once it
+    // has been read whole; it is final up to the next block's start, where
+    // the view's overlapping frames end.
+    void clean_to(SizeType need) {
+        const auto& view = m_rfi->view();
+        while (m_clean_end < need) {
+            if (m_read_end >= m_rfi_pos + view.block) {
+                analyse(view.block);
+                m_rfi_pos += view.stride;
+                m_clean_end = m_rfi_pos;
+                continue;
+            }
+            if (m_eof) {
+                if (m_read_end > m_rfi_pos)
+                    analyse(m_read_end - m_rfi_pos);
+                m_rfi_pos   = m_read_end;
+                m_clean_end = m_read_end;
+                return;
+            }
+            read_chunk();
+        }
+    }
+
+    // Copies the analysis block at m_rfi_pos (of which `valid` samples are
+    // data) from the ring, analyses it and writes noise over the spans it
+    // flags.
+    void analyse(SizeType valid) {
+        const auto t     = Clock::now();
+        const auto& view = m_rfi->view();
+        for (std::size_t g = 0; g < m_groups.size(); ++g) {
+            auto* base = reinterpret_cast<std::byte*>(m_rfi->staging(g).data());
+            for (SizeType c = 0; c < m_groups[g]; ++c) {
+                auto* dst = base + (c * view.block * m_slot);
+                ring_read(g, c, m_rfi_pos, dst, valid);
+                if (valid < view.block) {
+                    std::memset(dst + (valid * m_slot), 0,
+                                (view.block - valid) * m_slot);
+                }
+            }
+        }
+        m_rfi_copy_s += seconds_since(t);
+        const auto gaps = m_source.gap_spans(m_rfi_pos, valid);
+#ifdef FROST_ENABLE_GPU
+        const auto stream = m_queue ? m_queue->stream() : dmt::Stream{};
+#else
+        const auto stream = dmt::Stream{};
+#endif
+        const auto spans = m_rfi->analyse(m_rfi_pos, valid, gaps, stream);
+        const auto tf    = Clock::now();
+        for (const auto& span : spans) {
+            for (std::size_t s = 0; s < m_subband.size(); ++s) {
+                const auto [g, c] = m_subband[s];
+                ring_fill(g, c, s, span.start, span.count);
+            }
+        }
+        m_rfi_fill_s += seconds_since(tf);
+        const auto& totals = m_rfi->totals();
+        m_profile.rfi_s += seconds_since(t);
+        m_profile.rfi_bandpass_s += totals.last.t_bandpass;
+        m_profile.rfi_moments_s += totals.last.t_moments;
+        m_profile.rfi_scan_s += totals.last.t_scan;
+        m_profile.rfi_flags_s += totals.last.t_flags;
+        log_analysis(totals, valid);
+    }
+
+    void log_analysis(const baseband::RfiTotals& totals, SizeType valid) {
+        const auto& r = totals.last;
+        spdlog::debug("RFI view at sample {}: rows flagged {} (broad {}, "
+                      "dropout {}, kadane {}); channels masked {} (zapped "
+                      "{}, dead {}, moments {}, iqrm {}, grown {})",
+                      m_rfi_pos, r.samps_flagged, r.samps_broad,
+                      r.samps_dropout, r.samps_kadane, r.chans_masked,
+                      r.chans_zapped, r.chans_dead, r.chans_moments,
+                      r.chans_iqrm, r.chans_grown);
+        if (!m_rfi_flag_warned && r.nsamps > 0 &&
+            r.samps_flagged * 20 > r.nsamps) {
+            spdlog::warn("RFI excision replaced {:.1f}% of the voltages of "
+                         "{:.3f} s from sample {} with noise ({} rows "
+                         "broad-band); pulses crossing them lose that signal",
+                         100.0 * static_cast<double>(r.samps_flagged) /
+                             static_cast<double>(r.nsamps),
+                         static_cast<double>(valid) * m_source.tsamp(),
+                         m_rfi_pos, r.samps_broad);
+            m_rfi_flag_warned = true;
+        }
+    }
+
     std::byte* ring_at(std::size_t g, SizeType c, SizeType sample) {
         return m_ring[g].data() +
                (((c * m_capacity) + (sample % m_capacity)) * m_slot);
@@ -359,6 +545,29 @@ private:
         }
     }
 
+    void ring_read(std::size_t g,
+                   SizeType c,
+                   SizeType sample,
+                   std::byte* dst,
+                   SizeType n) {
+        const auto first = std::min(n, m_capacity - (sample % m_capacity));
+        std::memcpy(dst, ring_at(g, c, sample), first * m_slot);
+        if (first < n) {
+            std::memcpy(dst + (first * m_slot), ring_at(g, c, sample + first),
+                        (n - first) * m_slot);
+        }
+    }
+
+    // Noise over `n` samples of recorded subband `s` from stream `sample`.
+    void ring_fill(
+        std::size_t g, SizeType c, SizeType s, SizeType sample, SizeType n) {
+        const auto first = std::min(n, m_capacity - (sample % m_capacity));
+        m_rfi->fill(s, sample, ring_at(g, c, sample), first);
+        if (first < n)
+            m_rfi->fill(s, sample + first, ring_at(g, c, sample + first),
+                        n - first);
+    }
+
     // Fills the block staging: subband s from its own offset, `valid`
     // samples from the block start onwards being data (zero past them).
     void extract(std::span<std::span<std::uint8_t>> staging, SizeType valid) {
@@ -371,16 +580,9 @@ private:
                                    ? std::min(valid - m_offsets[s], m_block)
                                    : SizeType{0};
             if (n > 0) {
-                if (start + m_capacity < m_read_end || start + n > m_read_end)
+                if (start + m_capacity < m_read_end || start + n > m_clean_end)
                     throw std::logic_error("frost baseband: ring underrun");
-                const auto first =
-                    std::min(n, m_capacity - (start % m_capacity));
-                std::memcpy(dst, ring_at(g, c, start), first * m_slot);
-                if (first < n) {
-                    std::memcpy(dst + (first * m_slot),
-                                ring_at(g, c, start + first),
-                                (n - first) * m_slot);
-                }
+                ring_read(g, c, start, dst, n);
             }
             if (n < m_block) {
                 std::memset(dst + (n * m_slot), 0, (m_block - n) * m_slot);
@@ -388,8 +590,35 @@ private:
         }
     }
 
-    dmt::CohFDMTMask block_mask() const {
-        return {.channel = {}, .notch = m_notches};
+    dmt::CohFDMTMask block_mask() {
+        const auto channel = m_rfi->plan_mask(m_position, m_offsets, m_block);
+        // dmt rebuilds its noise tables whenever the mask changes.
+        if (!std::equal(channel.begin(), channel.end(), m_last_mask.begin(),
+                        m_last_mask.end())) {
+            ++m_mask_changes;
+            if (spdlog::should_log(spdlog::level::debug)) {
+                const auto killed = [](std::span<const std::uint8_t> m,
+                                       SizeType c) {
+                    return c < m.size() && m[c] == 0;
+                };
+                SizeType masked  = 0;
+                SizeType changed = 0;
+                const auto n     = std::max(channel.size(), m_last_mask.size());
+                for (SizeType c = 0; c < n; ++c) {
+                    const bool now    = killed(channel, c);
+                    const bool before = killed(m_last_mask, c);
+                    masked += now ? 1 : 0;
+                    changed += now != before ? 1 : 0;
+                }
+                spdlog::debug("Channel mask at sample {}: {} channels masked, "
+                              "{} changed",
+                              m_position, masked, changed);
+            }
+            m_last_mask.assign(channel.begin(), channel.end());
+        }
+        if (!channel.empty())
+            ++m_masked_blocks;
+        return {.channel = channel, .notch = m_notches};
     }
 
     // A full block: every subband's samples are in the ring.
@@ -475,8 +704,7 @@ private:
         const auto searched =
             static_cast<SizeType>(m_engine.get_searched_nsamps());
         m_profile.samples_searched = searched;
-        const auto processed       = m_postprocess.execute(
-            owned, searched, view.input_nsamps, final, searched);
+        const auto processed       = postprocess(owned, searched, final);
         m_profile.cluster_s += processed.cluster_s;
         m_profile.dedup_s += processed.dedup_s;
         m_profile.peak_pending_candidates = std::max(
@@ -492,7 +720,39 @@ private:
         }
     }
 
+    // The shared overflow message names intensity remedies (gulp length);
+    // a baseband run has none, so its remedies replace them.
+    search::CandidatePostprocessResult postprocess(
+        const dmt::CandidateResultView& owned, SizeType searched, bool final) {
+        try {
+            return m_postprocess.execute(owned, searched, owned.input_nsamps,
+                                         final, searched);
+        } catch (const std::runtime_error& e) {
+            constexpr std::string_view kOverflow =
+                "Pending candidate capacity exceeded";
+            if (!std::string_view(e.what()).starts_with(kOverflow))
+                throw;
+            throw std::runtime_error(
+                "Pending candidate capacity exceeded; increase "
+                "--max-pending-candidates or reduce candidate production (a "
+                "higher --detect-thresh, a smaller --boxcar-max or a "
+                "narrower DM range)");
+        }
+    }
+
     void finish() {
+        const auto& totals = m_rfi->totals();
+        spdlog::info(
+            "RFI: {} of {} view rows flagged; {} raw samples per subband "
+            "replaced with noise ({} lost by the recorder); channel mask on "
+            "{} of {} blocks, changed {} times",
+            totals.rows_flagged, totals.rows, totals.samples_noise,
+            totals.samples_gap, m_masked_blocks, m_profile.gulps + 1,
+            m_mask_changes);
+        spdlog::info("RFI seconds: copy {:.2f}, view {:.2f}, clean {:.2f}, "
+                     "noise statistics {:.2f}, noise fill {:.2f}",
+                     m_rfi_copy_s, totals.view_s, totals.clean_s,
+                     totals.stats_s, m_rfi_fill_s);
         const auto lost = m_source.dropped_samples();
         if (lost > 0) {
             spdlog::warn("{} raw samples were lost by the recorder and read "
@@ -522,6 +782,16 @@ private:
             m_block, static_cast<double>(m_block) * tbin, m_stride,
             static_cast<double>(m_stride) * tbin, m_max_offset,
             static_cast<double>(m_max_offset) * tbin, gib(host_buffer_bytes()));
+        const auto& view = m_rfi->view();
+        const auto rfi   = m_rfi->memory();
+        spdlog::info("RFI view: {} channels per subband, {:.4g} ms rows, {} "
+                     "rows per analysis ({:.3f} s); one channel mask per "
+                     "block; {:.1f} MiB host, {:.1f} MiB device",
+                     view.n_v,
+                     static_cast<double>(view.tscrunch * view.hop) * tbin *
+                         1.0E3,
+                     view.rows, static_cast<double>(view.stride) * tbin,
+                     mib(rfi.host), mib(rfi.device));
         const auto usage = m_engine.get_memory_usage();
         spdlog::info("device {}; nthreads {}; CohFDMTBoxcar {:.1f} MiB of {} "
                      "memory ({:.1f} MiB more on the host)",
@@ -563,15 +833,24 @@ private:
     std::optional<device::WaterfallBuffer> m_queue;
     std::optional<device::BasebandUpload> m_upload;
 #endif
+    std::optional<baseband::BasebandRfi> m_rfi;
     std::vector<dmt::FreqRange> m_notches;
     std::vector<dmt::RawCandidate> m_filtered;
     std::optional<output::CandWriter> m_writer;
     RunProfile m_profile;
     SizeType m_read_end    = 0; // stream samples read into the ring
     SizeType m_position    = 0; // stream sample of the next block's start
+    SizeType m_rfi_pos     = 0; // stream sample of the next RFI analysis
+    SizeType m_clean_end   = 0; // ring samples final (RFI replaced)
     bool m_eof             = false;
     bool m_done            = false;
     bool m_overflow_warned = false;
+    bool m_rfi_flag_warned = false;
+    std::vector<std::uint8_t> m_last_mask;
+    SizeType m_mask_changes  = 0;
+    SizeType m_masked_blocks = 0;
+    double m_rfi_copy_s      = 0.0;
+    double m_rfi_fill_s      = 0.0;
 };
 
 BasebandPipeline::BasebandPipeline(const config::PipelineConfig& cfg,

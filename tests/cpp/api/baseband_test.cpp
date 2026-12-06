@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <dmt/common/backend.hpp>
 #include <dmt/common/baseband.hpp>
 #include <dmt/common/types.hpp>
@@ -38,7 +39,9 @@ constexpr float kFCenter   = 400.0F;
 constexpr float kBwSub     = 1.0F;
 constexpr SizeType kNsub   = 8;
 constexpr SizeType kNsamps = SizeType{1} << 20U; // 1.05 s
-constexpr double kDm       = 50.0;
+// A stream long enough for the ring to wrap (2.1 s).
+constexpr SizeType kLongNsamps = SizeType{1} << 21U;
+constexpr double kDm           = 50.0;
 constexpr double kFMin =
     static_cast<double>(kFCenter) - (0.5 * kNsub * static_cast<double>(kBwSub));
 
@@ -78,6 +81,7 @@ std::vector<Row> read_cand(const std::filesystem::path& path) {
 // lower sideband, signed 8-bit), joined in frequency like GUPPI banks.
 psrio::BasebandSource make_source(const std::vector<dmt::ComplexType>& volts,
                                   const std::vector<SizeType>& banks) {
+    const auto nsamps = volts.size() / (2 * kNsub);
     std::vector<psrio::BasebandSource> bands;
     SizeType first = 0;
     for (const auto nchan : banks) {
@@ -88,7 +92,7 @@ psrio::BasebandSource make_source(const std::vector<dmt::ComplexType>& volts,
         format.descending     = true;
         format.lower_sideband = true;
         const auto packed     = dmt::utils::pack_baseband(
-            volts, kNsub, kNsamps, format, 16.0F, first, nchan);
+            volts, kNsub, nsamps, format, 16.0F, first, nchan);
         psrio::BasebandHeader header;
         header.npol           = 2;
         header.nchan          = nchan;
@@ -119,13 +123,14 @@ psrio::BasebandSource make_source(const std::vector<dmt::ComplexType>& volts,
     return psrio::BasebandSource(psrio::FrequencyStitch(std::move(bands)));
 }
 
-std::vector<dmt::ComplexType> simulate(const std::vector<double>& bottoms) {
+std::vector<dmt::ComplexType> simulate(const std::vector<double>& bottoms,
+                                       SizeType nsamps = kNsamps) {
     std::vector<dmt::utils::BasebandPulse> pulses;
     for (const auto t : bottoms) {
         pulses.push_back(
             {.dm = kDm, .t_arrival = arrival_for_bottom(t), .fluence = 120.0});
     }
-    return dmt::utils::simulate_baseband(kFCenter, kBwSub, kNsub, kNsamps,
+    return dmt::utils::simulate_baseband(kFCenter, kBwSub, kNsub, nsamps,
                                          pulses, 1.0F, 7, 1);
 }
 
@@ -149,6 +154,8 @@ struct Run {
     double tsamp      = 0.0;
     SizeType ndm_coh  = 0;
     SizeType rows_all = 0; // DM rows of every coarse trial
+    SizeType block    = 0; // raw samples per block
+    SizeType stride   = 0;
     std::vector<double> owned_dms;
 };
 
@@ -164,6 +171,8 @@ Run search(const PipelineConfig& cfg, psrio::BasebandSource& source) {
     run.ndm_coh      = plan.get_ndm_coh();
     const auto owned = plan.get_row_owned();
     run.rows_all     = owned.size();
+    run.block        = plan.get_block_nsamps();
+    run.stride       = plan.get_stride_nsamps();
     for (SizeType row = 0; row < owned.size(); ++row) {
         if (owned[row] != 0)
             run.owned_dms.push_back(plan.get_dm(row / plan.get_ndm_fine(),
@@ -230,9 +239,10 @@ TEST_CASE("baseband settings are required, validated and kept apart",
 
 TEST_CASE("baseband search finds dispersed pulses at their DM and time",
           "[baseband]") {
-    // One pulse mid-stream and one in the last, short block.
-    const std::vector<double> bottoms{0.45, 0.99};
-    const auto volts = simulate(bottoms);
+    // One pulse mid-stream and one in the last, short block, in a stream
+    // long enough for the ring to wrap.
+    const std::vector<double> bottoms{0.45, 2.04};
+    const auto volts = simulate(bottoms, kLongNsamps);
     const auto out   = frost::test::unique_temp_dir("baseband_search");
     auto source      = make_source(volts, {4, 4});
     const auto cfg   = base_config(out);
@@ -251,8 +261,10 @@ TEST_CASE("baseband search finds dispersed pulses at their DM and time",
         CHECK(hit->snr > 15.0F);
         CHECK(std::abs(hit->dm - kDm) < 0.3);
         CHECK(hit->width <= 4);
-        // The time column is the window's trailing end at the band bottom.
-        CHECK(hit->time >= t);
+        // The time column is the window's trailing end at the band bottom;
+        // the arrival falls inside a sample, so the end may be the sample
+        // before it.
+        CHECK(hit->time >= t - run.tsamp);
         CHECK(hit->time - t <= static_cast<double>(hit->width + 1) * run.tsamp);
     }
     // Nothing else crosses 8 sigma in Gaussian noise.
@@ -288,6 +300,177 @@ TEST_CASE("baseband rows never repeat a DM that two coherent trials compute",
                        static_cast<std::int64_t>(std::llround(r.dm * 1.0E6))};
         CHECK(seen.insert(key).second);
     }
+}
+
+TEST_CASE("baseband RFI excision replaces a broad-band burst with noise",
+          "[baseband][rfi]") {
+    const std::vector<double> bottoms{0.45, 0.99};
+    auto volts = simulate(bottoms);
+    // A 1 ms zero-DM burst at 0.7 s: every subband and polarisation at four
+    // times the noise amplitude.
+    constexpr SizeType kBurst = 700000;
+    constexpr SizeType kLen   = 1000;
+    for (SizeType pol = 0; pol < 2; ++pol) {
+        for (SizeType sub = 0; sub < kNsub; ++sub) {
+            auto* row = volts.data() + (((pol * kNsub) + sub) * kNsamps);
+            for (SizeType i = kBurst; i < kBurst + kLen; ++i)
+                row[i] *= 4.0F;
+        }
+    }
+    const auto root       = frost::test::unique_temp_dir("baseband_rfi_burst");
+    const auto near_burst = [](const Run& run) {
+        SizeType n = 0;
+        for (const auto& r : run.rows) {
+            if (r.time > 0.65 && r.time < 0.8)
+                ++n;
+        }
+        return n;
+    };
+    auto off_source           = make_source(volts, {4, 4});
+    auto off_cfg              = base_config(root / "off");
+    off_cfg.rfi.broad.enabled = false;
+    const auto off            = search(off_cfg, off_source);
+    REQUIRE(near_burst(off) > 0); // the burst is found without excision
+
+    auto on_source = make_source(volts, {4, 4});
+    const auto on  = search(base_config(root / "on"), on_source);
+    CHECK(near_burst(on) == 0);
+    // The pulses either side keep their signal.
+    for (const auto t : bottoms) {
+        const auto* hit = brightest_near(on.rows, t, 0.01);
+        REQUIRE(hit != nullptr);
+        CHECK(hit->snr > 15.0F);
+        CHECK(std::abs(hit->dm - kDm) < 0.3);
+    }
+    // A GPU forms the view on the device and cleans it on the host.
+    for (const auto backend : dmt::available_backends()) {
+        if (backend == dmt::Backend::kCPU)
+            continue;
+        auto gpu_source       = make_source(volts, {4, 4});
+        auto gpu_cfg          = base_config(root / dmt::to_string(backend));
+        gpu_cfg.dedisp.device = backend;
+        const auto gpu        = search(gpu_cfg, gpu_source);
+        CHECK(near_burst(gpu) == 0);
+        CHECK(gpu.rows.size() == on.rows.size());
+    }
+}
+
+TEST_CASE("baseband channel RFI is masked for the chunk that reads it",
+          "[baseband][rfi]") {
+    const std::vector<double> bottoms{0.45, 0.99};
+    auto volts = simulate(bottoms);
+    // 200 ms of narrow-band RFI at 0.7 s: one subband (and both
+    // polarisations) at eight times the noise amplitude.
+    constexpr SizeType kSub   = 2;
+    constexpr SizeType kStart = 700000;
+    constexpr SizeType kLen   = 200000;
+    for (SizeType pol = 0; pol < 2; ++pol) {
+        auto* row = volts.data() + (((pol * kNsub) + kSub) * kNsamps);
+        for (SizeType i = kStart; i < kStart + kLen; ++i)
+            row[i] *= 8.0F;
+    }
+    const auto root     = frost::test::unique_temp_dir("baseband_rfi_chan");
+    const auto near_rfi = [](const Run& run) {
+        SizeType n = 0;
+        for (const auto& r : run.rows) {
+            if (r.time > 0.6 && r.time < 0.95)
+                ++n;
+        }
+        return n;
+    };
+    // Time flags off: only the channel mask can remove it.
+    const auto config = [&](const std::string& name, bool channels) {
+        auto cfg                = base_config(root / name);
+        cfg.rfi.broad.enabled   = false;
+        cfg.rfi.moments.enabled = channels;
+        cfg.rfi.iqrm.enabled    = channels;
+        return cfg;
+    };
+    auto off_source = make_source(volts, {4, 4});
+    const auto off  = search(config("off", false), off_source);
+    REQUIRE(near_rfi(off) > 0);
+
+    for (const auto backend : dmt::available_backends()) {
+        auto source       = make_source(volts, {4, 4});
+        auto cfg          = config(std::string(dmt::to_string(backend)), true);
+        cfg.dedisp.device = backend;
+        const auto on     = search(cfg, source);
+        INFO("backend " << dmt::to_string(backend));
+        CHECK(near_rfi(on) == 0);
+        for (const auto t : bottoms) {
+            const auto* hit = brightest_near(on.rows, t, 0.01);
+            REQUIRE(hit != nullptr);
+            CHECK(hit->snr > 12.0F);
+            CHECK(std::abs(hit->dm - kDm) < 0.3);
+        }
+    }
+}
+
+TEST_CASE("baseband RFI view supports odd and wide channelisations",
+          "[baseband][rfi]") {
+    const auto volts = simulate({0.45});
+    for (const float tsamp_us : {15.0F, 256.0F}) {
+        auto source = make_source(volts, {4, 4});
+        auto cfg =
+            base_config(frost::test::unique_temp_dir("bb_rfi_chan_grid"));
+        cfg.baseband.tsamp = tsamp_us;
+        const auto run     = search(cfg, source);
+        const auto* hit    = brightest_near(run.rows, 0.45, 0.01);
+        INFO("tsamp " << tsamp_us << " us");
+        REQUIRE(hit != nullptr);
+        CHECK(std::abs(hit->dm - kDm) < 1.0);
+    }
+}
+
+TEST_CASE("baseband blocks shorten to fit a small memory budget",
+          "[baseband]") {
+    // Blocks default to 50% new output and fall back to 25% when the memory
+    // budget cannot hold that; a budget too small even for 25% throws a frost
+    // error naming --memory-mib.
+    const auto volts = simulate({0.45});
+    auto full_cfg = base_config(frost::test::unique_temp_dir("bb_full_budget"));
+    full_cfg.search.max_candidates = 1024;
+    auto full_source               = make_source(volts, {4, 4});
+    const auto full                = search(full_cfg, full_source);
+    auto source                    = make_source(volts, {4, 4});
+    auto cfg = base_config(frost::test::unique_temp_dir("bb_small_budget"));
+    cfg.search.max_candidates = 1024;
+    cfg.memory_limit_mib      = 150;
+    const auto run            = search(cfg, source);
+    INFO("default block " << full.block << ", stride " << full.stride
+                          << "; small budget block " << run.block << ", stride "
+                          << run.stride);
+    CHECK(run.block < full.block);
+    // A smaller share of each block is new output.
+    CHECK(run.stride * full.block < full.stride * run.block);
+    const auto* hit = brightest_near(run.rows, 0.45, 8.0 * run.tsamp);
+    REQUIRE(hit != nullptr);
+    CHECK(hit->snr > 15.0F);
+    CHECK(std::abs(hit->dm - kDm) < 0.3);
+
+    auto tiny_source = make_source(volts, {4, 4});
+    auto tiny        = base_config(frost::test::unique_temp_dir("bb_tiny"));
+    tiny.memory_limit_mib = 1;
+    CHECK_THROWS_WITH(
+        search(tiny, tiny_source),
+        Catch::Matchers::ContainsSubstring("--memory-mib") &&
+            !Catch::Matchers::ContainsSubstring("min_useful_fraction"));
+}
+
+TEST_CASE("baseband pending overflow names the baseband remedies",
+          "[baseband]") {
+    const auto volts = simulate({0.45});
+    auto source      = make_source(volts, {4, 4});
+    auto cfg         = base_config(frost::test::unique_temp_dir("bb_pending"));
+    // Noise detections at a low threshold keep clusters open at every
+    // block's end.
+    cfg.search.detect_thresh          = 4.0F;
+    cfg.search.max_pending_candidates = 1;
+    CHECK_THROWS_WITH(
+        search(cfg, source),
+        Catch::Matchers::ContainsSubstring("--max-pending-candidates") &&
+            Catch::Matchers::ContainsSubstring("--boxcar-max") &&
+            !Catch::Matchers::ContainsSubstring("nsamps_gulp"));
 }
 
 TEST_CASE("baseband search on a GPU matches the CPU",
@@ -385,4 +568,55 @@ TEST_CASE("frost baseband reads GUPPI RAW banks and records the plan",
     CHECK(run["input"]["nsub"].value_or(std::int64_t{0}) == 8);
     CHECK(run["input"]["sideband"].value_or(std::string{}) == "lower");
     CHECK(run["config_effective"]["baseband"]["tsamp"].value_or(0.0) == 32.0);
+
+    // --boxcar-max and the moments and IQRM channel strategies take the
+    // baseband defaults unless the command line or the configuration file
+    // sets them.
+    const auto effective = [&](const std::string& name,
+                               const std::string& extra) {
+        const auto o = dir / name;
+        const std::string cmd =
+            std::string(FROST_APP_PATH) + " " + extra + " baseband --file " +
+            files[0].string() + " " + files[1].string() +
+            " --sideband lower --tsamp 32 --dm-min 30 --dm-max 70 "
+            "--provenance --output-dir " +
+            o.string() + " > " + (dir / (name + ".log")).string() + " 2>&1";
+        REQUIRE(std::system(cmd.c_str()) == 0);
+        return toml::parse_file((o / "run.toml").string());
+    };
+    const auto defaults = effective("default", "");
+    const auto& eff     = *defaults["config_effective"].as_table();
+    CHECK(eff["search"]["boxcar_max"].value_or(std::int64_t{0}) ==
+          static_cast<std::int64_t>(frost::config::kBasebandBoxcarMax));
+    CHECK(eff["rfi"]["moments"]["enabled"].value_or(false));
+    CHECK(eff["rfi"]["iqrm"]["enabled"].value_or(false));
+    const auto toml_path = dir / "box64.toml";
+    std::ofstream(toml_path)
+        << "[search]\nboxcar_max = 64\n[rfi.iqrm]\nenabled = false\n";
+    const auto set = effective("from_config", "--config " + toml_path.string());
+    const auto& eff2 = *set["config_effective"].as_table();
+    CHECK(eff2["search"]["boxcar_max"].value_or(std::int64_t{0}) == 64);
+    CHECK(eff2["rfi"]["moments"]["enabled"].value_or(false));
+    CHECK_FALSE(eff2["rfi"]["iqrm"]["enabled"].value_or(true));
+
+    // CLI RFI flags override the baseband defaults.
+    const auto cli_rfi_out = dir / "cli_rfi";
+    const std::string cli_rfi_cmd =
+        std::string(FROST_APP_PATH) + " baseband --file " + files[0].string() +
+        " " + files[1].string() +
+        " --sideband lower --tsamp 32 --dm-min 30 --dm-max 70 "
+        "--no-rfi-moments --no-rfi-iqrm --no-clean-broad --rfi-tol 6 "
+        "--rfi-mask-grow 2 --rfi-dropout --rfi-kadane-spectrum "
+        "--provenance --output-dir " +
+        cli_rfi_out.string() + " > " + (dir / "cli_rfi.log").string() + " 2>&1";
+    REQUIRE(std::system(cli_rfi_cmd.c_str()) == 0);
+    const auto cli_rfi = toml::parse_file((cli_rfi_out / "run.toml").string());
+    const auto& rfi3   = *cli_rfi["config_effective"]["rfi"].as_table();
+    CHECK_FALSE(rfi3["moments"]["enabled"].value_or(true));
+    CHECK_FALSE(rfi3["iqrm"]["enabled"].value_or(true));
+    CHECK_FALSE(rfi3["broad"]["enabled"].value_or(true));
+    CHECK(rfi3["broad"]["threshold"].value_or(0.0) == 6.0);
+    CHECK(rfi3["mask_grow"].value_or(std::int64_t{0}) == 2);
+    CHECK(rfi3["dropout"]["enabled"].value_or(false));
+    CHECK(rfi3["kadane_spectrum"]["enabled"].value_or(false));
 }
