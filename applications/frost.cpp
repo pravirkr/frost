@@ -660,6 +660,10 @@ int main(int argc, char** argv) {
     auto* bb_profile_opt = bb->add_flag(
         "--profile,!--no-profile", bb_profile,
         "Print the accumulated stage profile at the end of the run");
+    bool bb_async_io      = cfg.async_io;
+    auto* bb_async_io_opt = bb->add_flag(
+        "--async-io,!--no-async-io", bb_async_io,
+        "Read the next baseband chunk in a background thread while searching");
     int bb_verbose_count = 0;
     bb->add_flag("-v,--verbose", bb_verbose_count,
                  "Increase verbosity (-v per-block info, -vv debug)");
@@ -693,6 +697,8 @@ int main(int argc, char** argv) {
             cfg.output.provenance = bb_provenance;
         if (bb_profile_opt->count() > 0)
             cfg.profile = bb_profile;
+        if (bb_async_io_opt->count() > 0)
+            cfg.async_io = bb_async_io;
         if (bb_clean_broad_opt->count() > 0)
             cfg.rfi.broad.enabled = bb_clean_broad;
         if (bb_rfi_tol_opt->count() > 0)

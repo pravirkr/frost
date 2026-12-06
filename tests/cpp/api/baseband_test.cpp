@@ -274,6 +274,19 @@ TEST_CASE("baseband search finds dispersed pulses at their DM and time",
                         [&](double t) { return std::abs(r.time - t) <= 0.05; });
         CHECK(near_pulse);
     }
+
+    // Async prefetch matches synchronous reads row for row.
+    auto sync_source  = make_source(volts, {4, 4});
+    auto sync_cfg     = base_config(frost::test::unique_temp_dir("bb_sync"));
+    sync_cfg.async_io = false;
+    const auto sync   = search(sync_cfg, sync_source);
+    REQUIRE(sync.rows.size() == run.rows.size());
+    for (std::size_t i = 0; i < run.rows.size(); ++i) {
+        CHECK(sync.rows[i].samp == run.rows[i].samp);
+        CHECK(sync.rows[i].dmidx == run.rows[i].dmidx);
+        CHECK(sync.rows[i].width == run.rows[i].width);
+        CHECK(sync.rows[i].snr == run.rows[i].snr);
+    }
 }
 
 TEST_CASE("baseband rows never repeat a DM that two coherent trials compute",

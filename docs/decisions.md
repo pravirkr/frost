@@ -143,7 +143,9 @@ deliberate decision recorded here in the same change.
   sideband, and the time resolution sets the cost and the science, so
   neither has a default.
 - psrio reads the voltages in recorded order into a ring in host memory, the
-  same on every backend. Each search block takes each subband from its own
+  same on every backend, using a background double-buffered reader thread by
+  default (`--async-io`, matching the intensity search's prefetch while keeping
+  GPU compute at one thread). Each search block takes each subband from its own
   dispersion offset. On a GPU the block is uploaded once, on the pipeline's
   explicit stream (dmt's host-memory `execute` takes no stream). Blocks
   overlap, so a raw sample is uploaded more than once: an exception to the
@@ -164,19 +166,29 @@ deliberate decision recorded here in the same change.
   runs on the device. Inside
   `CohFDMTBoxcar` the channels are already aligned at a coarse DM, so a
   zero-DM burst is smeared there; the view is the only place it is a spike.
-- The view has the search's channels (`n_v` = `n_p`), always.
+- The view has the search's channels (`n_v` = `n_p` for any `n_p` in
+  `[1, 4096]`), always. Both `BasebandFilterbank` and `CohFDMTPlan` use the
+  same edge-aligned channel grid, so view channels map 1-to-1 to search
+  channels.
 - Channel RFI follows a two-pass model per search block: the analysis runs
   ahead, and each block gets one channel mask, all channels flagged in the
-  data that block reads (per subband, its own read window). dmt rebuilds
-  its noise tables for each new mask (0.175 s at 6144 channels and 6629 DM
-  trials), so blocks are long: `min_useful_fraction` 0.9, falling back to
-  0.75, 0.5 and 0.25 (with a warning) when the memory pool cannot hold the
-  block. On scan 0006 the dmt default (0.25, 0.235 s blocks) made 349 mask
-  changes and a 68 s search; 0.9 (1.7 s blocks) makes 14 and 5 s. A mask
-  held over a 2 s chunk instead masked about 45% of the channels against
-  21% per block. Cheaper mask changes are asked of dmt. `frost baseband` turns the
-  `moments` and `iqrm` strategies on unless the configuration file sets
-  them: on scan 0006 they remove the wide-boxcar flood of narrow-band RFI.
+  data that block reads (per subband, its own read window). `CohFDMTBoxcar`
+  refills its noise tables from the fine FDMT histogram (~0.5 ms per change at
+  6144 channels and 6629 DM trials), so blocks default to `min_useful_fraction`
+  0.5, falling back to 0.25 (with a warning) when device or host memory cannot
+  hold 0.5. Planning uses `CohFDMTBoxcar::estimate_plan()` without allocating
+  engine buffers; on GPU runs, cgroup-aware host memory may shorten the block
+  from 0.5 to 0.25 and warns if even 0.25 exceeds 90% of available host memory
+  (never refusing on host memory alone, matching the intensity search).
+  `frost baseband` exposes the view-applicable RFI options on the CLI
+  (`--baseline-length`, `--clean-broad`, `--rfi-tol`, `--rfi-broad-boxcar-max`,
+  `--rfi-dropout`, `--rfi-moments`, `--rfi-iqrm`, `--rfi-mask-grow`,
+  `--rfi-kadane-spectrum`) and turns `moments` and `iqrm` on by default at
+  their standard thresholds (4.0 and 3.0) unless the CLI or configuration file
+  sets them.
+- Candidate caps (`max_cands_per_dm`, `max_candidates`) remain per block and
+  are not scaled with block length. With 0.5 blocks on scan 0006, `--boxcar-max`
+  128 has 0 drops and 1024 drops from 115k (at 0.9) to 755.
 - The cleaner's time flags
   and the recorder's gaps are written over in the ring with noise matched to
   each subband's polarisations and components, in the sample encoding,

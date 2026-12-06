@@ -282,55 +282,38 @@ matched across beams.
 
 `frost baseband` searches GUPPI RAW voltages with dmt's `CohFDMTBoxcar`
 (`lib/pipeline/baseband.cpp`; design and decisions in `decisions.md`,
-"Baseband search"). The pipeline runs end to end on every backend: read,
-zero-DM RFI analysis, noise replacement, a channel mask per block, search,
-clustering and `.cand`. Still to do on this branch, acceptance first:
+"Baseband search"). The pipeline is complete and validated on CPU and CUDA:
+async double-buffered GUPPI reads, edge-aligned zero-DM RFI analysis (`n_v` =
+`n_p` in `[1, 4096]`), matched-noise time/gap replacement, per-block channel
+masks with fast histogram-refill noise tables, non-allocating memory planning
+with GPU host-memory checks, clustering and `.cand`.
 
-- **Real-data acceptance.** Injections into scan 0006 (stochastic rounding
-  into int8) at several DMs, times and widths: at least 90% of the S/N
-  without RFI excision, and no false alarm above threshold. Then the full
-  scan 0006 throughput and memory.
+- **Real-data acceptance (passed, scan 0006 of AGBT24B_066_01, RTX 6000 Ada).**
+  Six coherently dispersed pulses injected into real int8 voltages with
+  stochastic rounding (DMs 500–520, widths 1–64 output samples, including
+  0.7 ms after a mask change and straddling a block seam) recover
+  91.2–95.8% of their RFI-off S/N (mean 93.4%, `|dDM| <= 0.006`), with 0
+  false alarms above 7 sigma (max 6.62 sigma, vs 30.91 sigma with RFI off)
+  and ~14.5% of channels masked on average. Full scan 0006 (68 GB, 45.8 s,
+  DM 495–525, `n_p` 64, `--boxcar-max` 128) runs in 37.4 s (1.2x real time,
+  search 7.5 s / 6.1x RT, 2.7 GiB GPU engine, 4.4 GiB peak host RSS, 0
+  candidate drops, 86 candidates, max S/N 7.07 sigma).
+- **Known limitations:**
+  - Cal-on / switched noise-diode scans (such as scan 0003 of AGBT24B_066_01,
+    with a 25 Hz diode) are not handled: the search responds to the diode edges
+    at every DM.
+  - Candidate caps (`max_cands_per_dm`, `max_candidates`) apply per block and
+    stay unscaled (`--boxcar-max` 128 default has 0 drops on scan 0006; at
+    1024 with 0.5 blocks, 755 per-DM drops occur across 116 blocks).
+  - dmt is pinned to `main` (`0fcdca71`) until `v0.9.5` is tagged; re-pin to
+    the tag before release.
 
-- **Channel RFI over-kill.** The mask holds every channel flagged in the
-  data a block reads (blocks of 1.7 s on scan 0006): about 21% of the 6144
-  channels on average. Levers: the view's channels are centred on the
-  subband centre and the search's on its edges, so each flagged view
-  channel kills two search channels (an aligned view needs dmt); IQRM and
-  moments thresholds at fine channelisation. Scan 0006 (first 22.9 s,
-  GPU, `--boxcar-max` 128): 37 candidates, 0 drops, 14 mask changes,
-  search 5.0 s, wall 28 s; reading is the slowest stage (15 s).
-- **Candidate caps per block.** `max_cands_per_dm` and `max_candidates`
-  apply per block, and blocks are now about 7x longer than dmt's default.
-  At `--boxcar-max` 1024 on scan 0006 wide detections overflow them: 119k
-  per-DM drops (46 candidates); with `--max-cands-per-dm 112`, 0 per-DM
-  but 97k global drops and 41 s of clustering. Whether baseband caps scale
-  with the block length is open.
-- **Cheaper mask changes in dmt.** A new channel mask costs CohFDMTBoxcar
-  about 0.175 s of noise-table rebuild at 6144 channels and 6629 DM trials;
-  a mask per block at dmt's default block ran the search at 0.3x real time,
-  hence the long blocks. Raised with dmt.
-- **Line notches.** Narrow-band lines found in a fine spectrum (`n_v`
-  4096) and notched, leaving out each subband's DC bin. Which `--rfi-*`
-  options the subcommand takes.
-- Scan 0003 of AGBT24B_066_01 is not used for acceptance: the noise diode
-  is switched at 25 Hz through the scan (band power 0.80 and 1.31 of the
-  median, alternating every 20 ms), and the search responds to its edges at
-  every DM. Cal-on scans are not handled.
-- **Memory planning without building the engine.** The engine is built and
-  its budget shrunk until it and frost's buffers fit. An exact estimate needs
-  the block CohFDMTBoxcar would choose, which dmt does not expose without
-  constructing it (candidate dmt API extension). The long blocks are large:
-  on scan 0006 the engine takes 12.4 GB of device memory (1.8 GB at dmt's
-  default block) and the host ring 10.8 GiB.
-- **Reading ahead.** Reads are synchronous: on scan 0006 reading takes 15 s
-  of a 28 s run for 22.9 s of data (search 5 s, RFI analysis 7 s), on an
-  RTX 6000 Ada.
-
-Deferred: an incoherent first pass (`BasebandFilterbank` into the intensity
-search), several DM ranges or time resolutions from one read of the data,
-two-stage search with `BasebandDechirp` at fine time resolution, raw-voltage
-cutouts of candidates, multi-beam baseband, DADA and PSRDADA voltages, and a
-ring in device memory.
+Deferred: fine-spectrum (`n_v` 4096) CW line notches (only 0.05% of the band on
+scan 0006, already excised by `moments + iqrm`), an incoherent first pass
+(`BasebandFilterbank` into the intensity search), several DM ranges or time
+resolutions from one read of the data, two-stage search with `BasebandDechirp`
+at fine time resolution, raw-voltage cutouts of candidates, multi-beam
+baseband, DADA and PSRDADA voltages, and a ring in device memory.
 
 ### Injection mode
 

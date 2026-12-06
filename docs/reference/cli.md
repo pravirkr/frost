@@ -176,7 +176,7 @@ view), `--rfi-broad-boxcar-max`, `--rfi-dropout`, `--rfi-mask-grow`,
 `--max-candidates` and `--max-cands-per-dm` (per block), `--overflow-policy`,
 `--max-pending-candidates`, `--cand-sep-time`, `--cand-sep-filter`,
 `--cand-sep-dm`, `--cand-sep-dm-smear`, `--max-giant-rate`, `--cluster-mode`,
-`--cluster`, `--output-dir`, `--provenance` and `--profile`.
+`--cluster`, `--output-dir`, `--provenance`, `--profile` and `--async-io`.
 
 See [Baseband search](../user_guide/baseband.md).
 
