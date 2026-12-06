@@ -25,8 +25,10 @@ void ensure_parent_dir(const std::filesystem::path& path) {
 
 CandWriter::CandWriter(const std::filesystem::path& path,
                        double dt,
-                       OpenMode mode)
-    : m_dt(dt) {
+                       OpenMode mode,
+                       double t0)
+    : m_dt(dt),
+      m_t0(t0) {
     ensure_parent_dir(path);
     m_file.open(path, mode == OpenMode::kAppend
                           ? std::ios::out | std::ios::app
@@ -45,25 +47,26 @@ void CandWriter::write(std::span<const search::Giant> candidates,
         const auto end      = first_samp_idx + g.end;
         // double, printed with 10 digits: six significant digits (a float or
         // the stream default) resolve only 0.1 s at 10^4 s.
-        const double time = static_cast<double>(samp_idx) * m_dt;
+        const double time = m_t0 + (static_cast<double>(samp_idx) * m_dt);
         const auto best_begin =
             g.has_best_extent() ? g.best_chan_begin : g.chan_begin;
         const auto best_end =
             g.has_best_extent() ? g.best_chan_end : g.chan_end;
         const auto best        = g.strongest_location();
         const auto best_sample = first_samp_idx + best.samp_idx;
-        const double best_time = static_cast<double>(best_sample) * m_dt;
+        const double best_time =
+            m_t0 + (static_cast<double>(best_sample) * m_dt);
 
         m_file << g.snr << '\t' << samp_idx << '\t'
                << fmt::format("{:.10g}", time) << '\t' << g.filter_idx << '\t'
-               << g.dm_idx << '\t' << g.dm << '\t' << g.members << '\t' << begin
-               << '\t' << end << '\t' << g.f_low << '\t' << g.f_high << '\t'
-               << g.chan_begin << '\t' << g.chan_end << '\t' << g.best_snr()
-               << '\t' << best_begin << '\t' << best_end << '\t' << g.n_extents
-               << '\t' << best_sample << '\t'
-               << fmt::format("{:.10g}", best_time) << '\t' << best.dm << '\t'
-               << best.filter_width << '\t' << best.f_low << '\t' << best.f_high
-               << '\n';
+               << g.dm_idx << '\t' << fmt::format("{:.6f}", g.dm) << '\t'
+               << g.members << '\t' << begin << '\t' << end << '\t' << g.f_low
+               << '\t' << g.f_high << '\t' << g.chan_begin << '\t' << g.chan_end
+               << '\t' << g.best_snr() << '\t' << best_begin << '\t' << best_end
+               << '\t' << g.n_extents << '\t' << best_sample << '\t'
+               << fmt::format("{:.10g}", best_time) << '\t'
+               << fmt::format("{:.6f}", best.dm) << '\t' << best.filter_width
+               << '\t' << best.f_low << '\t' << best.f_high << '\n';
     }
     m_file.flush();
     if (!m_file) {

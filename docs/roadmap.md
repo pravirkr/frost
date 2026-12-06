@@ -248,9 +248,9 @@ self-contained library prefix). frost also works as a CPM subproject. The
 user documentation is a Sphinx site for Read the Docs. Still to do:
 
 - **Reproducible pins.** `URL_HASH` on every downloaded dependency archive;
-  a more reliable source for PSRDADA than SourceForge git. dmt is pinned to
-  tag `v0.9.0`; psrio is pinned to a `main` commit after 0.6.0 and should
-  re-pin to its next release tag.
+  a more reliable source for PSRDADA than SourceForge git. psrio is pinned
+  to tag `v0.7.0`; dmt is pinned to a `main` commit after 0.9.0 and should
+  re-pin to its 0.9.5 tag before the next frost release.
 - **Read the Docs pull-request builds.** Enable them on the `frost` project,
   so documentation changes are checked without CI minutes.
 - **GitHub social preview.** Upload `social-preview.png` from
@@ -280,11 +280,35 @@ matched across beams.
 
 ### Baseband search
 
-psrio reads GUPPI RAW through `psrio::formats::guppi::RawReader`, but frost
-does not yet channelise, dedisperse or search voltages. This needs design
-work: coherent versus incoherent dedispersion, channelisation (PFB) and
-detection, what RFI excision means for voltages, and whether the intensity
-pipeline is reused after detection. Write a design before starting.
+`frost baseband` searches GUPPI RAW voltages with dmt's `CohFDMTBoxcar`
+(`lib/pipeline/baseband.cpp`; design and decisions in `decisions.md`,
+"Baseband search"). Still to do on this branch:
+
+- **RFI excision for voltages.** Masks and time flags from a
+  `BasebandFilterbank` intensity view analysed by `RFICleaner`/`DeviceRfi`
+  (analysis only, no cleaning); view channels mapped to plan channels by
+  frequency overlap; flagged times and psrio's lost-packet gaps replaced in
+  the ring by noise matched to each subband and polarisation; a mask kept
+  stable across blocks so dmt's per-mask noise tables are reused;
+  narrow-band lines found in a fine spectrum and notched. Without excision,
+  scan 0003 of AGBT24B_066_01 overflows the candidate store: detections
+  pile up at the widest boxcars and at the edges of the DM range, as
+  broad-band power changes would make them (627 M per-DM drops; clustering
+  took 73% of a 0.2x real-time run).
+- **Memory planning without building the engine.** The engine is built and
+  its budget shrunk until it and frost's buffers fit. An exact estimate needs
+  the block CohFDMTBoxcar would choose, which dmt does not expose without
+  constructing it (candidate dmt API extension).
+- **Reading ahead.** Reads are synchronous: on scan 0003 (68 GB, 45.8 s)
+  reading took 45.5 s against 9.7 s of `CohFDMTBoxcar` on an RTX 6000 Ada.
+- **Real-data acceptance.** Injections into real scans (stochastic rounding
+  into int8) for S/N recovery, and the full scan 0006 throughput and memory.
+
+Deferred: an incoherent first pass (`BasebandFilterbank` into the intensity
+search), several DM ranges or time resolutions from one read of the data,
+two-stage search with `BasebandDechirp` at fine time resolution, raw-voltage
+cutouts of candidates, multi-beam baseband, DADA and PSRDADA voltages, and a
+ring in device memory.
 
 ### Injection mode
 

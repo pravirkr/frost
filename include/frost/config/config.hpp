@@ -144,6 +144,27 @@ struct SearchConfig {
     bool operator==(const SearchConfig&) const = default;
 };
 
+// Spectral sense within each recorded baseband subband. Headers do not
+// record it (GBT Breakthrough Listen GUPPI is lower sideband), so a
+// baseband search must be told; kUnset is refused there.
+enum class Sideband : uint8_t { kUnset, kUpper, kLower };
+
+// Settings read only by `frost baseband` (coherent search of raw voltages
+// with dmt's CohFDMTBoxcar). In an intensity run they keep their defaults.
+struct BasebandConfig {
+    // Required: upper or lower sideband.
+    Sideband sideband = Sideband::kUnset;
+    // Keep only the subbands whose centre frequency lies in [lo, hi] MHz
+    // (empty keeps every subband). Empty receiver roll-off subbands cost
+    // read, memory and search time for nothing.
+    std::optional<prepare::rfi::FrequencyRange> freq_range;
+    // Required: target time resolution of the search in microseconds. dmt
+    // rounds it to n_p subband samples (n_p 2,3,5,7-smooth); the plan's
+    // channel count is n_p per subband.
+    float tsamp                                  = 0.0F;
+    bool operator==(const BasebandConfig&) const = default;
+};
+
 struct OutputConfig {
     std::string output_dir = ".";
     // 1-based beam number for output naming; 0 takes it from the input.
@@ -161,6 +182,7 @@ struct PipelineConfig {
     DedispConfig dedisp;
     SearchConfig search;
     OutputConfig output;
+    BasebandConfig baseband;
     // MiB, applied to host RAM on CPU or device memory on GPU; 0 is automatic.
     SizeType memory_limit_mib = 0;
     SizeType nsamps_gulp      = 262144;
@@ -192,6 +214,15 @@ struct PipelineConfig {
      * rejected earlier, in `from_toml`. */
     void validate() const;
 
+    /** The checks of `validate()` for `frost baseband`: the [baseband]
+     * settings must be complete and valid, and every intensity-only
+     * setting (nsamps_gulp, sub-band search, 8-bit waterfall, trapezoids,
+     * PSRFITS/PSRDADA input, DM-grid tolerances, channel zaps, per-gulp
+     * files) must keep its default, so a config file cannot set one that
+     * the baseband search would silently ignore. `validate()` refuses a
+     * non-default [baseband] in turn. */
+    void validate_baseband() const;
+
     // Sanity ceilings that keep size arithmetic far from SizeType overflow.
     static constexpr SizeType kMaxBoxcar = 4096;
     static constexpr SizeType kMaxGulp   = SizeType{1} << 31;
@@ -203,6 +234,10 @@ struct PipelineConfig {
 /** Maps a `dm_nbits` value (8, 16 or 32; 32 means float) to the
  * DMT output `DataType`. */
 DataType dm_dtype_from_nbits(int nbits);
+
+/** Parse/format the baseband sideband ("upper", "lower"). */
+Sideband sideband_from_string(std::string_view s);
+std::string to_string(Sideband sideband);
 
 /** Parses a PSRDADA shared-memory key (`dada`, `0xdada`). */
 std::uint32_t parse_dada_key(std::string_view text);

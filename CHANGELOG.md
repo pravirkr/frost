@@ -10,6 +10,12 @@ the library API.
 
 ### Added
 
+- `frost baseband`: coherent search of GUPPI RAW voltages with dmt's
+  `CohFDMTBoxcar`, with its own options. Pass every bank's files of a scan;
+  `--sideband` and `--tsamp` are required, and `--freq-range` keeps only the
+  subbands in range. The candidates go through the same clustering and
+  `.cand` output, and `--provenance` records the stream and the search plan
+  (`[baseband]` configuration table).
 - `--nthreads` (`dedisp.nthreads`, default `1`): explicit OpenMP thread
   count on `--device cpu`, overriding `OMP_NUM_THREADS`. On `cuda` and
   `hip`, `nthreads` is fixed to `1` (values above `1` are clamped with a
@@ -62,6 +68,7 @@ the library API.
 
 ### Changed
 
+- `.cand` DMs (columns 6 and 20) are written with six decimals.
 - **Breaking (results):** DM trials are spaced by dmt's S/N-loss rule at
   `--dm-max-snr-loss 0.1` by default (provisional, to be calibrated with
   injections) instead of `--dm-tol`, which now applies only with
@@ -128,6 +135,10 @@ the library API.
 - psrio 0.6.0: filterbank files are read with `pread` and a bounded
   read-ahead instead of `mmap`, so peak memory no longer grows with the
   file size.
+- psrio 0.7.0 and dmt `main` after 0.9.0 (`abb6c68`), for the baseband
+  readers and engines. Intensity searches are unchanged: `.cand` files are
+  byte-identical to the previous pins on Parkes UWL (CPU and CUDA, 32 and
+  8-bit waterfalls), CryoPAF J1752 (three beams, depth 1) and J1644.
 - dmt `v0.9.0`. On a GPU, kill masks are applied without a block-sized
   staging copy, plans with very fine DM grids on wide bands no longer fail
   a 32-bit size check, and `FDMTBoxcar::estimate_memory()` sizes the engine

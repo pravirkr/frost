@@ -130,6 +130,37 @@ deliberate decision recorded here in the same change.
 - `.cand` files have 23 tab-separated columns; the first nine follow the
   common single-pulse layout.
 
+## Baseband search
+
+- Coherent search of raw voltages is the `frost baseband` subcommand, with
+  its own options. Bare `frost` stays the intensity search and its CLI is
+  unchanged. An intensity-only setting (CLI or configuration file) is an
+  error in baseband mode (`PipelineConfig::validate_baseband()`), and an
+  intensity run refuses a non-default `[baseband]` table.
+- The search is dmt's `CohFDMTBoxcar` with skewed input. An incoherent first
+  pass is not part of the first version.
+- `--sideband` and `--tsamp` are required. Headers do not record the
+  sideband, and the time resolution sets the cost and the science, so
+  neither has a default.
+- psrio reads the voltages in recorded order into a ring in host memory, the
+  same on every backend. Each search block takes each subband from its own
+  dispersion offset. On a GPU the block is uploaded once, on the pipeline's
+  explicit stream (dmt's host-memory `execute` takes no stream). Blocks
+  overlap, so a raw sample is uploaded more than once: an exception to the
+  intensity rule in "Platform". A ring in device memory may come later.
+- The last, short block is searched with `CohFDMTBoxcar::execute_tail()`,
+  not zero-padded (unlike the intensity search's `drain()`).
+- Channel zaps by index (`--zap-chans`, `--kill-file`) are refused: plan
+  channels depend on `--tsamp`. `--zap-freqs` become sky-frequency notches
+  on every block, which leave dmt's noise tables unchanged.
+- A DM that two coarse trials compute is written by the trial that owns it
+  (`CohFDMTPlan::get_row_owned()`). The owned rows are numbered without gaps,
+  so DM adjacency in clustering spans coarse seams, and DMs come from
+  `get_dm(k, r)` in double precision.
+- `.cand` DMs are written with six decimals in both modes. Fine coherent
+  trials can be closer than six significant digits. An intensity DM is the
+  shortest decimal of its float trial, so 411.1 is written as 411.100000.
+
 ## Dependencies
 
 - dmt and psrio are taken as they are. frost asks them only for bug fixes
@@ -163,7 +194,7 @@ deliberate decision recorded here in the same change.
 
 - One helper derives the frequency axis for both dedispersion and band
   extents.
-- On GPU runs, each raw block read by psrio is uploaded once, and RFI
+- On GPU intensity runs, each raw block read by psrio is uploaded once, and RFI
   excision, normalization and the search all run on the device; the data
   block never comes back to the host. Only reductions (per-sample series,
   per-channel sums, counts) are downloaded, for decisions made by the same

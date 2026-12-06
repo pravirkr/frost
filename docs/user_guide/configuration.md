@@ -91,6 +91,11 @@ beam           = 0          # 1-based beam in file names; 0 = from the input
 per_gulp_files = false      # one <utc>_<beam>.cand per gulp
 provenance     = false      # write run.toml
 
+[baseband]                  # read only by `frost baseband`
+# sideband   = "lower"      # required there: upper | lower
+# freq_range = [660.0, 942.0]  # MHz; absent keeps every subband
+tsamp      = 0.0            # required there: time resolution, microseconds
+
 [rfi]
 zap_chans = []              # inclusive channel ranges, e.g. [[0, 10], [250, 255]]
 zap_freqs = []              # inclusive MHz ranges, e.g. [[1420.0, 1421.0]]

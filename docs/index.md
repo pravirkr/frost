@@ -131,6 +131,7 @@ user_guide/rfi
 user_guide/search
 user_guide/candidates
 user_guide/gpu
+user_guide/baseband
 user_guide/resources
 user_guide/quirks
 ```

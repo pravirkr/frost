@@ -264,8 +264,12 @@ TEST_CASE("frost --version prints the release and build revisions",
 
 TEST_CASE("the CLI reference documents exactly the options frost offers",
           "[cli][docs]") {
-    const auto help = run_frost("--help");
+    // The intensity options and the baseband subcommand's.
+    auto help                = run_frost("--help");
+    const auto baseband_help = run_frost("baseband --help");
     REQUIRE(help.status == 0);
+    REQUIRE(baseband_help.status == 0);
+    help.output += baseband_help.output;
     std::ifstream file(FROST_CLI_REFERENCE);
     REQUIRE(file);
     const std::string reference((std::istreambuf_iterator<char>(file)),
@@ -305,6 +309,42 @@ TEST_CASE("the CLI reference documents exactly the options frost offers",
         INFO("docs/reference/cli.md documents " << option);
         CHECK((offered.contains(option) || option == "-vv"));
     }
+}
+
+TEST_CASE("frost baseband keeps its options apart from the intensity search",
+          "[cli][baseband]") {
+    const auto help = run_frost("baseband --help");
+    REQUIRE(help.status == 0);
+    CHECK_THAT(help.output, ContainsSubstring("--sideband"));
+    CHECK_THAT(help.output, ContainsSubstring("--tsamp"));
+    CHECK_THAT(help.output, !ContainsSubstring("--subband-levels"));
+    // An intensity option is refused after the subcommand and before it.
+    const auto after =
+        run_frost("baseband --file scan.raw --sideband lower --tsamp 5 "
+                  "--subband-levels 1");
+    CHECK(after.status != 0);
+    const auto before = run_frost(
+        "--subband-levels 1 baseband --file scan.raw --sideband lower "
+        "--tsamp 5");
+    CHECK(before.status != 0);
+    CHECK_THAT(before.output, ContainsSubstring("options go after"));
+    // The sideband and time resolution are required.
+    const auto no_sideband = run_frost("baseband --file scan.raw --tsamp 5");
+    CHECK(no_sideband.status != 0);
+    CHECK_THAT(no_sideband.output, ContainsSubstring("sideband"));
+    const auto no_tsamp =
+        run_frost("baseband --file scan.raw --sideband lower");
+    CHECK(no_tsamp.status != 0);
+    CHECK_THAT(no_tsamp.output, ContainsSubstring("tsamp"));
+    const auto no_file = run_frost("baseband --sideband lower --tsamp 5");
+    CHECK(no_file.status != 0);
+    CHECK_THAT(no_file.output, ContainsSubstring("needs input files"));
+    // Seeded clustering does not select the intensity sub-band dedup here:
+    // the run gets past validation and fails on the missing file.
+    const auto seeded = run_frost("baseband --file missing.raw --sideband "
+                                  "lower --tsamp 5 --cluster-mode seeded");
+    CHECK(seeded.status != 0);
+    CHECK_THAT(seeded.output, !ContainsSubstring("subband_dedup"));
 }
 
 TEST_CASE("frost exposes fused search controls and rejects unknown flags",

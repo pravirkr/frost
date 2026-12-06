@@ -12,7 +12,9 @@ key each one sets. Each switch also has a negated form, such as
 `--no-fswap`, which is useful to override a configuration file.
 
 `frost --help` prints the same list. A test in frost's suite checks that
-every option it prints is documented on this page.
+every option it prints is documented on this page. The coherent search of
+raw voltages is a subcommand with its own options: see
+[Baseband search](#baseband-search).
 
 ## General
 
@@ -143,6 +145,35 @@ See [The search](../user_guide/search.md).
 | `--max-pending-candidates N` | `0` | `search.max_pending_candidates` | Detections held across gulps for unfinished clusters; `0` uses `--max-candidates`. Exceeding it is an error. |
 
 See [Candidates](../user_guide/candidates.md).
+
+## Baseband search
+
+```text
+frost baseband [OPTIONS]
+```
+
+`frost baseband` searches raw voltages coherently instead of an
+intensity stream. It takes only the options in the table below and the shared
+ones listed after it. An intensity-only option, on the command line or in a
+`--config` file, is an error. `frost baseband --help` prints its list.
+
+| Option | Default | Key | Description |
+|---|---|---|---|
+| `--file PATH...` | | `input.files` | GUPPI RAW files of one scan: every bank's files, in any order. Banks are joined in frequency and trimmed to their common time span. |
+| `--sideband SIDE` | required | `baseband.sideband` | `upper` or `lower`. Headers do not record it; GBT Breakthrough Listen data are `lower`. The wrong one searches noise. |
+| `--tsamp US` | required | `baseband.tsamp` | Target time resolution in microseconds. It is rounded to *n_p* subband samples, and the search has *n_p* channels per subband. |
+| `--freq-range LO HI` | all subbands | `baseband.freq_range` | Search only the subbands whose centre lies in `LO`..`HI` MHz; the rest are not read. |
+| `--zap-freqs LO HI` | | `rfi.zap_freqs` | Remove `LO`..`HI` MHz from every block before the channel statistics. Repeatable. |
+
+Shared with the intensity search: `--config`, `-v`, `--dm-min`, `--dm-max`,
+`--device`, `--nthreads`, `--device-id`, `--memory-mib`, `--boxcar-max`
+(output samples), `--wtsp`, `--peak-mode`, `--detect-thresh`,
+`--max-candidates` and `--max-cands-per-dm` (per block), `--overflow-policy`,
+`--max-pending-candidates`, `--cand-sep-time`, `--cand-sep-filter`,
+`--cand-sep-dm`, `--cand-sep-dm-smear`, `--max-giant-rate`, `--cluster-mode`,
+`--cluster`, `--output-dir`, `--provenance` and `--profile`.
+
+See [Baseband search](../user_guide/baseband.md).
 
 ## Exit status
 

@@ -148,10 +148,10 @@ TEST_CASE("CandWriter preserves and offsets the strongest member's coordinates",
         cols.push_back(column);
     REQUIRE(cols.size() == 23);
     CHECK(cols[1] == "1100");
-    CHECK(cols[5] == "42.5");
+    CHECK(cols[5] == "42.500000");
     CHECK(cols[17] == "1120");
     CHECK(std::stod(cols[18]) == Catch::Approx(1.12));
-    CHECK(cols[19] == "80.5");
+    CHECK(cols[19] == "80.500000");
     CHECK(cols[20] == "16");
     CHECK(cols[21] == "1300");
     CHECK(cols[22] == "1400");

@@ -18,6 +18,7 @@
 #include <frost/config/config.hpp>
 #include <frost/dedisp/dedisp.hpp>
 #include <frost/output/provenance.hpp>
+#include <frost/pipeline/baseband.hpp>
 #include <frost/pipeline/benchmark.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/memory.hpp>
@@ -180,6 +181,50 @@ int run_multibeam(frost::config::PipelineConfig cfg,
         for (auto& p : provenance) {
             try {
                 p.execute("failed", {}, e.what());
+            } catch (const std::exception& metadata_error) {
+                spdlog::warn("Failed to update run provenance: {}",
+                             metadata_error.what());
+            }
+        }
+        throw;
+    }
+    return 0;
+}
+
+// `frost baseband`: one coherent search of one baseband stream.
+int run_baseband(frost::config::PipelineConfig cfg,
+                 const std::vector<std::string>& command_line) {
+    cfg.validate_baseband();
+    auto source = frost::pipeline::open_baseband_input(cfg.input, cfg.baseband);
+    const auto label = input_label(cfg.input);
+    std::optional<frost::output::RunProvenancePlan> provenance;
+    try {
+        frost::pipeline::BasebandPipeline pipeline(cfg, source);
+        if (cfg.output.provenance) {
+            provenance.emplace(std::filesystem::path(cfg.output.output_dir) /
+                                   "run.toml",
+                               cfg, source, pipeline.plan(), command_line);
+            provenance->execute("started", {});
+        }
+        frost::SizeType total_read = 0;
+        while (!pipeline.finished())
+            total_read += pipeline.execute();
+        if (total_read == 0)
+            throw std::runtime_error("input contained no samples: " + label);
+        fmt::print("frost: read {} raw sample(s) per subband in {} block(s) "
+                   "and searched {} output sample(s) from {}\n",
+                   total_read, pipeline.profile().gulps,
+                   pipeline.nsamps_processed(), label);
+        if (provenance)
+            provenance->execute("complete", pipeline.profile());
+        if (cfg.profile) {
+            fmt::print("{}",
+                       frost::pipeline::format_run_profile(pipeline.profile()));
+        }
+    } catch (const std::exception& e) {
+        if (provenance) {
+            try {
+                provenance->execute("failed", {}, e.what());
             } catch (const std::exception& metadata_error) {
                 spdlog::warn("Failed to update run provenance: {}",
                              metadata_error.what());
@@ -470,7 +515,142 @@ int main(int argc, char** argv) {
                    "sigma, clipped): a quarter of the memory")
         ->check(CLI::IsMember({8, 32}));
 
+    // `frost baseband`: coherent search of raw voltages. Its options are its
+    // own, so intensity-only options never reach it; the ones both modes
+    // share bind the same settings as above.
+    auto* bb = app.add_subcommand(
+        "baseband",
+        "Coherent search of raw baseband voltages (GUPPI RAW) with CohFDMT");
+    bb->add_option("--config", config_path,
+                   "Path to a TOML pipeline config file ([baseband] table)");
+    auto* bb_file_opt =
+        bb->add_option("--file", cfg.input.files,
+                       "GUPPI RAW files of one scan: every bank's files, in "
+                       "any order (banks are joined in frequency and time)")
+            ->expected(1, -1);
+    std::string sideband_str;
+    bb->add_option("--sideband", sideband_str,
+                   "Sideband of the recorded subbands (upper|lower); "
+                   "required, as headers do not record it (GBT "
+                   "Breakthrough Listen: lower)")
+        ->check(CLI::IsMember({"upper", "lower"}));
+    std::vector<double> freq_range;
+    bb->add_option("--freq-range", freq_range,
+                   "Search only subbands whose centre lies in LO HI MHz")
+        ->expected(2);
+    bb->add_option("--tsamp", cfg.baseband.tsamp,
+                   "Target time resolution in microseconds (required); "
+                   "rounded to n_p subband samples, giving n_p channels "
+                   "per subband");
+    bb->add_option("--dm-min", cfg.dedisp.dm_min, "Minimum DM to search");
+    bb->add_option("--dm-max", cfg.dedisp.dm_max, "Maximum DM to search");
+    bb->add_option("--zap-freqs", zap_freqs,
+                   "Remove LO..HI MHz from every block (inclusive); "
+                   "repeatable")
+        ->allow_extra_args(false);
+    bb->add_option("--device", device_name, "Execution backend (cpu|cuda|hip)");
+    bb->add_option("--nthreads", cfg.dedisp.nthreads,
+                   "OpenMP threads on CPU (default 1; overrides "
+                   "OMP_NUM_THREADS; ignored and fixed to 1 on cuda/hip)");
+    bb->add_option("--device-id", cfg.dedisp.device_id,
+                   "GPU ordinal passed to cuda or hip (default 0; ignored "
+                   "on cpu)");
+    bb->add_option("--memory-mib", cfg.memory_limit_mib,
+                   "Memory limit in MiB for the selected backend (RAM on CPU, "
+                   "device memory on GPU); 0 automatic");
+    bb->add_option("--boxcar-max", cfg.search.boxcar_max,
+                   "Maximum boxcar width (output samples)");
+    bb->add_option("--wtsp", cfg.search.wtsp,
+                   "Boxcar width spacing (>=1). 2 doubles, 1 is every "
+                   "integer, 1.5 is geometric");
+    bb->add_option("--peak-mode", peak_mode,
+                   "Peak reduction (per_width|across_widths|all)")
+        ->check(CLI::IsMember({"per_width", "across_widths", "all"}));
+    bb->add_option("--detect-thresh", cfg.search.detect_thresh,
+                   "Detection threshold (std. dev.)");
+    bb->add_option("--max-candidates", cfg.search.max_candidates,
+                   "Candidate capacity per block");
+    bb->add_option("--max-cands-per-dm", cfg.search.max_cands_per_dm,
+                   "Candidate capacity per DM trial and block");
+    bb->add_option("--overflow-policy", overflow_policy,
+                   "Detections kept when a capacity is reached: drop_new "
+                   "(the first ones) or keep_brightest (the brightest; needs "
+                   "--max-cands-per-dm <= 1024)")
+        ->check(CLI::IsMember({"drop_new", "keep_brightest"}));
+    bb->add_option("--max-pending-candidates",
+                   cfg.search.max_pending_candidates,
+                   "Cross-block candidate capacity; 0 uses max-candidates "
+                   "(exceeding it fails)");
+    bb->add_option("--cand-sep-time", cfg.search.cand_sep_time,
+                   "Min candidate separation in time (samples)");
+    bb->add_option("--cand-sep-filter", cfg.search.cand_sep_filter,
+                   "Min candidate separation in filter index");
+    bb->add_option("--cand-sep-dm", cfg.search.cand_sep_dm,
+                   "Max candidate separation in DM trials");
+    bb->add_option("--cand-sep-dm-smear", cfg.search.cand_sep_dm_smear,
+                   "Beyond adjacent trials, cluster only within this many "
+                   "boxcar widths of dispersive smearing in DM "
+                   "(0 = trial count only)")
+        ->check(CLI::NonNegativeNumber);
+    bb->add_option("--max-giant-rate", cfg.search.max_giant_rate,
+                   "Max allowed giants per minute (<=0 disables)");
+    bb->add_option("--cluster-mode", cluster_mode_str,
+                   "Clustering: chain (friends-of-friends) or seeded (the "
+                   "brightest detection takes those within the tolerances "
+                   "of it; no chaining)")
+        ->check(CLI::IsMember({"chain", "seeded"}));
+    // Flags bound to a variable the main app also binds would be reset by
+    // CLI11 when absent here: count into locals, applied below if given.
+    bool bb_cluster = cfg.search.cluster;
+    auto* bb_cluster_opt =
+        bb->add_flag("--cluster,!--no-cluster", bb_cluster,
+                     "Cluster before writing (friends-of-friends); "
+                     "--no-cluster writes every detection");
+    bb->add_option("--output-dir", cfg.output.output_dir,
+                   "Directory for the .cand output file");
+    bool bb_provenance      = cfg.output.provenance;
+    auto* bb_provenance_opt = bb->add_flag(
+        "--provenance,!--no-provenance", bb_provenance,
+        "Write effective configuration and run metadata to run.toml");
+    bool bb_profile      = cfg.profile;
+    auto* bb_profile_opt = bb->add_flag(
+        "--profile,!--no-profile", bb_profile,
+        "Print the accumulated stage profile at the end of the run");
+    int bb_verbose_count = 0;
+    bb->add_flag("-v,--verbose", bb_verbose_count,
+                 "Increase verbosity (-v per-block info, -vv debug)");
+
     CLI11_PARSE(app, argc, argv);
+    const bool baseband_mode = bb->parsed();
+    if (baseband_mode) {
+        // Options before `baseband` belong to the intensity search.
+        for (const auto* opt : app.get_options()) {
+            if (opt->count() > 0 && opt->get_name() != "--config") {
+                fmt::print(stderr,
+                           "frost: error: {} is not a `frost baseband` "
+                           "option (options go after `baseband`)\n",
+                           opt->get_name());
+                return 1;
+            }
+        }
+        if (!sideband_str.empty()) {
+            cfg.baseband.sideband =
+                frost::config::sideband_from_string(sideband_str);
+        }
+        if (!freq_range.empty()) {
+            cfg.baseband.freq_range = frost::prepare::rfi::FrequencyRange{
+                freq_range[0], freq_range[1]};
+        }
+        if (bb_file_opt->count() > 0)
+            cfg.input.dada_key.clear();
+        if (bb_cluster_opt->count() > 0)
+            cfg.search.cluster = bb_cluster;
+        if (bb_provenance_opt->count() > 0)
+            cfg.output.provenance = bb_provenance;
+        if (bb_profile_opt->count() > 0)
+            cfg.profile = bb_profile;
+        verbose_count = bb_verbose_count;
+    }
     // An input given on the command line replaces the other kind of input
     // a --config file may have set; naming both on the command line stays
     // an error below.
@@ -499,8 +679,10 @@ int main(int argc, char** argv) {
                                   ? frost::search::ClusterMode::kSeeded
                                   : frost::search::ClusterMode::kChain;
     // Seeded clustering needs the seeded sub-band dedup (a transitive dedup
-    // re-joins the events it keeps apart): select it unless given.
-    if (cfg.search.cluster_mode == frost::search::ClusterMode::kSeeded &&
+    // re-joins the events it keeps apart): select it unless given. A
+    // baseband search has no sub-bands.
+    if (!baseband_mode &&
+        cfg.search.cluster_mode == frost::search::ClusterMode::kSeeded &&
         subband_dedup_opt->count() == 0) {
         subband_dedup_str = "seeded";
     }
@@ -580,7 +762,7 @@ int main(int argc, char** argv) {
     const bool have_dada = !cfg.input.dada_key.empty();
     const int n_sources =
         (have_file ? 1 : 0) + (have_dada ? 1 : 0) + (benchmark ? 1 : 0);
-    if (n_sources != 1) {
+    if (!baseband_mode && n_sources != 1) {
         fmt::print(stderr, "frost: error: pass exactly one of --file, "
                            "--beam-files, --dada-key, --beam-dada-keys, or "
                            "--benchmark\n");
@@ -601,6 +783,8 @@ int main(int argc, char** argv) {
                          cfg.dedisp.nthreads);
             cfg.dedisp.nthreads = 1;
         }
+        if (baseband_mode)
+            return run_baseband(cfg, command_line);
         if (benchmark) {
             fmt::print(stderr, "frost: running the frozen benchmark\n");
             const auto report = frost::pipeline::run_benchmark(cfg);

@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <exception>
 #include <limits>
@@ -35,6 +37,18 @@ constexpr const char* kPendingOverflow =
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
+}
+// The decimal a float trial DM stands for (411.1, not 411.100006...): the
+// shortest digits that read back as the same float, as a double. The
+// engine computes its trial DMs in double and stores them as float.
+double float_dm(float dm) {
+    std::array<char, 32> text{};
+    const auto [end, ec] =
+        std::to_chars(text.data(), text.data() + text.size(), dm);
+    double value = static_cast<double>(dm);
+    if (ec == std::errc{})
+        std::from_chars(text.data(), end, value);
+    return value;
 }
 SizeType pending_limit(const config::SearchConfig& cfg) {
     return (cfg.max_pending_candidates != 0u) ? cfg.max_pending_candidates
@@ -117,15 +131,21 @@ public:
             g.filter_idx = raw.filter_idx;
             g.filter_width = raw.width;
             g.dm_idx       = raw.dm_idx;
-            g.dm           = raw.dm;
-            g.f_low        = raw.f_low_mhz;
-            g.f_high       = raw.f_high_mhz;
-            g.chan_begin   = m_layout.frequency_step < 0
-                                 ? m_layout.nchans - raw.chan_end
-                                 : raw.chan_begin;
-            g.chan_end     = m_layout.frequency_step < 0
-                                 ? m_layout.nchans - 1 - raw.chan_begin
-                                 : raw.chan_end - 1;
+            if (!m_layout.trial_dms.empty() &&
+                raw.dm_idx >= m_layout.trial_dms.size()) {
+                throw std::invalid_argument(
+                    "Raw candidate DM index outside the trial list");
+            }
+            g.dm = m_layout.trial_dms.empty() ? float_dm(raw.dm)
+                                              : m_layout.trial_dms[raw.dm_idx];
+            g.f_low      = raw.f_low_mhz;
+            g.f_high     = raw.f_high_mhz;
+            g.chan_begin = m_layout.frequency_step < 0
+                               ? m_layout.nchans - raw.chan_end
+                               : raw.chan_begin;
+            g.chan_end   = m_layout.frequency_step < 0
+                               ? m_layout.nchans - 1 - raw.chan_begin
+                               : raw.chan_end - 1;
             g.plane =
                 (static_cast<SizeType>(raw.subband_level) * m_layout.nchans) +
                 raw.subband_idx;

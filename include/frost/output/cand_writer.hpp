@@ -28,6 +28,7 @@ namespace frost::output {
  * report the strongest sub-band row folded into this one by the sub-band
  * dedup (its S/N and channel extent) and how many distinct extents were
  * merged; without dedup they repeat the row's own S/N and extent, and 1.
+ * DMs are written with six decimals.
  * Columns 18-23 preserve the strongest member's own coordinates, without
  * shifting its timestamp to the representative's frequency plane. Width
  * is in samples. Without dedup these repeat the representative's location.
@@ -37,12 +38,15 @@ public:
     enum class OpenMode : uint8_t { kTruncate, kAppend };
 
     /** `dt` is the sampling interval in seconds, used to derive the
-     * `time` column from `samp_idx`. Creates missing parent directories and
-     * throws `std::runtime_error` if the file cannot be opened; `write`
-     * throws if the stream fails (e.g. disk full). */
+     * `time` column from `samp_idx` (`t0 + samp_idx * dt`; `t0` is the time
+     * of sample 0 from the start of the input, 0 for intensity data).
+     * Creates missing parent directories and throws `std::runtime_error` if
+     * the file cannot be opened; `write` throws if the stream fails (e.g.
+     * disk full). */
     CandWriter(const std::filesystem::path& path,
                double dt,
-               OpenMode mode = OpenMode::kTruncate);
+               OpenMode mode = OpenMode::kTruncate,
+               double t0     = 0.0);
 
     /**
      * Appends one row per candidate; does not truncate between calls,
@@ -57,6 +61,7 @@ public:
 private:
     std::ofstream m_file;
     double m_dt;
+    double m_t0;
 };
 
 /** Per-gulp candidate file name, `YYYY-MM-DD-HH:MM:SS_BB.cand`

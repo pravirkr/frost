@@ -34,6 +34,8 @@ The pages in this guide:
 - [The search](search.md): DM trials, widths, thresholds and sub-bands.
 - [Candidates](candidates.md): clustering and the `.cand` format.
 - [GPU runs](gpu.md): building and running on CUDA or HIP.
+- [Baseband search](baseband.md): coherent search of raw voltages
+  (`frost baseband`).
 - [Memory and performance](resources.md): gulps, memory limits, profiles,
   provenance and the benchmark.
 - [Quirks and gotchas](quirks.md): things that are easy to trip over.

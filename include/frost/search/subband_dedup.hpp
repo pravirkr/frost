@@ -16,7 +16,7 @@ namespace frost::search {
  * MHz, `tsamp` is seconds. Positive when the narrow band's bottom edge
  * is the higher frequency (that plane peaks earlier).
  */
-double subband_time_shift_samples(float dm,
+double subband_time_shift_samples(double dm,
                                   float f_wide,
                                   float f_narrow,
                                   float tsamp) noexcept;

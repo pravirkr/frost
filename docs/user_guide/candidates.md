@@ -111,10 +111,10 @@ band of the detection and its strongest sub-band member.
 |---|---|---|
 | 1 | `snr` | Detection S/N |
 | 2 | `samp_idx` | Sample index of the detection, counted from the start of the input |
-| 3 | `time` | `samp_idx * tsamp`, seconds |
+| 3 | `time` | `samp_idx * tsamp`, seconds (a [baseband search](baseband.md#candidates) adds the time of output sample 0) |
 | 4 | `filter_idx` | Width-trial index |
 | 5 | `dm_idx` | DM-trial index |
-| 6 | `dm` | DM (pc cm⁻³) |
+| 6 | `dm` | DM (pc cm⁻³), six decimals |
 | 7 | `members` | Number of detections merged into this row |
 | 8, 9 | `begin`, `end` | First and last above-threshold sample |
 | 10, 11 | `f_low`, `f_high` | Frequency edges (MHz) of the band searched |

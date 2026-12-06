@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <span>
+#include <vector>
 
 #include <dmt/common/candidate.hpp>
 
@@ -18,6 +19,10 @@ struct CandidatePostprocessLayout {
     // row the engine reports up to this band's delay later; sub-band
     // dedup holds rows until then. Required when subband_levels > 0.
     double f_bottom_mhz = 0.0;
+    // DM of every trial index the engine reports, in double. Empty: each
+    // candidate keeps the engine's float DM. A coherent search sets it so
+    // that DMs closer than float resolution stay apart.
+    std::vector<double> trial_dms{};
 };
 
 /** Plan-owned output, valid until the next execute(). All members of recent
