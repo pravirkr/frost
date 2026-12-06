@@ -63,10 +63,11 @@ if(NOT TARGET spdlog::spdlog_header_only)
   message(FATAL_ERROR "spdlog::spdlog_header_only target not available after CPM setup.")
 endif()
 
-# dmt (FDMT and analytical boxcar search), pinned to v0.9.0: device-only
-# GPU memory budget, kill masks without a staging copy, chan_dm plans,
-# generate_dm_grid(), FDMTBoxcar::estimate_memory() and
-# estimate_minimum_memory().
+# dmt (FDMT and analytical boxcar search), pinned to a main commit after
+# v0.9.0 until the next release: device-only GPU memory budget, kill masks
+# without a staging copy, chan_dm plans, generate_dm_grid(),
+# FDMTBoxcar::estimate_memory() and estimate_minimum_memory(), plus the
+# baseband engines (CohFDMTBoxcar, BasebandFilterbank, BasebandDechirp).
 # Per-call FDMTBoxcar kill masks, candidate frontier and drain() need 0.8.
 # FFTW single precision is found by dmt and is not fetched.
 # dmt selects its backend with DMT_GPU=AUTO|CUDA|HIP|OFF and rejects a
@@ -78,7 +79,7 @@ endif()
 unset(DMT_CUDA CACHE)
 # Development checkouts are opt-in: -DCPM_dmt_SOURCE=/path/to/dmt.
 # An adjacent checkout must not silently replace the pinned dependency.
-set(FROST_DMT_REVISION v0.9.0)
+set(FROST_DMT_REVISION 0fcdca71e0eb822e7a3aab0d0e8cb6a718005a1e) # main after v0.9.0
 set(FROST_DMT_VERSION 0.9.0)
 CPMAddPackage(
   NAME dmt
@@ -151,10 +152,10 @@ endif()
 # 3. Header-only CPM dependencies (build-time only)
 # -----------------------------------------------------------------------
 
-# psrio shares fmt and the GCC 11 baseline with dmt. Pinned to a main
-# commit after v0.6.0 (multi-file PSRFITS streaming) until the next release.
-set(FROST_PSRIO_REVISION 6a62ad7bde16e65748cb73dc5e8bb4a3a654e33d) # main after v0.6.0
-set(FROST_PSRIO_VERSION 0.6.0)
+# psrio shares fmt and the GCC 11 baseline with dmt. Pinned to v0.7.0
+# (GUPPI RAW baseband streaming, multi-bank stitching, channel selection).
+set(FROST_PSRIO_REVISION v0.7.0)
+set(FROST_PSRIO_VERSION 0.7.0)
 CPMAddPackage(
   NAME psrio
   VERSION ${FROST_PSRIO_VERSION}
