@@ -58,18 +58,15 @@ with the gulp's duration for a real-time search.
 
 ### PSRFITS
 
-frost decodes search-mode PSRFITS to calibrated Stokes I, applying
-`DAT_SCL`, `DAT_OFFS`, `ZERO_OFF` and the channel weights `DAT_WTS`. By
-default it then requantises the stream to 8 bits as it reads, as
-`psrio digifil -b 8` would: each channel is rescaled every 10 s to a fixed
-mean and spread. `--psrfits-rescale-clip X` leaves values more than X
-standard deviations from a channel's mean out of its next statistics, so
-bursts of RFI do not inflate the scale; the default, 0, uses the plain mean
-and variance, as dspsr does. 8-bit samples take a quarter of the host
-memory of float32.
+frost decodes search-mode PSRFITS directly to calibrated float32 Stokes I,
+applying `DAT_SCL`, `DAT_OFFS`, `ZERO_OFF` and the channel weights `DAT_WTS`,
+without requantising or writing any intermediate file. On CUDA and HIP, 8- and
+16-bit time-major PSRFITS streams the raw stored bytes to the GPU through a
+small pinned chunk buffer and decodes on the device; 1/2/4-bit and
+non-time-major layouts decode on the host.
 
-`--psrfits-nbits 32` searches the calibrated float32 values instead. No
-intermediate file is written either way.
+To search PSRFITS at 8 bits or lower (for tight memory budgets), requantise it
+first with `psrio digifil` and pass the resulting filterbank file to frost.
 
 frost reads the number of samples the `SUBINT` header's `NSTOT` declares,
 as the PSRFITS standard says, even when the file holds more rows. When

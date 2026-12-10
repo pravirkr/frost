@@ -49,8 +49,6 @@ files        = []           # input files in time order (.fil, .sf/.fits or one 
 dada_key     = ""           # PSRDADA key (hex); exclusive with files
 beam         = 0            # 0-based beam of a multi-beam HDF5 file
 fswap        = false        # reverse the channel order
-psrfits_nbits = 8           # PSRFITS: 8 requantises, 32 keeps float32
-psrfits_rescale_clip = 0.0  # PSRFITS: sigma clip of the 8-bit rescale; 0 off
 
 [dedisp]
 device         = "cpu"      # cpu | cuda | hip

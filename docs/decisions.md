@@ -80,10 +80,25 @@ deliberate decision recorded here in the same change.
   order, `#` comments allowed, any other token or a channel-count mismatch
   is an error. They merge into `zap_chans` and are mirrored under `--fswap`.
 - Non-finite input is rejected, never repaired.
-- Search-mode PSRFITS is decoded to Stokes I and requantised to 8 bits by
-  default, for real-time and offline searches alike: it keeps a quarter of
-  the float32 input memory and I/O, worth the few percent of S/N the second
-  quantisation costs. `--psrfits-nbits 32` stays available.
+- Search-mode PSRFITS is always decoded to calibrated float32 Stokes I (never
+  requantised inside frost), avoiding second-quantisation S/N loss and host
+  requantisation work. On CUDA and HIP, 8- and 16-bit time-major PSRFITS
+  streams raw stored bytes through a small pinned host chunk ring (`<= 2 x 64
+  MiB`) directly to the GPU and decodes on device into `DeviceRfi`'s float32
+  input buffer, overlapping gulp N+1 reads and decode with gulp N search;
+  1/2/4-bit and non-time-major layouts fall back to host float32 reads. On the
+  CPU, the PSRFITS reader thread stays on 1 OpenMP thread (multi-thread
+  `pread` regresses on KVM nodes while 1 thread saturates storage). Users who
+  want an 8-bit or lower-bit search of PSRFITS requantise it first with
+  `psrio digifil` and search the resulting filterbank.
+- With `--rfi-iqrm`, channels whose robust block RMS falls below 5% of the
+  passband's 90th-percentile RMS (deep out-of-band receiver rolloff, >13 dB
+  drop) are masked automatically alongside high-RMS outliers, even when more
+  than half the recorded band lies in the rolloff.
+- When `rfi.broad.enabled` and `rfi.broad.boxcar_max > 1` with `dm_min > 0`,
+  startup warns if `boxcar_max` exceeds 25% of the minimum-DM dispersion sweep
+  across the active band (to guard against self-zapping bright bursts at high
+  frequency or low DM).
 
 ## Candidates
 
@@ -112,8 +127,7 @@ deliberate decision recorded here in the same change.
   the fewest trials. Rank and threshold on `snr_best` and `dm_best`; the
   format does not change.
 - A full pending store stays an error. Its message names the remedies
-  for bright periodic sources (a longer gulp or seeded clustering); the
-  default sub-band gulp stays the shortest the dispersion delay allows.
+  for bright periodic sources (a longer gulp or seeded clustering).
 - The last, short gulp stays zero-padded and ended with dmt's `drain()`;
   `drain(tail, n_tail)` is not adopted unless an end-of-input defect
   shows up.
@@ -124,9 +138,23 @@ deliberate decision recorded here in the same change.
   dispersion delay late; one pulse is never split into rows by a gulp
   boundary.
 - A sub-band search sizes `max_candidates` to the per-trial stores of
-  every DM row each plane searches (from the plan) under `keep_brightest`, and with the default gulp starts at the
-  shortest gulp the dispersion delay allows: device memory grows with the
-  plane count, and a longer gulp gains little speed there.
+  every DM row each plane searches (from the plan) under `keep_brightest`.
+  Internally, `keep_brightest` uses dmt's `kKeepBrightestByWidth` soft-floor
+  logarithmic width split (`width^2 <= boxcar_max` vs `width^2 > boxcar_max`,
+  guaranteeing at least `ceil(q / 2)` narrow and `floor(q / 2)` wide slots
+  per DM row while lending unused slots across bands) so wide-boxcar red
+  noise cannot evict narrow bursts without adding extra CLI flags.
+  When `max_pending_candidates` is left at 0, automatic pending capacity caps
+  at `min(max_candidates, 1048576)` so sub-band host memory estimates stay
+  realistic while leaving ample headroom over measured skewed-window carry.
+  With the default gulp, it keeps 262144 when that fits comfortably within
+  half the memory pool (avoiding short-gulp clustering blowup on RFI-heavy
+  bands), and otherwise drops toward `max(floor_gulp, 4 * baseline_length)`
+  (rounded to 1024; tight pools still shrink down to `floor_gulp`).
+- In sub-band post-processing, sub-band planes (`subband_level > 0`) with
+  fewer than 25% unmasked channels in a gulp are skipped before clustering so
+  narrow zap-edge slivers do not emit single-channel artefacts; full-band
+  depth 0 is never skipped.
 - `.cand` files have 23 tab-separated columns; the first nine follow the
   common single-pulse layout.
 

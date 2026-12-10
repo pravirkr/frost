@@ -52,7 +52,12 @@ not trip the wider boxcars.
 
 Every flagged time sample is replaced in every channel, so a pulse that
 crosses it loses that part of its signal. frost warns when a gulp has more
-than 5% of its time samples replaced; `-vv` logs the counts of every gulp.
+than 5% of its time samples replaced; `-vv` logs the counts of every gulp. At
+high frequencies or low DMs, a real burst's dispersion sweep across the band
+can be only a few milliseconds, so a wide `--rfi-broad-boxcar-max` can mistake
+a bright burst for zero-DM RFI and erase it; frost warns at startup when
+`boxcar_max > 1` exceeds 25% of the minimum-DM dispersion sweep across the
+active band. Keep `--rfi-broad-boxcar-max 1` on narrow or high-frequency bands.
 
 `--rfi-tol` sets the threshold of both.
 
@@ -108,7 +113,9 @@ Each statistic can be switched off; `kurtosis_max` adds an absolute limit
 on kurtosis. Masks hold for the whole gulp.
 
 **IQRM** (`--rfi-iqrm`, Morello et al. 2022) compares each channel's noise
-with its neighbours' up to `radius` channels away and masks the outliers.
+with its neighbours' up to `radius` channels away and masks high-noise
+outliers. It also masks out-of-band receiver rolloff channels whose robust
+noise drops below 5% of the passband's 90th-percentile noise.
 
 `--rfi-mask-grow N` widens every channel masked by moments or IQRM by `N`
 channels on each side. Static masks are not grown.
@@ -134,9 +141,11 @@ channels with different gains. **Polynomial zero-DM** (`--rfi-zero-dm poly`)
 subtracts, at each time, a smooth polynomial fit across the band (degree
 `--rfi-zero-dm-degree`, default 8). It also removes broadband gain
 fluctuations whose spectral shape changes with time, which zdot cannot. On
-wide bands such as Parkes UWL these otherwise add up along dispersion
-sweeps and make wide-width S/N too high; higher degrees remove more of
-them, and more of low-DM pulses.
+wide bands such as Parkes UWL (several GHz) these otherwise add up along
+dispersion sweeps and make wide-width S/N too high; higher degrees remove more
+of them, and more of low-DM or band-limited pulses. On narrower sub-bands
+(<= 1 GHz), a lower `--rfi-zero-dm-degree` (2–4) or `--rfi-zero-dm zdot`
+avoids fitting out band-limited bursts.
 
 ```{warning}
 All of them remove all signal at DM 0, so candidates near DM 0 become

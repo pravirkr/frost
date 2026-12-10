@@ -125,6 +125,7 @@ getting_started/quickstart
 :caption: User guide
 
 user_guide/index
+user_guide/usage
 user_guide/inputs
 user_guide/configuration
 user_guide/rfi

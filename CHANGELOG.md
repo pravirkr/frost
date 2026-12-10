@@ -33,9 +33,20 @@ the library API.
   beams of one observation searched by one process, one search per beam on a shared device and memory budget, each
   writing to `<output-dir>/beam<k>`; frost reports each gulp cycle's wall
   time for real-time checks.
-- Search-mode PSRFITS input (`.sf`, `.fits`, `.sfits`), decoded to
-  calibrated Stokes I and requantised to 8 bits on read
-  (`--psrfits-nbits 32` keeps float32; `--psrfits-rescale-clip`).
+- Search-mode PSRFITS input (`.sf`, `.fits`, `.sfits`), decoded directly to
+  calibrated float32 Stokes I without requantising (streaming raw 8- and 16-bit
+  bytes directly to the GPU for on-device decode on CUDA/HIP; users who want
+  8-bit or lower-bit input requantise with `psrio digifil` first).
+- Automatic DM-binned spatial indexing in within-plane clustering (`chain` and
+  `seeded`), giving identical cluster labels with an order-of-magnitude
+  speedup on high-DM-count RFI-heavy bands on 1 host core.
+- Automatic sub-band gulp floor now keeps at least four calibration windows
+  (`4 * baseline_length`) unless memory requires shrinking to `floor_gulp`,
+  sub-band post-processing skips narrow sub-band planes (`subband_level > 0`)
+  with fewer than 25% active channels, `--rfi-iqrm` masks deep out-of-band
+  receiver rolloff (< 5% of passband 90th-percentile RMS), and startup warns
+  when `--rfi-broad-boxcar-max > 1` exceeds 25% of the minimum-DM dispersion
+  sweep.
 - Several contiguous sigproc or PSRFITS files searched as one stream:
   repeat `--file` or list the files after it.
 - `--dm-max-snr-loss`: space DM trials by dmt's S/N-loss rule, which
@@ -45,7 +56,14 @@ the library API.
   to search only the sub-band DM trials needed at that loss. `run.toml`
   records the input's reference DM and the coherent DM used.
 - `--overflow-policy keep_brightest|drop_new`: which detections are kept
-  when a candidate capacity is reached.
+  when a candidate capacity is reached. `keep_brightest` now uses dmt's
+  soft-floor logarithmic width split (`width^2 <= boxcar_max` vs wider) per
+  DM row so wide-boxcar red noise cannot evict narrow bursts while lending
+  unused slots across bands.
+- Tightened `CandidatePostprocessPlan::estimate_memory()` and capped the
+  automatic `max_pending_candidates = 0` ceiling at `min(max_candidates,
+  1048576)`, cutting inflated sub-band host memory estimates ~3-4x while
+  preserving explicit `--max-pending-candidates` overrides.
 - `--rfi-zero-dm poly` (`--rfi-zero-dm-degree`, default 8): removes, at
   every time sample, a smooth polynomial fit across the band. It also
   removes broadband fluctuations whose spectral shape changes with time,
@@ -59,6 +77,9 @@ the library API.
   10308), and at 10240 it is twice as fast as float32 near its minimum. Each detection's S/N
   moves by about 0.04 sigma (the UWL FRB: 53.97 instead of 54.02), so
   rows near the threshold can differ. The default stays float32.
+- Practical usage guide (`docs/user_guide/usage.md`) covering receiver-agnostic
+  flag recipes and tuning rules for RFI, sub-bands, coherent DM, and concurrent
+  GPU batch runs.
 - `-v` logs the FDMT path FDMTBoxcar planned (chunk and search latency)
   and the smallest `--memory-mib` that plans at the gulp; a refused memory
   limit names it too. `--profile` adds a table of detections and drops per
@@ -107,9 +128,10 @@ the library API.
   `--max-candidates` to `--max-cands-per-dm` detections for every DM row
   each plane searches, so the call-wide limit no longer drops detections the
   per-trial stores kept (depth 4 on Parkes UWL dropped up to 591k per
-  call). With the default gulp, a sub-band search starts at the shortest
-  gulp the dispersion delay allows, which keeps a depth-4 Parkes UWL search
-  to 14.9 GB of device memory.
+  call). With the default gulp, a sub-band search keeps 262144 when that fits
+  within half the memory pool, and otherwise shortens toward
+  `max(floor_gulp, 4 * baseline_length)` (shrinking to the dispersion-delay
+  floor when memory is tight).
 - On a GPU, every RFI strategy now runs on the device, on every input
   sample type including float32: each block is copied to the device once
   and never comes back to the host. Device RFI masks and flags the same
@@ -140,24 +162,14 @@ the library API.
 - Memory planning uses dmt's exact estimate of the dedispersion engine
   instead of a conservative bound (8.0 GiB against 1.1 GiB used on Parkes
   UWL). A full-band UWL search now runs within `--memory-mib 10240`.
-- psrio 0.6.0: filterbank files are read with `pread` and a bounded
-  read-ahead instead of `mmap`, so peak memory no longer grows with the
-  file size.
-- psrio 0.7.0 and dmt `main` after 0.9.0 (`0fcdca71`), for the baseband
-  readers and engines (including edge-aligned `BasebandFilterbank`, fast
-  histogram-refill dynamic channel masks, `CohFDMTBoxcar::estimate_plan()`
-  and `MemoryBudgetError`). Intensity searches are unchanged: `.cand` files
-  are byte-identical on Parkes UWL (CPU and CUDA, 32 and 8-bit waterfalls),
-  CryoPAF J1752 (three beams, depth 1) and J1644.
-- dmt `v0.9.0`. On a GPU, kill masks are applied without a block-sized
-  staging copy, plans with very fine DM grids on wide bands no longer fail
-  a 32-bit size check, and `FDMTBoxcar::estimate_memory()` sizes the engine
-  without building it. Faint detections can differ slightly from the
-  previous pin: on a Parkes UWL depth-4 search, 1012 of 1013 rows are
-  unchanged and two faint sub-band rows are added.
-- psrio is pinned to a `main` commit after 0.6.0: several sigproc or
-  PSRFITS files are sorted by their start times, so files given out of
-  order are searched in time order instead of being rejected.
+- Pinned upstream dependencies to `dmt v0.9.5` (device-only GPU memory budget
+  with unified `MemoryBudgetError`, kill masks without a staging copy,
+  `chan_dm` plans, `generate_dm_grid()`, `FDMTBoxcar::estimate_memory()` and
+  `estimate_minimum_memory()`, `OverflowPolicy::kKeepBrightestByWidth`,
+  `RawCandidate::flags`, and the coherent baseband engines `CohFDMTBoxcar` and
+  `BasebandFilterbank`) and `psrio v0.7.5` (`pread` bounded read-ahead,
+  multi-file time sorting, GUPPI RAW baseband streaming and stitching, and raw
+  PSRFITS calibration/sample streaming).
 
 ### Fixed
 

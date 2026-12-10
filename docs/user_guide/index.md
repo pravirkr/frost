@@ -28,6 +28,8 @@ Settings come from three places, later ones winning:
 
 The pages in this guide:
 
+- [Practical usage and recommended settings](usage.md): receiver-agnostic
+  recipes and tuning rules for RFI, sub-bands, coherent DM, and batch runs.
 - [Inputs](inputs.md): file formats, PSRDADA, beams and channel order.
 - [Configuration files](configuration.md): the TOML format and every key.
 - [RFI excision](rfi.md): what is on by default, and the other strategies.
