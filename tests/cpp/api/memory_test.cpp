@@ -18,6 +18,7 @@
 #include <frost/pipeline/pipeline.hpp>
 
 #include "support/fake_filterbank.hpp"
+#include "support/fake_psrfits.hpp"
 #include "support/temp_dir.hpp"
 
 using Catch::Matchers::ContainsSubstring;
@@ -481,13 +482,13 @@ TEST_CASE("sub-band searches size the global capacity to every plane",
     CHECK(search_call_capacity(search, rows) == 131'072);
 }
 
-TEST_CASE("a default gulp of a sub-band search starts at its floor",
+TEST_CASE("a default gulp of a sub-band search respects floor and baseline",
           "[memory][subband]") {
     const auto dir = frost::test::unique_temp_dir("subband_floor");
     frost::testing::FakeFilterbankSpec spec;
     spec.nchans = 256;
     spec.nsamps = 4096;
-    PipelineConfig cfg; // default gulp 262144
+    PipelineConfig cfg; // default gulp 262144, baseline 2.0 s
     cfg.input.files           = {frost::testing::write_fake_filterbank(
         (dir / "in.fil").string(), spec, {})};
     cfg.dedisp.dm_max         = 200.0F;
@@ -497,23 +498,46 @@ TEST_CASE("a default gulp of a sub-band search starts at its floor",
     REQUIRE(floor < cfg.nsamps_gulp);
     CHECK(floor % 1024 == 0);
 
-    auto chosen      = cfg;
+    // Ample pool (262144 <= 50% of pool): keeps the full default gulp so
+    // RFI-heavy sub-band runs do not multiply per-gulp clustering work.
+    auto roomy      = cfg;
+    const auto keep = frost::pipeline::check_memory(roomy, source, true,
+                                                    1024 * kGiB, 1024 * kGiB);
+    CHECK_FALSE(keep.subband_floor);
+    CHECK_FALSE(keep.lowered);
+    CHECK(roomy.nsamps_gulp == cfg.nsamps_gulp);
+
+    // When 262144 exceeds 50% of the pool, drop to max(floor, 4 * baseline)
+    // (8.0 s / 1 ms = 8000 -> 8192 samples), never below baseline_length.
+    const SizeType half_trigger = keep.estimate.total_bytes + (64 * kMiB);
+    auto chosen                 = cfg;
     const auto check = frost::pipeline::check_memory(chosen, source, true,
-                                                     1024 * kGiB, 1024 * kGiB);
+                                                     half_trigger, 1024 * kGiB);
     CHECK(check.subband_floor);
     CHECK_FALSE(check.lowered);
-    CHECK(chosen.nsamps_gulp == floor);
+    CHECK(chosen.nsamps_gulp == 8192);
+    CHECK(chosen.nsamps_gulp >= floor);
+
+    // When floor exceeds 4 calibration windows and 262144 exceeds 50% of the
+    // pool, drop to floor_gulp itself.
+    auto wide_delay            = cfg;
+    wide_delay.baseline_length = 0.5F; // 4 windows = 2000 < floor
+    const auto wide_check      = frost::pipeline::check_memory(
+        wide_delay, source, true, half_trigger, 1024 * kGiB);
+    CHECK(wide_check.subband_floor);
+    CHECK_FALSE(wide_check.lowered);
+    CHECK(wide_delay.nsamps_gulp == floor);
 
     // An explicit gulp is kept, and a full-band search keeps the default.
     auto explicit_gulp = cfg;
     CHECK_FALSE(frost::pipeline::check_memory(explicit_gulp, source, false,
-                                              1024 * kGiB, 1024 * kGiB)
+                                              half_trigger, 1024 * kGiB)
                     .subband_floor);
     CHECK(explicit_gulp.nsamps_gulp == cfg.nsamps_gulp);
     auto full_band                  = cfg;
     full_band.search.subband_levels = 0;
     CHECK_FALSE(frost::pipeline::check_memory(full_band, source, true,
-                                              1024 * kGiB, 1024 * kGiB)
+                                              half_trigger, 1024 * kGiB)
                     .subband_floor);
     CHECK(full_band.nsamps_gulp == cfg.nsamps_gulp);
     std::filesystem::remove_all(dir);
@@ -562,5 +586,34 @@ TEST_CASE("minimum_memory is the smallest limit that plans",
     CHECK_THROWS_WITH(
         frost::pipeline::check_memory(below, source, true, 1024 * kGiB),
         ContainsSubstring(smallest));
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("GPU raw PSRFITS host estimate budgets pinned chunk ring not whole "
+          "float32 gulps",
+          "[memory][psrfits]") {
+    const auto dir = frost::test::unique_temp_dir("memory_psrfits_raw");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans        = 512;
+    spec.nsamps        = 1024;
+    const auto samples = frost::testing::fake_samples(spec, {});
+    const auto sf      = frost::testing::write_fake_psrfits(
+        (dir / "obs.sf").string(), spec, samples, 256, 0.0);
+
+    PipelineConfig cfg;
+    cfg.input.files       = {sf};
+    cfg.dedisp.device     = dmt::Backend::kCUDA;
+    cfg.dedisp.dm_max     = 20.0F;
+    cfg.search.boxcar_max = 64;
+    cfg.nsamps_gulp       = 262144; // 512 MiB float32 per gulp
+    auto source           = frost::pipeline::open_input(cfg.input);
+
+    const auto check = frost::pipeline::check_memory(cfg, source, false,
+                                                     1024 * kGiB, 1024 * kGiB);
+    // Two whole float32 gulps would be 1 GiB; the raw pinned chunk ring is
+    // bounded by 2 * 64 MiB (+ 4 MiB calibration headroom).
+    CHECK(check.host_estimate.input_bytes <= (132 * kMiB));
+    CHECK(check.host_estimate.input_bytes <
+          source.bytes_per_sample() * cfg.nsamps_gulp);
     std::filesystem::remove_all(dir);
 }

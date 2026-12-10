@@ -4,7 +4,6 @@
 #include <vector>
 
 #include <fmt/format.h>
-#include <psrio/digifil.hpp>
 #include <psrio/formats/fbh5.hpp>
 #include <psrio/formats/guppi/reader.hpp>
 #include <psrio/formats/psrfits.hpp>
@@ -139,24 +138,13 @@ psrio::BlockSource open_input(const config::InputConfig& input) {
 
     if (psrio::formats::psrfits::is_search_path(paths.front())) {
         warn_short_nstot(paths);
-        // Calibrated, weighted Stokes I (the reader's default decoding).
+        // Calibrated, weighted float32 Stokes I (the reader's default
+        // decoding). On CUDA/HIP, Pipeline streams raw 8- or 16-bit stored
+        // samples directly to the GPU via read_raw() and decodes on device.
         psrio::BlockSource stream{psrio::formats::psrfits::SearchStream(paths)};
-        if (input.psrfits_nbits == 32) {
-            stream.set_fswap(input.fswap);
-            require_searchable(stream);
-            return stream;
-        }
-        // 8-bit requantisation on read, as `psrio digifil -b 8`: the default
-        // RFI path then runs on a GPU and host buffers are a quarter of the
-        // float32 size.
-        psrio::digifil::Config digifil;
-        digifil.nbits        = 8;
-        digifil.rescale_clip = input.psrfits_rescale_clip;
-        psrio::digifil::Source requantised(std::move(stream), digifil);
-        requantised.set_fswap(input.fswap);
-        psrio::BlockSource source(std::move(requantised));
-        require_searchable(source);
-        return source;
+        stream.set_fswap(input.fswap);
+        require_searchable(stream);
+        return stream;
     }
 
     // One sigproc file, or contiguous ones joined in start-time order.

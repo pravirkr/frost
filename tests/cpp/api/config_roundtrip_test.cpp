@@ -21,8 +21,6 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     cfg.input.dada_key              = "0xdada";
     cfg.input.fswap                 = true;
     cfg.input.beam                  = 2;
-    cfg.input.psrfits_nbits         = 32;
-    cfg.input.psrfits_rescale_clip  = 2.5F;
     cfg.dedisp.dm_min               = 2.0F;
     cfg.dedisp.dm_max               = 202.0F;
     cfg.dedisp.dm_tol               = 1.1F;

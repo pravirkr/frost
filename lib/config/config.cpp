@@ -414,8 +414,7 @@ PipelineConfig parse_config(const toml::table& tbl) {
                         "memory_limit_mib"});
 
     if (const auto in = root.table(
-            "input", {"files", "sigproc_file", "dada_key", "fswap", "beam",
-                      "psrfits_nbits", "psrfits_rescale_clip"})) {
+            "input", {"files", "sigproc_file", "dada_key", "fswap", "beam"})) {
         const auto* files = in->array("files");
         const auto single = in->str("sigproc_file"); // 0.1 name, one file
         if (files != nullptr && single) {
@@ -438,10 +437,6 @@ PipelineConfig parse_config(const toml::table& tbl) {
                 cfg.input.files.push_back(*single);
             }
         }
-        cfg.input.psrfits_nbits =
-            in->size("psrfits_nbits", cfg.input.psrfits_nbits);
-        cfg.input.psrfits_rescale_clip =
-            in->get("psrfits_rescale_clip", cfg.input.psrfits_rescale_clip);
         cfg.input.dada_key =
             in->get<std::string>("dada_key", cfg.input.dada_key);
         if (!cfg.input.dada_key.empty()) {
@@ -628,9 +623,6 @@ std::string PipelineConfig::to_toml_string() const {
     input_table.insert("dada_key", input.dada_key);
     input_table.insert("fswap", input.fswap);
     input_table.insert("beam", integer(input.beam));
-    input_table.insert("psrfits_nbits", integer(input.psrfits_nbits));
-    input_table.insert("psrfits_rescale_clip",
-                       static_cast<double>(input.psrfits_rescale_clip));
     toml::table dedisp_table;
     dedisp_table.insert("dm_min", dedisp.dm_min);
     dedisp_table.insert("dm_max", dedisp.dm_max);
@@ -775,9 +767,6 @@ std::vector<std::string> intensity_settings_in_use(const PipelineConfig& cfg) {
     check(!cfg.input.dada_key.empty(), "dada_key");
     check(cfg.input.fswap != def.input.fswap, "fswap");
     check(cfg.input.beam != def.input.beam, "input beam");
-    check(cfg.input.psrfits_nbits != def.input.psrfits_nbits, "psrfits_nbits");
-    check(cfg.input.psrfits_rescale_clip != def.input.psrfits_rescale_clip,
-          "psrfits_rescale_clip");
     check(cfg.dedisp.dm_tol != def.dedisp.dm_tol, "dm_tol");
     check(cfg.dedisp.dm_pulse_width != def.dedisp.dm_pulse_width,
           "dm_pulse_width");
@@ -877,14 +866,6 @@ void validate_shared(const PipelineConfig& cfg) {
     loss(dedisp.subband_max_snr_loss, "subband_max_snr_loss");
     if (dedisp.coherent_dm && !is_finite(*dedisp.coherent_dm)) {
         throw std::invalid_argument("coherent_dm must be finite or auto");
-    }
-    if (input.psrfits_nbits != 8 && input.psrfits_nbits != 32) {
-        throw std::invalid_argument("psrfits_nbits must be 8 or 32");
-    }
-    if (!is_finite(input.psrfits_rescale_clip) ||
-        input.psrfits_rescale_clip < 0.0F) {
-        throw std::invalid_argument(
-            "psrfits_rescale_clip must be a finite number >= 0");
     }
     for (const auto& file : input.files) {
         if (file.empty()) {

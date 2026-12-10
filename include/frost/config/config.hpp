@@ -33,17 +33,7 @@ struct InputConfig {
     bool fswap = false;
     // 0-based beam/IF index for a multi-beam HDF5 filterbank. Ignored
     // by sigproc and PSRDADA. 0 reads the first beam.
-    SizeType beam = 0;
-    // Search-mode PSRFITS is decoded to calibrated Stokes I (DAT_SCL,
-    // DAT_OFFS, ZERO_OFF and DAT_WTS applied). 8 requantises it to 8 bits
-    // with psrio's digifil (rolling per-channel rescale every 10 s) so the
-    // default RFI path runs on a GPU; 32 searches the float32 values.
-    SizeType psrfits_nbits = 8;
-    // Robust rescale for the 8-bit requantisation: values more than this
-    // many standard deviations from a channel's mean are left out of its
-    // next statistics. 0 (default, as dspsr) uses the plain mean and
-    // variance.
-    float psrfits_rescale_clip                = 0.0F;
+    SizeType beam                             = 0;
     bool operator==(const InputConfig&) const = default;
 };
 

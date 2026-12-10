@@ -287,13 +287,6 @@ int main(int argc, char** argv) {
                        "PSRFITS (.sf/.fits) or one Breakthrough Listen HDF5 "
                        "(.h5/.hdf5) filterbank")
             ->expected(1, -1);
-    app.add_option("--psrfits-nbits", cfg.input.psrfits_nbits,
-                   "Bits searched from PSRFITS: 8 requantises the calibrated "
-                   "Stokes I (default), 32 keeps float32")
-        ->check(CLI::IsMember({8, 32}));
-    app.add_option("--psrfits-rescale-clip", cfg.input.psrfits_rescale_clip,
-                   "Sigma clip of the 8-bit PSRFITS rescale statistics; 0 "
-                   "uses the plain mean and variance (default)");
     app.add_option("--input-beam", cfg.input.beam,
                    "0-based beam index in a multi-beam HDF5 filterbank "
                    "(default 0). Ignored for sigproc and PSRDADA");

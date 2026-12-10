@@ -108,6 +108,65 @@ RfiDeviceOutput DeviceRfi::Impl::execute(std::span<const uint8_t> host,
                                              static_cast<std::size_t>(i_row),
                                          cudaMemcpyHostToDevice, q));
     }
+    return execute_loaded(q, i_ns, i_block, i_nch, i_row);
+}
+
+dmt::DeviceSpan<float> DeviceRfi::Impl::input_float_buffer(SizeType block) {
+    if (m_layout.dtype != DataType::kFloat32) {
+        throw std::logic_error(
+            "DeviceRfi::input_float_buffer requires a float32 BlockLayout");
+    }
+    if (block == 0 || block > m_layout.max_nsamps) {
+        throw std::invalid_argument(
+            "DeviceRfi::input_float_buffer block out of range");
+    }
+    FROST_CUDA_CHECK(cudaSetDevice(m_device_id));
+    const auto bytes =
+        static_cast<std::size_t>(block) * static_cast<std::size_t>(m_row_bytes);
+    fit(m_bytes, bytes);
+    return {reinterpret_cast<float*>(raw(m_bytes)),
+            block * m_layout.nchans,
+            {gpu_backend(), m_device_id}};
+}
+
+RfiDeviceOutput DeviceRfi::Impl::execute_device(SizeType nsamps,
+                                                SizeType block,
+                                                dmt::Stream stream) {
+    if (m_layout.dtype != DataType::kFloat32) {
+        throw std::logic_error(
+            "DeviceRfi::execute_device requires a float32 BlockLayout");
+    }
+    if (nsamps > m_layout.max_nsamps) {
+        throw std::invalid_argument(
+            "device RFI block exceeds the layout's max_nsamps");
+    }
+    if (block < nsamps || block == 0) {
+        throw std::invalid_argument(
+            "device RFI block must cover the real samples");
+    }
+    FROST_CUDA_CHECK(cudaSetDevice(m_device_id));
+    const auto q      = queue_of(stream);
+    const int i_ns    = as_int(nsamps, "nsamps");
+    const int i_block = as_int(block, "block");
+    const int i_nch   = as_int(m_layout.nchans, "nchans");
+    const int i_row   = as_int(m_row_bytes, "row bytes");
+    const auto bytes =
+        static_cast<std::size_t>(i_block) * static_cast<std::size_t>(i_row);
+    if (m_bytes.size() < bytes) {
+        throw std::logic_error(
+            "DeviceRfi::execute_device called before input_float_buffer()");
+    }
+    if (i_ns < i_block) {
+        const auto used =
+            static_cast<std::size_t>(i_ns) * static_cast<std::size_t>(i_row);
+        FROST_CUDA_CHECK(
+            cudaMemsetAsync(raw(m_bytes) + used, 0, bytes - used, q));
+    }
+    return execute_loaded(q, i_ns, i_block, i_nch, i_row);
+}
+
+RfiDeviceOutput DeviceRfi::Impl::execute_loaded(
+    cudaStream_t q, int i_ns, int i_block, int i_nch, int i_row) {
     // No block is held until this one has been validated.
     m_have_block    = false;
     m_cleaned       = false;
@@ -115,12 +174,12 @@ RfiDeviceOutput DeviceRfi::Impl::execute(std::span<const uint8_t> host,
     dispatch_dtype(m_layout.dtype, [&]<DataType D>() {
         validate_samples<D>(q, i_ns, i_nch, i_row);
     });
-    m_block      = block;
-    m_nsamps     = nsamps;
+    m_block      = static_cast<SizeType>(i_block);
+    m_nsamps     = static_cast<SizeType>(i_ns);
     m_have_block = true;
 
     prepare::rfi::RfiReport report;
-    report.nsamps       = nsamps;
+    report.nsamps       = m_nsamps;
     report.chans_zapped = count_zeros(m_static);
     report.chans_masked = report.chans_zapped;
     if (i_ns < std::max(kMinWindow, kMinBlockSamps)) {
@@ -140,7 +199,7 @@ RfiDeviceOutput DeviceRfi::Impl::execute(std::span<const uint8_t> host,
     dispatch_dtype(m_layout.dtype, [&]<DataType D>() {
         clean<D>(q, i_ns, i_block, i_nch, i_row, report);
     });
-    m_calibration_windows = std::max<SizeType>(nsamps / m_window_len, 1);
+    m_calibration_windows = std::max<SizeType>(m_nsamps / m_window_len, 1);
     ++m_block_index;
     return {m_mask_host, report};
 }
@@ -353,6 +412,15 @@ RfiDeviceOutput DeviceRfi::execute(std::span<const uint8_t> host,
                                    SizeType block,
                                    dmt::Stream stream) {
     return m_impl->execute(host, stride, nsamps, block, stream);
+}
+
+dmt::DeviceSpan<float> DeviceRfi::input_float_buffer(SizeType block) {
+    return m_impl->input_float_buffer(block);
+}
+
+RfiDeviceOutput
+DeviceRfi::execute_device(SizeType nsamps, SizeType block, dmt::Stream stream) {
+    return m_impl->execute_device(nsamps, block, stream);
 }
 
 dmt::DeviceSpan<const float> DeviceRfi::normalize_to_fdmt(SizeType nchans,

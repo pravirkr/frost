@@ -12,10 +12,9 @@ namespace frost::pipeline {
  * order, one Breakthrough Listen HDF5 filterbank (by name or bytes), or one
  * or more contiguous search-mode PSRFITS files (`.sf`, `.fits`, `.sfits`),
  * or one or more contiguous sigproc filterbanks; psrio rejects gaps and
- * header mismatches. PSRFITS is calibrated Stokes I, requantised to 8 bits
- * unless `input.psrfits_nbits` is 32. A PSRDADA key opens that ring.
- * `input.fswap` reverses channels on each block. `input.beam` selects the
- * HDF5 beam axis (0-based) and is ignored otherwise.
+ * header mismatches. PSRFITS is decoded to calibrated float32 Stokes I. A
+ * PSRDADA key opens that ring. `input.fswap` reverses channels on each block.
+ * `input.beam` selects the HDF5 beam axis (0-based) and is ignored otherwise.
  */
 psrio::BlockSource open_input(const config::InputConfig& input);
 
