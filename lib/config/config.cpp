@@ -14,6 +14,7 @@
 
 #include <dmt/common/backend.hpp>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <toml++/toml.h>
 
 #include <frost/common/numeric.hpp>
@@ -408,12 +409,12 @@ PipelineConfig parse_config(const toml::table& tbl) {
     PipelineConfig cfg;
     const Section root(tbl, "",
                        {"input", "rfi", "dedisp", "search", "output",
-                        "nsamps_gulp", "baseline_length", "verbosity",
-                        "async_io", "profile", "memory_limit_mib"});
+                        "baseband", "nsamps_gulp", "baseline_length",
+                        "verbosity", "async_io", "profile",
+                        "memory_limit_mib"});
 
     if (const auto in = root.table(
-            "input", {"files", "sigproc_file", "dada_key", "fswap", "beam",
-                      "psrfits_nbits", "psrfits_rescale_clip"})) {
+            "input", {"files", "sigproc_file", "dada_key", "fswap", "beam"})) {
         const auto* files = in->array("files");
         const auto single = in->str("sigproc_file"); // 0.1 name, one file
         if (files != nullptr && single) {
@@ -436,10 +437,6 @@ PipelineConfig parse_config(const toml::table& tbl) {
                 cfg.input.files.push_back(*single);
             }
         }
-        cfg.input.psrfits_nbits =
-            in->size("psrfits_nbits", cfg.input.psrfits_nbits);
-        cfg.input.psrfits_rescale_clip =
-            in->get("psrfits_rescale_clip", cfg.input.psrfits_rescale_clip);
         cfg.input.dada_key =
             in->get<std::string>("dada_key", cfg.input.dada_key);
         if (!cfg.input.dada_key.empty()) {
@@ -556,6 +553,27 @@ PipelineConfig parse_config(const toml::table& tbl) {
             o->get("per_gulp_files", cfg.output.per_gulp_files);
         cfg.output.provenance = o->get("provenance", cfg.output.provenance);
     }
+    if (const auto b =
+            root.table("baseband", {"sideband", "freq_range", "tsamp"})) {
+        if (const auto side = b->str("sideband")) {
+            cfg.baseband.sideband = sideband_from_string(*side);
+        }
+        if (const auto* range = b->array("freq_range")) {
+            const auto lo = range->size() == 2 ? range->get(0) : nullptr;
+            const auto hi = range->size() == 2 ? range->get(1) : nullptr;
+            const auto lo_v =
+                lo != nullptr ? lo->value<double>() : std::optional<double>{};
+            const auto hi_v =
+                hi != nullptr ? hi->value<double>() : std::optional<double>{};
+            if (!lo_v || !hi_v) {
+                throw std::invalid_argument(
+                    "[baseband].freq_range must be [lo, hi] in MHz");
+            }
+            cfg.baseband.freq_range =
+                prepare::rfi::FrequencyRange{*lo_v, *hi_v};
+        }
+        cfg.baseband.tsamp = b->get("tsamp", cfg.baseband.tsamp);
+    }
     cfg.memory_limit_mib = root.size("memory_limit_mib", cfg.memory_limit_mib);
     cfg.nsamps_gulp      = root.size("nsamps_gulp", cfg.nsamps_gulp);
     cfg.baseline_length  = root.get("baseline_length", cfg.baseline_length);
@@ -605,9 +623,6 @@ std::string PipelineConfig::to_toml_string() const {
     input_table.insert("dada_key", input.dada_key);
     input_table.insert("fswap", input.fswap);
     input_table.insert("beam", integer(input.beam));
-    input_table.insert("psrfits_nbits", integer(input.psrfits_nbits));
-    input_table.insert("psrfits_rescale_clip",
-                       static_cast<double>(input.psrfits_rescale_clip));
     toml::table dedisp_table;
     dedisp_table.insert("dm_min", dedisp.dm_min);
     dedisp_table.insert("dm_max", dedisp.dm_max);
@@ -721,12 +736,111 @@ std::string PipelineConfig::to_toml_string() const {
     root_table.insert("dedisp", std::move(dedisp_table));
     root_table.insert("search", std::move(search_table));
     root_table.insert("output", std::move(output_table));
+    // Unset optional baseband settings are left out: an absent key reads
+    // back as unset.
+    toml::table baseband_table;
+    if (baseband.sideband != Sideband::kUnset)
+        baseband_table.insert("sideband", to_string(baseband.sideband));
+    if (baseband.freq_range)
+        baseband_table.insert(
+            "freq_range",
+            toml::array{baseband.freq_range->lo, baseband.freq_range->hi});
+    baseband_table.insert("tsamp", baseband.tsamp);
+    root_table.insert("baseband", std::move(baseband_table));
     std::ostringstream out;
     out << root_table;
     return out.str();
 }
 
+namespace {
+// The checks shared by both modes (struct defaults always pass them).
+void validate_shared(const PipelineConfig& cfg);
+
+// Intensity-only settings that differ from their defaults, by config name.
+std::vector<std::string> intensity_settings_in_use(const PipelineConfig& cfg) {
+    const PipelineConfig def;
+    std::vector<std::string> used;
+    const auto check = [&](bool differs, const char* name) {
+        if (differs)
+            used.emplace_back(name);
+    };
+    check(!cfg.input.dada_key.empty(), "dada_key");
+    check(cfg.input.fswap != def.input.fswap, "fswap");
+    check(cfg.input.beam != def.input.beam, "input beam");
+    check(cfg.dedisp.dm_tol != def.dedisp.dm_tol, "dm_tol");
+    check(cfg.dedisp.dm_pulse_width != def.dedisp.dm_pulse_width,
+          "dm_pulse_width");
+    check(cfg.dedisp.dm_max_snr_loss != def.dedisp.dm_max_snr_loss,
+          "dm_max_snr_loss");
+    check(cfg.dedisp.coherent_dm != def.dedisp.coherent_dm, "coherent_dm");
+    check(cfg.dedisp.subband_max_snr_loss != def.dedisp.subband_max_snr_loss,
+          "subband_max_snr_loss");
+    check(cfg.dedisp.dm_dtype != def.dedisp.dm_dtype, "dm_nbits");
+    check(cfg.search.use_trapezoid != def.search.use_trapezoid, "trapezoid");
+    check(cfg.search.subband_levels != def.search.subband_levels,
+          "subband_levels");
+    check(cfg.search.subband_dedup != def.search.subband_dedup,
+          "subband_dedup");
+    check(cfg.search.waterfall_nbits != def.search.waterfall_nbits,
+          "waterfall_nbits");
+    check(cfg.output.per_gulp_files != def.output.per_gulp_files,
+          "per_gulp_files");
+    check(cfg.nsamps_gulp != def.nsamps_gulp, "nsamps_gulp");
+    check(!cfg.rfi.zap_chans.empty(), "zap_chans (use zap_freqs)");
+    return used;
+}
+} // namespace
+
 void PipelineConfig::validate() const {
+    validate_shared(*this);
+    if (baseband != BasebandConfig{}) {
+        throw std::invalid_argument(
+            "[baseband] settings apply only to `frost baseband`");
+    }
+}
+
+void PipelineConfig::validate_baseband() const {
+    validate_shared(*this);
+    if (const auto used = intensity_settings_in_use(*this); !used.empty()) {
+        throw std::invalid_argument(fmt::format(
+            "frost baseband does not use {}; remove {} from the config",
+            fmt::join(used, ", "), used.size() == 1 ? "it" : "them"));
+    }
+    if (input.files.empty()) {
+        throw std::invalid_argument("frost baseband needs input files");
+    }
+    if (baseband.sideband == Sideband::kUnset) {
+        throw std::invalid_argument(
+            "frost baseband needs the sideband (upper or lower): GUPPI "
+            "headers do not record it, and the wrong one searches noise");
+    }
+    if (!is_positive_finite(baseband.tsamp)) {
+        throw std::invalid_argument(
+            "frost baseband needs tsamp, the target time resolution in "
+            "microseconds (a finite number > 0)");
+    }
+    if (baseband.freq_range) {
+        const auto [lo, hi] = *baseband.freq_range;
+        if (!is_finite(lo) || !is_finite(hi) || lo < 0.0 || !(hi > lo)) {
+            throw std::invalid_argument(
+                "baseband freq_range must be finite with 0 <= lo < hi MHz");
+        }
+    }
+}
+
+namespace {
+void validate_shared(const PipelineConfig& cfg) {
+    const auto& dedisp          = cfg.dedisp;
+    const auto& input           = cfg.input;
+    const auto& search          = cfg.search;
+    const auto& rfi             = cfg.rfi;
+    const auto memory_limit_mib = cfg.memory_limit_mib;
+    const auto nsamps_gulp      = cfg.nsamps_gulp;
+    const auto baseline_length  = cfg.baseline_length;
+    constexpr auto kMaxBoxcar   = PipelineConfig::kMaxBoxcar;
+    constexpr auto kMaxGulp     = PipelineConfig::kMaxGulp;
+    constexpr auto kMaxKeepBrightestPerDm =
+        PipelineConfig::kMaxKeepBrightestPerDm;
     const auto positive = [](const float& v, const char* name) {
         if (!is_positive_finite(v)) {
             throw std::invalid_argument(std::string(name) +
@@ -752,14 +866,6 @@ void PipelineConfig::validate() const {
     loss(dedisp.subband_max_snr_loss, "subband_max_snr_loss");
     if (dedisp.coherent_dm && !is_finite(*dedisp.coherent_dm)) {
         throw std::invalid_argument("coherent_dm must be finite or auto");
-    }
-    if (input.psrfits_nbits != 8 && input.psrfits_nbits != 32) {
-        throw std::invalid_argument("psrfits_nbits must be 8 or 32");
-    }
-    if (!is_finite(input.psrfits_rescale_clip) ||
-        input.psrfits_rescale_clip < 0.0F) {
-        throw std::invalid_argument(
-            "psrfits_rescale_clip must be a finite number >= 0");
     }
     for (const auto& file : input.files) {
         if (file.empty()) {
@@ -833,6 +939,28 @@ void PipelineConfig::validate() const {
     positive(baseline_length, "baseline_length");
     rfi.validate();
 }
+} // namespace
+
+Sideband sideband_from_string(std::string_view s) {
+    if (s == "upper")
+        return Sideband::kUpper;
+    if (s == "lower")
+        return Sideband::kLower;
+    throw std::invalid_argument("sideband must be 'upper' or 'lower', not '" +
+                                std::string(s) + "'");
+}
+
+std::string to_string(Sideband sideband) {
+    switch (sideband) {
+    case Sideband::kUpper:
+        return "upper";
+    case Sideband::kLower:
+        return "lower";
+    case Sideband::kUnset:
+        break;
+    }
+    throw std::invalid_argument("sideband is not set");
+}
 
 dmt::PeakFindingMode peak_mode_from_string(std::string_view s) {
     if (s == "per_width")
@@ -858,6 +986,8 @@ std::string to_string(dmt::OverflowPolicy policy) {
         return "drop_new";
     case dmt::OverflowPolicy::kKeepBrightest:
         return "keep_brightest";
+    case dmt::OverflowPolicy::kKeepBrightestByWidth:
+        break;
     }
     throw std::invalid_argument("Invalid overflow_policy");
 }

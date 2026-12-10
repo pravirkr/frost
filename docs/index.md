@@ -125,12 +125,14 @@ getting_started/quickstart
 :caption: User guide
 
 user_guide/index
+user_guide/usage
 user_guide/inputs
 user_guide/configuration
 user_guide/rfi
 user_guide/search
 user_guide/candidates
 user_guide/gpu
+user_guide/baseband
 user_guide/resources
 user_guide/quirks
 ```

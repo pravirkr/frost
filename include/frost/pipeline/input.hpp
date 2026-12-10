@@ -1,5 +1,6 @@
 #pragma once
 
+#include <psrio/baseband.hpp>
 #include <psrio/block_source.hpp>
 
 #include <frost/config/config.hpp>
@@ -11,11 +12,23 @@ namespace frost::pipeline {
  * order, one Breakthrough Listen HDF5 filterbank (by name or bytes), or one
  * or more contiguous search-mode PSRFITS files (`.sf`, `.fits`, `.sfits`),
  * or one or more contiguous sigproc filterbanks; psrio rejects gaps and
- * header mismatches. PSRFITS is calibrated Stokes I, requantised to 8 bits
- * unless `input.psrfits_nbits` is 32. A PSRDADA key opens that ring.
- * `input.fswap` reverses channels on each block. `input.beam` selects the
- * HDF5 beam axis (0-based) and is ignored otherwise.
+ * header mismatches. PSRFITS is decoded to calibrated float32 Stokes I. A
+ * PSRDADA key opens that ring. `input.fswap` reverses channels on each block.
+ * `input.beam` selects the HDF5 beam axis (0-based) and is ignored otherwise.
  */
 psrio::BlockSource open_input(const config::InputConfig& input);
+
+/**
+ * Opens one baseband stream for `frost baseband` from `input.files`: GUPPI
+ * RAW files of one scan, every bank's files in one list in any order. psrio
+ * groups them into banks by OBSFREQ, orders each bank by PKTIDX, joins
+ * frequency-contiguous banks and trims them to their common time span.
+ * `baseband.freq_range` keeps only the subbands whose centre lies in it,
+ * skipping the rest on disk. The stream must be complex dual-polarisation
+ * voltages from one antenna, at 2, 4 or 8 bits.
+ */
+psrio::BasebandSource
+open_baseband_input(const config::InputConfig& input,
+                    const config::BasebandConfig& baseband);
 
 } // namespace frost::pipeline

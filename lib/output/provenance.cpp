@@ -10,6 +10,8 @@
 #include <system_error>
 #include <utility>
 
+#include <dmt/common/plans.hpp>
+#include <psrio/baseband.hpp>
 #include <toml++/toml.h>
 #include <unistd.h>
 
@@ -23,11 +25,70 @@
 #include "frost_build_info.hpp"
 
 namespace frost::output {
+namespace {
+toml::table intensity_input(const config::PipelineConfig& cfg,
+                            const psrio::BlockSource& source) {
+    const auto axis = pipeline::data_frequency_axis(source);
+    return toml::table{
+        {"nchans", static_cast<int64_t>(source.nchans())},
+        {"sample_bits", bits_of(to_data_type(source.sample_type()))},
+        {"tsamp_seconds", source.tsamp()},
+        {"channel0_mhz", axis.f0},
+        {"channel_step_mhz", axis.df},
+        {"start_mjd", source.tstart()},
+        {"utc_start_unix", static_cast<int64_t>(source.utc_start())},
+        {"refdm", source.refdm().value_or(0.0)},
+        {"coherent_dm", pipeline::resolve_coherent_dm(cfg.dedisp, source)},
+        {"channel_order", "original reader order after fswap"},
+        {
+            "sample_reference",
+            "absolute trailing-window endpoint; "
+            "arrival at searched band bottom edge",
+        },
+    };
+}
+
+toml::table baseband_input(const config::PipelineConfig& cfg,
+                           const psrio::BasebandSource& source,
+                           const dmt::plans::CohFDMTPlan& plan) {
+    toml::array groups;
+    for (const auto n : plan.get_subband_groups())
+        groups.push_back(static_cast<int64_t>(n));
+    return toml::table{
+        {"mode", "baseband"},
+        {"nsub", static_cast<int64_t>(plan.get_nsub())},
+        {"subband_groups", std::move(groups)},
+        {"sample_bits", source.nbit()},
+        {"tbin_seconds", plan.get_tbin()},
+        {"subband_mhz", static_cast<double>(plan.get_bw_sub())},
+        {"f_min_mhz", static_cast<double>(plan.get_f_min())},
+        {"f_max_mhz", static_cast<double>(plan.get_f_max())},
+        {"sideband", config::to_string(cfg.baseband.sideband)},
+        {"start_mjd", source.tstart()},
+        {"utc_start_unix", static_cast<int64_t>(source.utc_start())},
+        {"n_p", static_cast<int64_t>(plan.get_n_p())},
+        {"nchans", static_cast<int64_t>(plan.get_nchans())},
+        {"tsamp_seconds", static_cast<double>(plan.get_tsamp())},
+        {"ndm_coh", static_cast<int64_t>(plan.get_ndm_coh())},
+        {"ndm_fine", static_cast<int64_t>(plan.get_ndm_fine())},
+        {"block_nsamps", static_cast<int64_t>(plan.get_block_nsamps())},
+        {"stride_nsamps", static_cast<int64_t>(plan.get_stride_nsamps())},
+        {"output_time_offset_seconds", plan.get_output_time_offset()},
+        {
+            "sample_reference",
+            "absolute trailing-window endpoint in output samples; time is "
+            "output_time_offset_seconds + sample * tsamp_seconds, arrival "
+            "at the band bottom edge",
+        },
+    };
+}
+} // namespace
+
 class RunProvenancePlan::Impl {
 public:
     Impl(std::filesystem::path path,
          const config::PipelineConfig& cfg,
-         const psrio::BlockSource& source,
+         toml::table input,
          std::span<const std::string> argv,
          const pipeline::MemoryCheck* memory)
         : m_path(std::move(path)) {
@@ -93,27 +154,7 @@ public:
                                      {"native_arch", detail::kNativeArch},
                                      {"cpu_arch", detail::kCpuArch},
                                  });
-        const auto axis = pipeline::data_frequency_axis(source);
-        m_record.insert(
-            "input",
-            toml::table{
-                {"nchans", static_cast<int64_t>(source.nchans())},
-                {"sample_bits", bits_of(to_data_type(source.sample_type()))},
-                {"tsamp_seconds", source.tsamp()},
-                {"channel0_mhz", axis.f0},
-                {"channel_step_mhz", axis.df},
-                {"start_mjd", source.tstart()},
-                {"utc_start_unix", static_cast<int64_t>(source.utc_start())},
-                {"refdm", source.refdm().value_or(0.0)},
-                {"coherent_dm",
-                 pipeline::resolve_coherent_dm(cfg.dedisp, source)},
-                {"channel_order", "original reader order after fswap"},
-                {
-                    "sample_reference",
-                    "absolute trailing-window endpoint; "
-                    "arrival at searched band bottom edge",
-                },
-            });
+        m_record.insert("input", std::move(input));
     }
     void execute(std::string_view status,
                  const pipeline::RunProfile& p,
@@ -203,8 +244,18 @@ RunProvenancePlan::RunProvenancePlan(std::filesystem::path path,
                                      const psrio::BlockSource& source,
                                      std::span<const std::string> argv,
                                      const pipeline::MemoryCheck* memory)
-    : m_impl(
-          std::make_unique<Impl>(std::move(path), cfg, source, argv, memory)) {}
+    : m_impl(std::make_unique<Impl>(
+          std::move(path), cfg, intensity_input(cfg, source), argv, memory)) {}
+RunProvenancePlan::RunProvenancePlan(std::filesystem::path path,
+                                     const config::PipelineConfig& cfg,
+                                     const psrio::BasebandSource& source,
+                                     const dmt::plans::CohFDMTPlan& plan,
+                                     std::span<const std::string> argv)
+    : m_impl(std::make_unique<Impl>(std::move(path),
+                                    cfg,
+                                    baseband_input(cfg, source, plan),
+                                    argv,
+                                    nullptr)) {}
 RunProvenancePlan::~RunProvenancePlan()                            = default;
 RunProvenancePlan::RunProvenancePlan(RunProvenancePlan&&) noexcept = default;
 RunProvenancePlan&

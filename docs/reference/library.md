@@ -8,7 +8,7 @@ document each class. There are no Python bindings, and none are planned.
 
 ```{note}
 Before 1.0, any minor release may change the library's API and ABI.
-`find_package(frost 0.1)` accepts only 0.1.x releases.
+`find_package(frost 0.2)` accepts only 0.2.x releases.
 ```
 
 ## Fetching frost with CPM
@@ -21,7 +21,7 @@ tag:
 CPMAddPackage(
   NAME frost
   GIT_REPOSITORY https://github.com/pravirkr/frost.git
-  GIT_TAG v0.1.0
+  GIT_TAG v0.2.0
 )
 target_link_libraries(my_app PRIVATE frost::frost)
 ```
@@ -49,7 +49,7 @@ CLI links it.
 Then, in your project:
 
 ```cmake
-find_package(frost 0.1 CONFIG REQUIRED)
+find_package(frost 0.2 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE frost::frost)
 ```
 

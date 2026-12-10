@@ -201,6 +201,36 @@ void flag_channels_from_moments(const RfiConfig& cfg,
                               ? static_cast<float>(std::sqrt(acc / weight))
                               : 0.0F;
         }
+        // Mask out-of-band receiver rolloff / near-dead channels before IQRM
+        // so a wide stopband (>50% of the band, e.g. UBB search1) cannot
+        // collapse IQRM's lagged-difference IQR and falsely flag the passband
+        // edge. Comparing against the 90th percentile of unmasked channels
+        // ignores the top 10% (high-RMS RFI); it lands inside the passband
+        // while at least ~10% of those channels are passband (below that the
+        // cut only loosens). Channels with zero RMS are masked here too.
+        constexpr double kStopbandRmsFraction = 0.05;
+        std::vector<double> clean_std;
+        clean_std.reserve(n);
+        for (SizeType c = 0; c < n; ++c) {
+            if (ignore[c] == 0 && dynamic[c] == 0 && std_data[c] > 0.0F) {
+                clean_std.push_back(static_cast<double>(std_data[c]));
+            }
+        }
+        if (clean_std.size() >= 8) {
+            std::sort(clean_std.begin(), clean_std.end());
+            const double ref = kernels::quantile_sorted(clean_std, 0.90);
+            const double cut = kStopbandRmsFraction * ref;
+            if (cut > 0.0) {
+                for (SizeType c = 0; c < n; ++c) {
+                    if (ignore[c] == 0 && dynamic[c] == 0 &&
+                        static_cast<double>(std_data[c]) < cut) {
+                        dynamic[c] = 1;
+                        ignore[c]  = 1;
+                        ++report.chans_iqrm;
+                    }
+                }
+            }
+        }
         const SizeType radius = cfg.iqrm.radius > 0
                                     ? cfg.iqrm.radius
                                     : std::max<SizeType>(n / 10, 1);

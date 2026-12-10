@@ -33,17 +33,7 @@ struct InputConfig {
     bool fswap = false;
     // 0-based beam/IF index for a multi-beam HDF5 filterbank. Ignored
     // by sigproc and PSRDADA. 0 reads the first beam.
-    SizeType beam = 0;
-    // Search-mode PSRFITS is decoded to calibrated Stokes I (DAT_SCL,
-    // DAT_OFFS, ZERO_OFF and DAT_WTS applied). 8 requantises it to 8 bits
-    // with psrio's digifil (rolling per-channel rescale every 10 s) so the
-    // default RFI path runs on a GPU; 32 searches the float32 values.
-    SizeType psrfits_nbits = 8;
-    // Robust rescale for the 8-bit requantisation: values more than this
-    // many standard deviations from a channel's mean are left out of its
-    // next statistics. 0 (default, as dspsr) uses the plain mean and
-    // variance.
-    float psrfits_rescale_clip                = 0.0F;
+    SizeType beam                             = 0;
     bool operator==(const InputConfig&) const = default;
 };
 
@@ -102,7 +92,8 @@ struct SearchConfig {
     // <= 1024); kDropNew the first ones (unspecified which).
     dmt::OverflowPolicy overflow_policy = dmt::OverflowPolicy::kKeepBrightest;
     // Retained members of unfinished clusters, not just their winners.
-    // 0 uses max_candidates. Exceeding the carry bound fails explicitly.
+    // 0 uses max_candidates, capped at 1048576. Exceeding the carry bound
+    // fails explicitly.
     SizeType max_pending_candidates = 0;
     float detect_thresh             = 6.0F;
     SizeType cand_sep_time          = 3;
@@ -144,6 +135,33 @@ struct SearchConfig {
     bool operator==(const SearchConfig&) const = default;
 };
 
+// Spectral sense within each recorded baseband subband. Headers do not
+// record it (GBT Breakthrough Listen GUPPI is lower sideband), so a
+// baseband search must be told; kUnset is refused there.
+enum class Sideband : uint8_t { kUnset, kUpper, kLower };
+
+// `frost baseband`'s --boxcar-max when neither the command line nor the
+// configuration file sets search.boxcar_max (docs/decisions.md). The
+// subcommand also turns on the moments and IQRM channel strategies unless
+// the configuration file sets them.
+inline constexpr SizeType kBasebandBoxcarMax = 128;
+
+// Settings read only by `frost baseband` (coherent search of raw voltages
+// with dmt's CohFDMTBoxcar). In an intensity run they keep their defaults.
+struct BasebandConfig {
+    // Required: upper or lower sideband.
+    Sideband sideband = Sideband::kUnset;
+    // Keep only the subbands whose centre frequency lies in [lo, hi] MHz
+    // (empty keeps every subband). Empty receiver roll-off subbands cost
+    // read, memory and search time for nothing.
+    std::optional<prepare::rfi::FrequencyRange> freq_range;
+    // Required: target time resolution of the search in microseconds. dmt
+    // rounds it to n_p subband samples (n_p 2,3,5,7-smooth); the plan's
+    // channel count is n_p per subband.
+    float tsamp                                  = 0.0F;
+    bool operator==(const BasebandConfig&) const = default;
+};
+
 struct OutputConfig {
     std::string output_dir = ".";
     // 1-based beam number for output naming; 0 takes it from the input.
@@ -161,6 +179,7 @@ struct PipelineConfig {
     DedispConfig dedisp;
     SearchConfig search;
     OutputConfig output;
+    BasebandConfig baseband;
     // MiB, applied to host RAM on CPU or device memory on GPU; 0 is automatic.
     SizeType memory_limit_mib = 0;
     SizeType nsamps_gulp      = 262144;
@@ -192,6 +211,15 @@ struct PipelineConfig {
      * rejected earlier, in `from_toml`. */
     void validate() const;
 
+    /** The checks of `validate()` for `frost baseband`: the [baseband]
+     * settings must be complete and valid, and every intensity-only
+     * setting (nsamps_gulp, sub-band search, 8-bit waterfall, trapezoids,
+     * PSRFITS/PSRDADA input, DM-grid tolerances, channel zaps, per-gulp
+     * files) must keep its default, so a config file cannot set one that
+     * the baseband search would silently ignore. `validate()` refuses a
+     * non-default [baseband] in turn. */
+    void validate_baseband() const;
+
     // Sanity ceilings that keep size arithmetic far from SizeType overflow.
     static constexpr SizeType kMaxBoxcar = 4096;
     static constexpr SizeType kMaxGulp   = SizeType{1} << 31;
@@ -203,6 +231,10 @@ struct PipelineConfig {
 /** Maps a `dm_nbits` value (8, 16 or 32; 32 means float) to the
  * DMT output `DataType`. */
 DataType dm_dtype_from_nbits(int nbits);
+
+/** Parse/format the baseband sideband ("upper", "lower"). */
+Sideband sideband_from_string(std::string_view s);
+std::string to_string(Sideband sideband);
 
 /** Parses a PSRDADA shared-memory key (`dada`, `0xdada`). */
 std::uint32_t parse_dada_key(std::string_view text);

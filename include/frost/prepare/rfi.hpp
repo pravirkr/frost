@@ -290,6 +290,11 @@ public:
      * value and should also be excluded from dedispersion. */
     std::span<const uint8_t> channel_mask() const;
 
+    /** Per time sample of the last block, 1 = flagged by a time strategy
+     * (broad-band, dropout or whole-band Kadane spectrum), 0 = kept. Empty
+     * before the first block and after a block too short for statistics. */
+    std::span<const uint8_t> time_flags() const;
+
     const RfiReport& report() const;
     const RfiConfig& config() const;
     [[nodiscard]] SizeType memory_usage() const noexcept;

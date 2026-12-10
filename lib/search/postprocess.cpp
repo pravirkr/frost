@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <exception>
 #include <limits>
@@ -30,15 +32,41 @@ namespace {
 constexpr const char* kPendingOverflow =
     "Pending candidate capacity exceeded; increase max_pending_candidates or "
     "reduce candidate production (for a bright periodic source, a longer "
-    "nsamps_gulp or cluster_mode seeded)";
+    "nsamps_gulp or cluster_mode seeded); max_pending_candidates = 0 means "
+    "max_candidates, at most 1048576";
 
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
+// The decimal a float trial DM stands for (411.1, not 411.100006...): the
+// shortest digits that read back as the same float, as a double. The
+// engine computes its trial DMs in double and stores them as float.
+double float_dm(float dm) {
+    std::array<char, 32> text{};
+    const auto [end, ec] =
+        std::to_chars(text.data(), text.data() + text.size(), dm);
+    double value = static_cast<double>(dm);
+    if (ec == std::errc{})
+        std::from_chars(text.data(), end, value);
+    return value;
+}
+// Default ceiling for carried-over pending candidates when
+// max_pending_candidates == 0. Sub-band searches raise max_candidates to
+// rows * max_cands_per_dm (millions) so dmt does not drop across planes,
+// whereas pending candidates only hold open boundary/dedup groups (measured
+// <= 258k on skewed-window UWL and < 1k on UBB). Explicit
+// max_pending_candidates values are honoured verbatim.
+constexpr SizeType kDefaultPendingCap = 1'048'576;
+// A sub-band plane (subband_level > 0) whose band has fewer active channels
+// than 1/kMinActiveDenominator is skipped: narrow zap-edge slivers emit
+// single-channel artefacts. The full band (level 0) is never skipped.
+constexpr SizeType kMinActiveDenominator = 4;
+
 SizeType pending_limit(const config::SearchConfig& cfg) {
-    return (cfg.max_pending_candidates != 0u) ? cfg.max_pending_candidates
-                                              : cfg.max_candidates;
+    return (cfg.max_pending_candidates != 0u)
+               ? cfg.max_pending_candidates
+               : std::min<SizeType>(cfg.max_candidates, kDefaultPendingCap);
 }
 SizeType combined_limit(const config::SearchConfig& cfg) {
     const auto pending = pending_limit(cfg);
@@ -49,7 +77,7 @@ SizeType combined_limit(const config::SearchConfig& cfg) {
     }
     const auto total = cfg.max_candidates + pending;
     if (total >
-        std::numeric_limits<SizeType>::max() / ((8 * sizeof(Giant)) + 512)) {
+        std::numeric_limits<SizeType>::max() / ((6 * sizeof(Giant)) + 192)) {
         throw std::invalid_argument("Candidate workspace byte count overflows");
     }
     return total;
@@ -85,10 +113,23 @@ public:
                                        SizeType samples_read,
                                        SizeType duration_samples,
                                        bool final,
-                                       SizeType candidate_frontier) {
+                                       SizeType candidate_frontier,
+                                       std::span<const uint8_t> channel_mask) {
         if (result.candidates.size() > m_cfg.max_candidates) {
             throw std::runtime_error(
                 "Post-processing input exceeds max_candidates");
+        }
+        if (!channel_mask.empty() && channel_mask.size() != m_layout.nchans) {
+            throw std::invalid_argument(
+                "Post-processing channel_mask length must match nchans");
+        }
+        std::vector<SizeType> active_prefix;
+        if (!channel_mask.empty()) {
+            active_prefix.resize(m_layout.nchans + 1, 0);
+            for (SizeType c = 0; c < m_layout.nchans; ++c) {
+                active_prefix[c + 1] =
+                    active_prefix[c] + (channel_mask[c] != 0 ? 1 : 0);
+            }
         }
         m_incoming.clear();
         m_ready.clear();
@@ -109,6 +150,14 @@ public:
                 throw std::invalid_argument(
                     "Invalid raw candidate beam, width or sample interval");
             }
+            if (!active_prefix.empty() && raw.subband_level > 0) {
+                const SizeType span = raw.chan_end - raw.chan_begin;
+                const SizeType active =
+                    active_prefix[raw.chan_end] - active_prefix[raw.chan_begin];
+                if (active * kMinActiveDenominator < span) {
+                    continue;
+                }
+            }
             Giant g;
             g.snr        = raw.snr;
             g.samp_idx   = raw.peak_sample;
@@ -117,15 +166,21 @@ public:
             g.filter_idx = raw.filter_idx;
             g.filter_width = raw.width;
             g.dm_idx       = raw.dm_idx;
-            g.dm           = raw.dm;
-            g.f_low        = raw.f_low_mhz;
-            g.f_high       = raw.f_high_mhz;
-            g.chan_begin   = m_layout.frequency_step < 0
-                                 ? m_layout.nchans - raw.chan_end
-                                 : raw.chan_begin;
-            g.chan_end     = m_layout.frequency_step < 0
-                                 ? m_layout.nchans - 1 - raw.chan_begin
-                                 : raw.chan_end - 1;
+            if (!m_layout.trial_dms.empty() &&
+                raw.dm_idx >= m_layout.trial_dms.size()) {
+                throw std::invalid_argument(
+                    "Raw candidate DM index outside the trial list");
+            }
+            g.dm = m_layout.trial_dms.empty() ? float_dm(raw.dm)
+                                              : m_layout.trial_dms[raw.dm_idx];
+            g.f_low      = raw.f_low_mhz;
+            g.f_high     = raw.f_high_mhz;
+            g.chan_begin = m_layout.frequency_step < 0
+                               ? m_layout.nchans - raw.chan_end
+                               : raw.chan_begin;
+            g.chan_end   = m_layout.frequency_step < 0
+                               ? m_layout.nchans - 1 - raw.chan_begin
+                               : raw.chan_end - 1;
             g.plane =
                 (static_cast<SizeType>(raw.subband_level) * m_layout.nchans) +
                 raw.subband_idx;
@@ -458,17 +513,24 @@ CandidatePostprocessPlan::execute(dmt::CandidateResultView result,
                                   SizeType samples_read,
                                   SizeType duration_samples,
                                   bool final,
-                                  SizeType candidate_frontier) {
+                                  SizeType candidate_frontier,
+                                  std::span<const uint8_t> channel_mask) {
     return m_impl->execute(result, samples_read, duration_samples, final,
-                           candidate_frontier);
+                           candidate_frontier, channel_mask);
 }
 SizeType CandidatePostprocessPlan::memory_usage() const noexcept {
     return m_impl->memory_usage();
 }
 SizeType
 CandidatePostprocessPlan::estimate_memory(const config::SearchConfig& cfg) {
-    // Persistent bounded vectors plus conservative cluster/merge/dedup and
-    // per-gulp writer scratch. No engine or candidate buffers are allocated.
-    return combined_limit(cfg) * ((8 * sizeof(Giant)) + 512);
+    // Persistent reserved vectors: incoming (max_candidates), work & ready
+    // (max_candidates + pending), pending/next_pending/held (3 * pending)
+    // = 3 * max_candidates + 5 * pending Giants, plus 1 * total Giants + 192 B
+    // per slot headroom for clustering CSR arrays, merge/dedup and writer
+    // scratch. No engine or candidate buffers are allocated.
+    const auto total   = combined_limit(cfg);
+    const auto pending = pending_limit(cfg);
+    return (((4 * cfg.max_candidates) + (6 * pending)) * sizeof(Giant)) +
+           (total * 192);
 }
 } // namespace frost::search

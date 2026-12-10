@@ -142,10 +142,13 @@ When a gulp produces more, the extra detections are dropped and frost warns
 once with the counts. `--overflow-policy` chooses which survive:
 
 - `keep_brightest` (default): each plane and DM trial keeps its
-  `--max-cands-per-dm` brightest detections, and the call keeps the
-  `--max-candidates` brightest of those. The result is deterministic.
-  The per-trial store is held in memory, so `--max-cands-per-dm` must be
-  at most 1024.
+  `--max-cands-per-dm` brightest detections using a soft-floor logarithmic
+  width split (`width^2 <= boxcar_max` vs `width^2 > boxcar_max`, reserving
+  half the per-trial slots for narrow detections and half for wide ones while
+  lending unused slots across bands so wide-boxcar red noise cannot evict
+  narrow bursts), and the call keeps the `--max-candidates` brightest of
+  those. The result is deterministic. The per-trial store is held in memory,
+  so `--max-cands-per-dm` must be at most 1024.
 - `drop_new`: the first ones found are kept. Which those are depends on
   the order the engine works in, so a bright burst can be dropped while
   RFI elsewhere in the gulp is kept.

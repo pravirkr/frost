@@ -4,8 +4,8 @@
 #include <vector>
 
 #include <fmt/format.h>
-#include <psrio/digifil.hpp>
 #include <psrio/formats/fbh5.hpp>
+#include <psrio/formats/guppi/reader.hpp>
 #include <psrio/formats/psrfits.hpp>
 #include <psrio/open.hpp>
 #ifdef FROST_ENABLE_PSRDADA
@@ -52,7 +52,51 @@ void warn_short_nstot(const std::vector<std::filesystem::path>& paths) {
     }
 }
 
+// What CohFDMT reads: complex, dual-polarisation voltages of one antenna in
+// integer codes.
+void require_coherent_searchable(const psrio::BasebandSource& source) {
+    if (source.nants() != 1 || source.npol() != 2 || source.ndim() != 2) {
+        throw std::invalid_argument(fmt::format(
+            "frost baseband: needs complex dual-polarisation voltages from "
+            "one antenna; this input has {} antenna(s), {} polarisation(s), "
+            "{} component(s)",
+            source.nants(), source.npol(), source.ndim()));
+    }
+    const int nbit = source.nbit();
+    if (nbit != 2 && nbit != 4 && nbit != 8) {
+        throw std::invalid_argument(fmt::format(
+            "frost baseband: needs 2, 4 or 8-bit samples; this input has {}",
+            nbit));
+    }
+    if (source.nchan() == 0 || !(source.tsamp() > 0.0) ||
+        source.foff() == 0.0) {
+        throw std::invalid_argument(
+            "frost baseband: input has no subbands, sampling time or "
+            "subband width");
+    }
+}
+
 } // namespace
+
+psrio::BasebandSource
+open_baseband_input(const config::InputConfig& input,
+                    const config::BasebandConfig& baseband) {
+    if (input.files.empty()) {
+        throw std::invalid_argument("frost baseband: pass input files");
+    }
+    std::vector<std::filesystem::path> paths(input.files.begin(),
+                                             input.files.end());
+    psrio::BasebandOpenOptions options;
+    if (baseband.freq_range) {
+        options.freq_range_mhz =
+            std::pair{baseband.freq_range->lo, baseband.freq_range->hi};
+    }
+    auto set = psrio::formats::guppi::GuppiSet::open(paths, options);
+    // A GuppiSet is a BasebandSource; move it as one rather than wrapping it.
+    psrio::BasebandSource source(static_cast<psrio::BasebandSource&&>(set));
+    require_coherent_searchable(source);
+    return source;
+}
 
 psrio::BlockSource open_input(const config::InputConfig& input) {
     const bool have_file = !input.files.empty();
@@ -94,24 +138,13 @@ psrio::BlockSource open_input(const config::InputConfig& input) {
 
     if (psrio::formats::psrfits::is_search_path(paths.front())) {
         warn_short_nstot(paths);
-        // Calibrated, weighted Stokes I (the reader's default decoding).
+        // Calibrated, weighted float32 Stokes I (the reader's default
+        // decoding). On CUDA/HIP, Pipeline streams raw 8- or 16-bit stored
+        // samples directly to the GPU via read_raw() and decodes on device.
         psrio::BlockSource stream{psrio::formats::psrfits::SearchStream(paths)};
-        if (input.psrfits_nbits == 32) {
-            stream.set_fswap(input.fswap);
-            require_searchable(stream);
-            return stream;
-        }
-        // 8-bit requantisation on read, as `psrio digifil -b 8`: the default
-        // RFI path then runs on a GPU and host buffers are a quarter of the
-        // float32 size.
-        psrio::digifil::Config digifil;
-        digifil.nbits        = 8;
-        digifil.rescale_clip = input.psrfits_rescale_clip;
-        psrio::digifil::Source requantised(std::move(stream), digifil);
-        requantised.set_fswap(input.fswap);
-        psrio::BlockSource source(std::move(requantised));
-        require_searchable(source);
-        return source;
+        stream.set_fswap(input.fswap);
+        require_searchable(stream);
+        return stream;
     }
 
     // One sigproc file, or contiguous ones joined in start-time order.

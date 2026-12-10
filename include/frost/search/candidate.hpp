@@ -9,7 +9,7 @@ namespace frost::search {
 /** Location of a detection in its own frequency plane, before association. */
 struct CandidateLocation {
     SizeType samp_idx     = 0;
-    float dm              = 0;
+    double dm             = 0;
     SizeType filter_width = 0;
     float f_low           = 0;
     float f_high          = 0;
@@ -24,7 +24,7 @@ struct CandidateLocation {
  */
 struct Giant {
     float snr         = 0.0F;
-    float dm          = 0.0F;
+    double dm         = 0.0;
     SizeType samp_idx = 0; // sample index of the peak
     SizeType filter_idx =
         0; // width-trial index; log2(width) when widths double

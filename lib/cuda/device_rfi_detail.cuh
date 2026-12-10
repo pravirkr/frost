@@ -423,6 +423,11 @@ public:
                             SizeType block,
                             dmt::Stream stream);
 
+    dmt::DeviceSpan<float> input_float_buffer(SizeType block);
+
+    RfiDeviceOutput
+    execute_device(SizeType nsamps, SizeType block, dmt::Stream stream);
+
     dmt::DeviceSpan<const float> normalize_to_fdmt(SizeType nchans,
                                                    SizeType nsamps,
                                                    SizeType valid,
@@ -452,6 +457,9 @@ private:
     }
 
     void upload_mask(cudaStream_t q);
+
+    RfiDeviceOutput
+    execute_loaded(cudaStream_t q, int nsamps, int block, int nchans, int row);
 
     // One full clean, run in four phases: measurement
     // (device_rfi_measure_cuda.cu), flag combination and apply

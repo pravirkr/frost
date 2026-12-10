@@ -173,7 +173,7 @@ bool wider_extent(const Giant& cand, const Giant& best) noexcept {
 
 } // namespace
 
-double subband_time_shift_samples(float dm,
+double subband_time_shift_samples(double dm,
                                   float f_wide,
                                   float f_narrow,
                                   float tsamp) noexcept {
@@ -184,8 +184,7 @@ double subband_time_shift_samples(float dm,
     const double wide   = static_cast<double>(f_wide);
     const double narrow = static_cast<double>(f_narrow);
     const double inv_f2 = (1.0 / (wide * wide)) - (1.0 / (narrow * narrow));
-    return (static_cast<double>(dm) * static_cast<double>(dmt::kDispConst) *
-            inv_f2) /
+    return (dm * static_cast<double>(dmt::kDispConst) * inv_f2) /
            static_cast<double>(tsamp);
 }
 

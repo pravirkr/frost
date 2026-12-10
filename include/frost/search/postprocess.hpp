@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <span>
+#include <vector>
 
 #include <dmt/common/candidate.hpp>
 
@@ -18,6 +19,10 @@ struct CandidatePostprocessLayout {
     // row the engine reports up to this band's delay later; sub-band
     // dedup holds rows until then. Required when subband_levels > 0.
     double f_bottom_mhz = 0.0;
+    // DM of every trial index the engine reports, in double. Empty: each
+    // candidate keeps the engine's float DM. A coherent search sets it so
+    // that DMs closer than float resolution stay apart.
+    std::vector<double> trial_dms{};
 };
 
 /** Plan-owned output, valid until the next execute(). All members of recent
@@ -48,14 +53,19 @@ public:
      * result: no later raw peak precedes it, so groups whose members all
      * end more than (cand_sep_time + 1) * boxcar_max samples before it are
      * released, however long an excursion stays open. It is ignored when
-     * final. The dmt view is never retained beyond this call. Input contains
+     * final. When `channel_mask` is non-empty (length `nchans`, FDMT ascending
+     * channel order, 1 = active, 0 = masked), sub-band planes
+     * (`subband_level > 0`) with fewer than 25% active channels are skipped.
+     * The dmt view is never retained beyond this call. Input contains
      * only beam 0, positive widths no larger than boxcar_max, and inclusive
      * excursions enclosing their peaks. Invalid coordinates throw. */
-    CandidatePostprocessResult execute(dmt::CandidateResultView result,
-                                       SizeType samples_read,
-                                       SizeType duration_samples,
-                                       bool final,
-                                       SizeType candidate_frontier);
+    CandidatePostprocessResult
+    execute(dmt::CandidateResultView result,
+            SizeType samples_read,
+            SizeType duration_samples,
+            bool final,
+            SizeType candidate_frontier,
+            std::span<const uint8_t> channel_mask = {});
     /** Reserved persistent candidate bytes (excludes bounded algorithm
      * scratch). */
     [[nodiscard]] SizeType memory_usage() const noexcept;

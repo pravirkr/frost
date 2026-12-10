@@ -32,7 +32,9 @@
 
 #include "lib/output/file_ledger.hpp"
 #include "lib/pipeline/engine_config.hpp"
+#include "lib/prepare/device_psrfits.hpp"
 #include "lib/prepare/device_rfi.hpp"
+#include "lib/prepare/psrfits_raw.hpp"
 #include "lib/prepare/waterfall_codes.hpp"
 
 namespace frost::pipeline {
@@ -281,6 +283,248 @@ private:
     std::thread m_thread;
 };
 
+#ifdef FROST_ENABLE_GPU
+// Streams raw 8- or 16-bit search-mode PSRFITS chunks through a small pinned
+// host ring straight into DeviceRfi's float32 device input buffer. With
+// `async == true`, a single reader thread overlaps disk reads, H2D transfers
+// and GPU decode of gulp N+1 with FDMTBoxcar and host clustering of gulp N.
+class RawPsrfitsPrefetch {
+public:
+    RawPsrfitsPrefetch(psrio::BlockSource& source,
+                       dmt::Backend backend,
+                       int device_id,
+                       const psrio::formats::psrfits::RawLayout& layout,
+                       bool fswap,
+                       SizeType block,
+                       dmt::DeviceSpan<float> dest,
+                       bool async)
+        : m_source(&source),
+          m_block(block),
+          m_chunk_samples(detail::psrfits_raw_chunk_samples(layout, block)),
+          m_dest(dest),
+          m_async(async),
+          m_decoder(backend, device_id, layout, fswap, m_chunk_samples, async) {
+    }
+
+    RawPsrfitsPrefetch(const RawPsrfitsPrefetch&)            = delete;
+    RawPsrfitsPrefetch& operator=(const RawPsrfitsPrefetch&) = delete;
+
+    ~RawPsrfitsPrefetch() { shutdown(); }
+
+    SizeType take(dmt::Stream compute_stream) {
+        if (!m_async) {
+            return read_sync(compute_stream);
+        }
+        ensure_thread();
+        if (!m_started) {
+            trigger(false);
+            m_started = true;
+        }
+        wait_ready();
+        rethrow();
+        SizeType nread = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_mu);
+            nread   = m_nread;
+            m_ready = false;
+        }
+        if (nread > 0) {
+            m_decoder.wait_decode_on_stream(compute_stream);
+        }
+        return nread;
+    }
+
+    void prefetch_next(dmt::Stream compute_stream) {
+        if (!m_async) {
+            return;
+        }
+        ensure_thread();
+        m_decoder.record_rfi_done(compute_stream);
+        trigger(true);
+    }
+
+    [[nodiscard]] double read_seconds() const {
+        std::lock_guard<std::mutex> lock(m_mu);
+        return m_read_s;
+    }
+
+    [[nodiscard]] SizeType device_bytes() const noexcept {
+        return m_decoder.device_bytes();
+    }
+
+    [[nodiscard]] SizeType host_pinned_bytes() const noexcept {
+        return m_decoder.host_pinned_bytes();
+    }
+
+private:
+    void ensure_thread() {
+        if (!m_thread.joinable()) {
+            m_thread = std::thread([this] { run(); });
+        }
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(m_mu);
+            m_stop = true;
+            m_cv.notify_all();
+        }
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
+        // Called from the destructor, possibly while an exception unwinds:
+        // a device error here must not reach std::terminate.
+        try {
+            m_decoder.synchronize_decode_stream();
+        } catch (...) {
+        }
+    }
+
+    void trigger(bool wait_rfi) {
+        std::lock_guard<std::mutex> lock(m_mu);
+        m_ready     = false;
+        m_wait_rfi  = wait_rfi;
+        m_requested = true;
+        m_cv.notify_all();
+    }
+
+    void wait_ready() {
+        std::unique_lock<std::mutex> lock(m_mu);
+        m_cv.wait(lock, [&] { return m_ready || m_eptr; });
+    }
+
+    void rethrow() {
+        std::exception_ptr eptr;
+        {
+            std::lock_guard<std::mutex> lock(m_mu);
+            eptr = m_eptr;
+        }
+        if (eptr) {
+            std::rethrow_exception(eptr);
+        }
+    }
+
+    SizeType read_sync(dmt::Stream compute_stream) {
+        SizeType total = 0;
+        double read_s  = 0.0;
+        while (total < m_block) {
+            const SizeType want = std::min(m_chunk_samples, m_block - total);
+            m_decoder.wait_slot(0);
+            const auto t0      = Clock::now();
+            const SizeType got = detail::read_psrfits_raw(
+                *m_source, want, m_decoder.pinned_host(0), m_sync_cal);
+            read_s += seconds_since(t0);
+            if (got == 0) {
+                break;
+            }
+            m_decoder.decode_chunk(0, got, m_sync_cal, m_dest, total,
+                                   compute_stream);
+            total += got;
+            if (got < want) {
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_mu);
+            m_read_s += read_s;
+        }
+        return total;
+    }
+
+    void run() {
+        // Keep PSRFITS disk reads on 1 OpenMP thread (docs/decisions.md,
+        // "RFI and calibration").
+        omp_set_num_threads(1);
+        try {
+            m_decoder.bind_device();
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(m_mu);
+            m_eptr = std::current_exception();
+            m_cv.notify_all();
+            return;
+        }
+        psrio::formats::psrfits::RawCalibration cals[2];
+        while (true) {
+            bool wait_rfi = false;
+            {
+                std::unique_lock<std::mutex> lock(m_mu);
+                m_cv.wait(lock, [&] { return m_stop || m_requested; });
+                if (m_stop) {
+                    return;
+                }
+                wait_rfi    = m_wait_rfi;
+                m_requested = false;
+            }
+            SizeType total = 0;
+            double read_s  = 0.0;
+            std::exception_ptr eptr;
+            try {
+                if (wait_rfi) {
+                    m_decoder.wait_rfi_on_decode_stream();
+                }
+                int slot = 0;
+                while (total < m_block) {
+                    const SizeType want =
+                        std::min(m_chunk_samples, m_block - total);
+                    m_decoder.wait_slot(slot);
+                    const auto t0      = Clock::now();
+                    const SizeType got = detail::read_psrfits_raw(
+                        *m_source, want, m_decoder.pinned_host(slot),
+                        cals[slot]);
+                    read_s += seconds_since(t0);
+                    if (got == 0) {
+                        break;
+                    }
+                    m_decoder.decode_chunk(slot, got, cals[slot], m_dest,
+                                           total);
+                    total += got;
+                    slot = 1 - slot;
+                    if (got < want) {
+                        break;
+                    }
+                }
+                if (total > 0) {
+                    m_decoder.record_decode_done();
+                }
+            } catch (...) {
+                eptr = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_mu);
+                if (eptr) {
+                    m_eptr = eptr;
+                    m_cv.notify_all();
+                    return;
+                }
+                m_nread = total;
+                m_read_s += read_s;
+                m_ready = true;
+                m_cv.notify_all();
+            }
+        }
+    }
+
+    psrio::BlockSource* m_source = nullptr;
+    SizeType m_block             = 0;
+    SizeType m_chunk_samples     = 0;
+    dmt::DeviceSpan<float> m_dest;
+    bool m_async   = false;
+    bool m_started = false;
+    device::DevicePsrfitsDecoder m_decoder;
+    psrio::formats::psrfits::RawCalibration m_sync_cal;
+    SizeType m_nread = 0;
+    bool m_ready     = false;
+    bool m_requested = false;
+    bool m_wait_rfi  = false;
+    bool m_stop      = false;
+    double m_read_s  = 0.0;
+    std::exception_ptr m_eptr;
+    mutable std::mutex m_mu;
+    std::condition_variable m_cv;
+    std::thread m_thread;
+};
+#endif
+
 FrequencyAxis data_frequency_axis(const psrio::BlockSource& ds) {
     FrequencyAxis axis{.f0 = ds.fch1(), .df = ds.foff()};
     const auto nchans = static_cast<SizeType>(ds.nchans());
@@ -432,6 +676,52 @@ void log_dm_grid(const config::DedispConfig& cfg,
     }
 }
 
+// Warn when a wide zero-DM broad-band boxcar spans a large fraction of the
+// minimum-DM dispersion sweep across the active band: on high-frequency or
+// narrow bands, bright astrophysical bursts can look zero-DM and be
+// self-zapped.
+void warn_wide_broad_boxcar(const config::PipelineConfig& cfg,
+                            const psrio::BlockSource& source,
+                            std::span<const uint8_t> static_mask) {
+    if (!cfg.rfi.broad.enabled || cfg.rfi.broad.boxcar_max <= 1 ||
+        !(cfg.dedisp.dm_min > 0.0F) || !(source.tsamp() > 0.0)) {
+        return;
+    }
+    const auto axis   = data_frequency_axis(source);
+    const auto nchans = static_cast<SizeType>(source.nchans());
+    // Not infinity: -ffast-math assumes no infinities (docs/architecture.md,
+    // "Numerics"). With every channel masked, f_hi > f_lo fails below.
+    double f_lo = std::numeric_limits<double>::max();
+    double f_hi = 0.0;
+    for (SizeType c = 0; c < nchans; ++c) {
+        if (!static_mask.empty() && static_mask[c] == 0) {
+            continue;
+        }
+        const double f = axis.f0 + (static_cast<double>(c) * axis.df);
+        f_lo           = std::min(f_lo, f);
+        f_hi           = std::max(f_hi, f);
+    }
+    if (!(f_lo > 0.0) || !(f_hi > f_lo)) {
+        return;
+    }
+    const double sweep_s     = static_cast<double>(dmt::kDispConst) *
+                               static_cast<double>(cfg.dedisp.dm_min) *
+                               ((1.0 / (f_lo * f_lo)) - (1.0 / (f_hi * f_hi)));
+    const double sweep_samps = sweep_s / source.tsamp();
+    if (sweep_samps > 0.0 &&
+        static_cast<double>(cfg.rfi.broad.boxcar_max) > 0.25 * sweep_samps) {
+        spdlog::warn(
+            "rfi.broad.boxcar_max ({} samples, {:.2f} ms) exceeds 25% of the "
+            "minimum-DM dispersion sweep across the active band ({:.2f} ms / "
+            "{:.0f} samples at DM {:g}); bright bursts can be self-zapped "
+            "(consider --rfi-broad-boxcar-max 1)",
+            cfg.rfi.broad.boxcar_max,
+            static_cast<double>(cfg.rfi.broad.boxcar_max) * source.tsamp() *
+                1.0e3,
+            sweep_s * 1.0e3, sweep_samps, cfg.dedisp.dm_min);
+    }
+}
+
 } // namespace
 
 class Pipeline::Impl {
@@ -460,9 +750,7 @@ public:
                                          m_df < 0.0,
                                          m_fdmt_mask))),
           m_postprocess(m_cfg.search,
-                        {m_nchans, m_dt, m_df, band_bottom_mhz(source)}),
-          m_prefetch(
-              source, m_block, m_stride, m_cfg.async_io, m_exec.nthreads) {
+                        {m_nchans, m_dt, m_df, band_bottom_mhz(source)}) {
         require_searchable(source);
         set_log_level(m_cfg.verbosity);
         if (m_cfg.dedisp.device != dmt::Backend::kCPU &&
@@ -483,24 +771,54 @@ public:
                                  rfi_block_layout(source, m_block),
                                  m_cfg.baseline_length,
                                  m_cfg.search.waterfall_nbits == 8);
+            if (const auto raw = detail::psrfits_raw_layout(source)) {
+                auto dev_in = m_device_rfi->input_float_buffer(m_block);
+                m_raw_prefetch.emplace(source, m_exec.backend, m_exec.device,
+                                       *raw, source.fswap_enabled(), m_block,
+                                       dev_in, m_cfg.async_io);
+            }
         }
+        if (!m_raw_prefetch)
 #endif
-        spdlog::info("device {}; nthreads {}; FDMTBoxcar search; rfi={}",
+        {
+            // Keep PSRFITS host reads at 1 OpenMP thread (docs/decisions.md,
+            // "RFI and calibration": multi-thread pread regresses on KVM
+            // nodes while 1 thread saturates I/O).
+            const int io_threads =
+                detail::is_psrfits_source(source) ? 1 : m_exec.nthreads;
+            m_prefetch.emplace(source, m_block, m_stride, m_cfg.async_io,
+                               io_threads);
+        }
+        spdlog::info("device {}; nthreads {}; FDMTBoxcar search; rfi={}{}",
                      dmt::to_string(m_exec.backend), m_exec.nthreads,
 #ifdef FROST_ENABLE_GPU
-                     m_device_rfi ? "device" : "host"
+                     m_device_rfi ? "device" : "host",
+                     m_raw_prefetch ? "; psrfits=gpu-raw" : ""
 #else
-                     "host"
+                     "host", ""
 #endif
         );
         log_dm_grid(m_cfg.dedisp, source, m_engine.get_plan());
+        warn_wide_broad_boxcar(m_cfg, source, m_static_mask);
+        m_active_fdmt_mask = m_static_mask;
+        if (m_df < 0.0) {
+            std::ranges::reverse(m_active_fdmt_mask);
+        }
         if (!m_cfg.output.per_gulp_files) {
             m_writer.emplace(std::filesystem::path(m_cfg.output.output_dir) /
                                  "candidates.cand",
                              m_dt);
         }
-        m_profile.input_reserved_bytes =
-            m_block * m_stride * (m_cfg.async_io ? 2 : 1);
+#ifdef FROST_ENABLE_GPU
+        if (m_raw_prefetch) {
+            m_profile.input_reserved_bytes =
+                m_raw_prefetch->host_pinned_bytes();
+        } else
+#endif
+        {
+            m_profile.input_reserved_bytes =
+                m_block * m_stride * (m_cfg.async_io ? 2 : 1);
+        }
         const auto engine_memory        = m_engine.get_memory_usage();
         m_profile.engine_reported_bytes = engine_memory.total();
         spdlog::info("FDMTBoxcar allocated {:.1f} MiB of {} memory ({:.1f} "
@@ -586,7 +904,8 @@ private:
                 m_cfg.search.overflow_policy == dmt::OverflowPolicy::kDropNew
                     ? " (the first detections were kept; "
                       "--overflow-policy keep_brightest keeps the brightest)"
-                    : " (the brightest were kept)");
+                    : " (the brightest of the narrow and of the wide widths "
+                      "were kept)");
             m_overflow_warned = true;
         }
         // Host results are synchronous; device results were copied back
@@ -594,7 +913,8 @@ private:
         const auto frontier =
             static_cast<SizeType>(m_engine.get_candidate_frontier());
         const auto processed = m_postprocess.execute(
-            result, m_profile.samples_read, duration_samples, final, frontier);
+            result, m_profile.samples_read, duration_samples, final, frontier,
+            m_active_fdmt_mask);
         spdlog::debug("Candidates: {} from FDMTBoxcar (dropped {} per DM, {} "
                       "globally), frontier {}, {} pending after "
                       "post-processing",
@@ -659,10 +979,20 @@ private:
             flush();
             return 0;
         }
-        const auto gulp      = m_prefetch.next();
-        m_profile.read_s     = m_prefetch.read_seconds();
-        const SizeType nread = gulp.nread;
-        m_eof                = nread < m_block;
+        SizeType nread = 0;
+        GulpPrefetch::Gulp gulp;
+#ifdef FROST_ENABLE_GPU
+        if (m_raw_prefetch) {
+            nread            = m_raw_prefetch->take(m_device_buffer->stream());
+            m_profile.read_s = m_raw_prefetch->read_seconds();
+        } else
+#endif
+        {
+            gulp             = m_prefetch->next();
+            m_profile.read_s = m_prefetch->read_seconds();
+            nread            = gulp.nread;
+        }
+        m_eof = nread < m_block;
         if (nread == 0) {
             flush();
             return 0;
@@ -680,9 +1010,13 @@ private:
         dmt::DeviceSpan<const float> device_waterfall;
         dmt::DeviceSpan<const uint8_t> device_codes;
         if (m_device_rfi) {
-            const auto cleaned = m_device_rfi->execute(
-                {gulp.data, nread * m_stride}, m_stride, nread, m_block,
-                m_device_buffer->stream());
+            const auto cleaned =
+                m_raw_prefetch
+                    ? m_device_rfi->execute_device(nread, m_block,
+                                                   m_device_buffer->stream())
+                    : m_device_rfi->execute({gulp.data, nread * m_stride},
+                                            m_stride, nread, m_block,
+                                            m_device_buffer->stream());
             report      = cleaned.report;
             m_gulp_mask = cleaned.channel_mask;
             mask        = m_gulp_mask;
@@ -694,6 +1028,17 @@ private:
                 device_waterfall = m_device_rfi->normalize_to_fdmt(
                     m_nchans, m_block, nread, m_df < 0.0,
                     m_device_buffer->stream());
+            // Sample the decoder's device buffers before the reader thread
+            // wakes and may resize them.
+            if (m_raw_prefetch) {
+                m_raw_decode_bytes = std::max(m_raw_decode_bytes,
+                                              m_raw_prefetch->device_bytes());
+            }
+            // DeviceRfi is done reading its raw input buffer; overlap disk
+            // reads and GPU decode of the next gulp with FDMT and clustering.
+            if (m_raw_prefetch && !m_eof) {
+                m_raw_prefetch->prefetch_next(m_device_buffer->stream());
+            }
         } else
 #endif
         {
@@ -709,10 +1054,12 @@ private:
         m_profile.rfi_reserved_bytes =
             std::max(m_profile.rfi_reserved_bytes, m_rfi.memory_usage());
 #ifdef FROST_ENABLE_GPU
-        if (m_device_rfi)
+        if (m_device_rfi) {
+            const SizeType dev_rfi_bytes =
+                m_device_rfi->memory_usage() + m_raw_decode_bytes;
             m_profile.device_rfi_reserved_bytes =
-                std::max(m_profile.device_rfi_reserved_bytes,
-                         m_device_rfi->memory_usage());
+                std::max(m_profile.device_rfi_reserved_bytes, dev_rfi_bytes);
+        }
 #endif
         log_rfi_report(report);
         // Replaced time samples carry data from elsewhere in every channel,
@@ -739,6 +1086,10 @@ private:
         // calibrated input needs no global sqrt(nchans / good) rescaling.
         const auto kill_mask =
             fdmt_kill_mask(mask, m_static_mask, m_df < 0.0, m_fdmt_mask);
+        m_active_fdmt_mask.assign(mask.begin(), mask.end());
+        if (m_df < 0.0) {
+            std::ranges::reverse(m_active_fdmt_mask);
+        }
         dmt::CandidateResultView result;
 #ifdef FROST_ENABLE_GPU
         if (m_device_buffer) {
@@ -777,7 +1128,8 @@ private:
     prepare::rfi::RFICleaner m_rfi;
     // Static zaps in input order: the engine's constructor mask. Per-gulp
     // masks equal to it are passed as empty spans.
-    std::vector<uint8_t> m_static_mask, m_fdmt_mask, m_gulp_mask;
+    std::vector<uint8_t> m_static_mask, m_fdmt_mask, m_gulp_mask,
+        m_active_fdmt_mask;
     // Host 8-bit codes of the waterfall (--waterfall-nbits 8 on the CPU).
     std::vector<uint8_t> m_codes;
     dmt::algorithms::FDMTBoxcar m_engine;
@@ -792,7 +1144,13 @@ private:
     SizeType m_max_delay = 0, m_last_nread = 0;
     bool m_eof = false, m_flushed = false, m_overflow_warned = false,
          m_rfi_flag_warned = false;
-    GulpPrefetch m_prefetch;
+    std::optional<GulpPrefetch> m_prefetch;
+#ifdef FROST_ENABLE_GPU
+    // Destroyed before m_device_rfi so the reader thread finishes and
+    // synchronises its decode stream before DeviceRfi frees its input buffer.
+    std::optional<RawPsrfitsPrefetch> m_raw_prefetch;
+    SizeType m_raw_decode_bytes = 0;
+#endif
 };
 
 Pipeline::Pipeline(const config::PipelineConfig& cfg,

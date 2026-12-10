@@ -5,6 +5,8 @@
 #include <string>
 #include <string_view>
 
+#include <dmt/common/plans.hpp>
+#include <psrio/baseband.hpp>
 #include <psrio/block_source.hpp>
 
 #include <frost/config/config.hpp>
@@ -22,6 +24,12 @@ public:
                       const psrio::BlockSource& source,
                       std::span<const std::string> argv,
                       const pipeline::MemoryCheck* memory = nullptr);
+    /** A `frost baseband` run: the stream and the CohFDMT search plan. */
+    RunProvenancePlan(std::filesystem::path path,
+                      const config::PipelineConfig& cfg,
+                      const psrio::BasebandSource& source,
+                      const dmt::plans::CohFDMTPlan& plan,
+                      std::span<const std::string> argv);
     ~RunProvenancePlan();
     RunProvenancePlan(RunProvenancePlan&&) noexcept;
     RunProvenancePlan& operator=(RunProvenancePlan&&) noexcept;

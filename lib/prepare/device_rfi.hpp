@@ -111,6 +111,23 @@ public:
                             SizeType block,
                             dmt::Stream stream);
 
+    /**
+     * Writable device view of `DeviceRfi`'s internal float32 input buffer
+     * (`block * nchans` floats, time-major), sized once for `block` samples so
+     * a GPU-side decoder (e.g. `DevicePsrfitsDecoder`) can decode straight into
+     * it and call `execute_device()` without bouncing through the host.
+     * Requires `layout.dtype == DataType::kFloat32`.
+     */
+    dmt::DeviceSpan<float> input_float_buffer(SizeType block);
+
+    /**
+     * Cleans `nsamps` float32 spectra already written into
+     * `input_float_buffer(block)` on the device. Identical validation and RFI
+     * behaviour to `execute()`, with no host-to-device copy.
+     */
+    RfiDeviceOutput
+    execute_device(SizeType nsamps, SizeType block, dmt::Stream stream);
+
     /** Calibrated channel-major float waterfall (FDMT order: `flip_chans`
      * must be `df < 0`), with masked channels and samples past
      * valid_nsamps zeroed. Matches `RFICleaner::execute_normalized`. The

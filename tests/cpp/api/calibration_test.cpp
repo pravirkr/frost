@@ -281,8 +281,12 @@ TEST_CASE("injection recovery study follows peaks through candidate processing",
                             << ',' << r.raw_peak.chan_begin << ','
                             << r.raw_peak.chan_end << ','
                             << r.raw_peak.subband_level << ','
-                            << r.raw_peak.staggered << ',' << r.best_matches
-                            << ',' << r.best_matched_snr << '\n';
+                            << ((r.raw_peak.flags &
+                                 dmt::kCandidateFlagStaggered) != 0U
+                                    ? 1U
+                                    : 0U)
+                            << ',' << r.best_matches << ','
+                            << r.best_matched_snr << '\n';
                     }
                 }
             }

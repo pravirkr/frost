@@ -12,7 +12,9 @@ key each one sets. Each switch also has a negated form, such as
 `--no-fswap`, which is useful to override a configuration file.
 
 `frost --help` prints the same list. A test in frost's suite checks that
-every option it prints is documented on this page.
+every option it prints is documented on this page. The coherent search of
+raw voltages is a subcommand with its own options: see
+[Baseband search](#baseband-search).
 
 ## General
 
@@ -30,8 +32,6 @@ every option it prints is documented on this page.
 |---|---|---|---|
 | `--file PATH...` | | `input.files` | Input files in time order: one or more contiguous sigproc (`.fil`) or search-mode PSRFITS (`.sf`, `.fits`, `.sfits`) files, or one Breakthrough Listen HDF5 (`.h5`, `.hdf5`) filterbank. Repeat the option or list several paths. |
 | `--beam-files PATH...` | | | One beam's input files, as for `--file`. Repeat the option once per beam to search several beams of one observation in one process; beam *k* writes to `<output-dir>/beam<k>`. |
-| `--psrfits-nbits N` | `8` | `input.psrfits_nbits` | Bits searched from PSRFITS: `8` requantises the calibrated Stokes I, `32` keeps float32. |
-| `--psrfits-rescale-clip X` | `0` | `input.psrfits_rescale_clip` | Sigma clip of the 8-bit PSRFITS rescale statistics; `0` uses the plain mean and variance. |
 | `--input-beam N` | `0` | `input.beam` | 0-based beam of a multi-beam HDF5 file. Ignored otherwise. |
 | `-k`, `--dada-key KEY` | | `input.dada_key` | PSRDADA ring-buffer key, hexadecimal, with or without `0x` (Linux). |
 | `--beam-dada-keys KEY...` | | | PSRDADA keys, one per beam, searched as several beams of one observation in one process, as `--beam-files` does. |
@@ -140,9 +140,43 @@ See [The search](../user_guide/search.md).
 | `--cand-sep-dm-smear F` | `8.0` | `search.cand_sep_dm_smear` | Beyond adjacent trials, the DM tolerance in boxcar widths of smearing; `0` uses the trial count only. |
 | `--subband-dedup MODE` | `transitive` | `search.subband_dedup` | How sub-band matches group: `transitive` or `seeded`. |
 | `--cluster-mode MODE` | `chain` | `search.cluster_mode` | Clustering within each plane: `chain` (friends-of-friends) or `seeded` (the brightest detection takes those within the tolerances of it; no chaining). `seeded` selects `--subband-dedup seeded` unless given. |
-| `--max-pending-candidates N` | `0` | `search.max_pending_candidates` | Detections held across gulps for unfinished clusters; `0` uses `--max-candidates`. Exceeding it is an error. |
+| `--max-pending-candidates N` | `0` | `search.max_pending_candidates` | Detections held across gulps for unfinished clusters; `0` uses `--max-candidates`, at most 1048576. Exceeding it is an error. |
 
 See [Candidates](../user_guide/candidates.md).
+
+## Baseband search
+
+```text
+frost baseband [OPTIONS]
+```
+
+`frost baseband` searches raw voltages coherently instead of an
+intensity stream. It takes only the options in the table below and the shared
+ones listed after it. An intensity-only option, on the command line or in a
+`--config` file, is an error. `frost baseband --help` prints its list.
+
+| Option | Default | Key | Description |
+|---|---|---|---|
+| `--file PATH...` | | `input.files` | GUPPI RAW files of one scan: every bank's files, in any order. Banks are joined in frequency and trimmed to their common time span. |
+| `--sideband SIDE` | required | `baseband.sideband` | `upper` or `lower`. Headers do not record it; GBT Breakthrough Listen data are `lower`. The wrong one searches noise. |
+| `--tsamp US` | required | `baseband.tsamp` | Target time resolution in microseconds. It is rounded to *n_p* subband samples, and the search has *n_p* channels per subband. The RFI view uses the same channels (*n_p* in `[1, 4096]`). |
+| `--freq-range LO HI` | all subbands | `baseband.freq_range` | Search only the subbands whose centre lies in `LO`..`HI` MHz; the rest are not read. |
+| `--zap-freqs LO HI` | | `rfi.zap_freqs` | Remove `LO`..`HI` MHz from every block before the channel statistics. Repeatable. |
+| `--boxcar-max N` | `128` | `search.boxcar_max` | Widest matched filter, output samples (at most 4096). |
+| `--rfi-moments`, `--no-rfi-moments` | on | `rfi.moments.enabled` | Mask channels with outlying temporal moments on the view (on by default in baseband). |
+| `--rfi-iqrm`, `--no-rfi-iqrm` | on | `rfi.iqrm.enabled` | Mask channels flagged by IQRM on their standard deviation on the view (on by default in baseband). |
+
+Shared with the intensity search: `--config`, `-v`, `--dm-min`, `--dm-max`,
+`--baseline-length`, `--clean-broad`, `--rfi-tol` (broad-band threshold on the
+view), `--rfi-broad-boxcar-max`, `--rfi-dropout`, `--rfi-mask-grow`,
+`--rfi-kadane-spectrum`, `--device`, `--nthreads`, `--device-id`,
+`--memory-mib`, `--wtsp`, `--peak-mode`, `--detect-thresh`,
+`--max-candidates` and `--max-cands-per-dm` (per block), `--overflow-policy`,
+`--max-pending-candidates`, `--cand-sep-time`, `--cand-sep-filter`,
+`--cand-sep-dm`, `--cand-sep-dm-smear`, `--max-giant-rate`, `--cluster-mode`,
+`--cluster`, `--output-dir`, `--provenance`, `--profile` and `--async-io`.
+
+See [Baseband search](../user_guide/baseband.md).
 
 ## Exit status
 

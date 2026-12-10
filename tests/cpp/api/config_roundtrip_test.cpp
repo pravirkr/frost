@@ -21,8 +21,6 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     cfg.input.dada_key              = "0xdada";
     cfg.input.fswap                 = true;
     cfg.input.beam                  = 2;
-    cfg.input.psrfits_nbits         = 32;
-    cfg.input.psrfits_rescale_clip  = 2.5F;
     cfg.dedisp.dm_min               = 2.0F;
     cfg.dedisp.dm_max               = 202.0F;
     cfg.dedisp.dm_tol               = 1.1F;
@@ -57,18 +55,21 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     cfg.output.beam            = 5;
     cfg.output.per_gulp_files  = true;
     cfg.output.provenance      = true;
-    auto& r                    = cfg.rfi;
-    r.zap_chans                = {{1, 3}, {11, 15}};
-    r.zap_freqs                = {{1400.0, 1401.25}};
-    r.fill                     = frost::prepare::rfi::FillMode::kNoise;
-    r.zero_dm                  = frost::prepare::rfi::ZeroDMMode::kPoly;
-    r.zero_dm_degree           = 12;
-    r.seed                     = std::numeric_limits<uint64_t>::max();
-    r.mask_grow                = 3;
-    r.equalize                 = true;
-    r.narrow                   = {false, 3.3F};
-    r.broad                    = {false, 4.4F, 8};
-    r.dropout                  = {true, 0.2F};
+    cfg.baseband.sideband      = frost::config::Sideband::kLower;
+    cfg.baseband.freq_range = frost::prepare::rfi::FrequencyRange{660.0, 942.5};
+    cfg.baseband.tsamp      = 5.46F;
+    auto& r                 = cfg.rfi;
+    r.zap_chans             = {{1, 3}, {11, 15}};
+    r.zap_freqs             = {{1400.0, 1401.25}};
+    r.fill                  = frost::prepare::rfi::FillMode::kNoise;
+    r.zero_dm               = frost::prepare::rfi::ZeroDMMode::kPoly;
+    r.zero_dm_degree        = 12;
+    r.seed                  = std::numeric_limits<uint64_t>::max();
+    r.mask_grow             = 3;
+    r.equalize              = true;
+    r.narrow                = {false, 3.3F};
+    r.broad                 = {false, 4.4F, 8};
+    r.dropout               = {true, 0.2F};
     r.moments         = {true, 5.1F, false, false, false, false, false, 6.2F};
     r.iqrm            = {true, 2.1F, 7};
     r.kadane_channel  = {true, 9.0F, 0.13F};
@@ -88,6 +89,13 @@ TEST_CASE("config string loading preserves strict key and type checks",
     CHECK_THROWS_AS(
         frost::config::PipelineConfig::from_toml_string("nsamps_gulp = -1"),
         std::invalid_argument);
+    // Removed before 0.2: PSRFITS is always decoded to float32.
+    CHECK_THROWS_AS(frost::config::PipelineConfig::from_toml_string(
+                        "[input]\npsrfits_nbits = 8"),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(frost::config::PipelineConfig::from_toml_string(
+                        "[input]\npsrfits_rescale_clip = 6.0"),
+                    std::invalid_argument);
     CHECK_THROWS_AS(frost::config::PipelineConfig::from_toml_string(
                         "[dedisp]\ncoherent_dm = \"header\""),
                     std::invalid_argument);

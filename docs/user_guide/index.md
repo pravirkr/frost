@@ -28,12 +28,16 @@ Settings come from three places, later ones winning:
 
 The pages in this guide:
 
+- [Practical usage and recommended settings](usage.md): receiver-agnostic
+  recipes and tuning rules for RFI, sub-bands, coherent DM, and batch runs.
 - [Inputs](inputs.md): file formats, PSRDADA, beams and channel order.
 - [Configuration files](configuration.md): the TOML format and every key.
 - [RFI excision](rfi.md): what is on by default, and the other strategies.
 - [The search](search.md): DM trials, widths, thresholds and sub-bands.
 - [Candidates](candidates.md): clustering and the `.cand` format.
 - [GPU runs](gpu.md): building and running on CUDA or HIP.
+- [Baseband search](baseband.md): coherent search of raw voltages
+  (`frost baseband`).
 - [Memory and performance](resources.md): gulps, memory limits, profiles,
   provenance and the benchmark.
 - [Quirks and gotchas](quirks.md): things that are easy to trip over.

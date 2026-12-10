@@ -20,6 +20,15 @@
 
 namespace frost::pipeline::engine {
 
+inline dmt::OverflowPolicy
+dmt_overflow_policy(dmt::OverflowPolicy policy) noexcept {
+    // Use dmt's width-split brightest policy under frost's keep_brightest so
+    // wide-boxcar red noise cannot evict narrow bursts on the same DM row.
+    return policy == dmt::OverflowPolicy::kKeepBrightest
+               ? dmt::OverflowPolicy::kKeepBrightestByWidth
+               : policy;
+}
+
 inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
     dmt::BoxcarConfig out;
     out.max_boxcar       = cfg.boxcar_max;
@@ -30,7 +39,7 @@ inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
     out.peak_mode        = cfg.peak_mode;
     out.max_candidates   = cfg.max_candidates;
     out.max_cands_per_dm = cfg.max_cands_per_dm;
-    out.overflow_policy  = cfg.overflow_policy;
+    out.overflow_policy  = dmt_overflow_policy(cfg.overflow_policy);
     out.skip_cold_prefix = true;
     out.input_nbits      = 32;
     out.input_mean       = 0.0F;

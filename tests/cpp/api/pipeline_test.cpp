@@ -1641,3 +1641,52 @@ TEST_CASE("Pipeline honours dedisp.nthreads over OMP_NUM_THREADS on CPU",
         CHECK(two.rows[i].snr == one.rows[i].snr);
     }
 }
+
+TEST_CASE("Pipeline warns when rfi.broad.boxcar_max spans >25% of the "
+          "minimum-DM sweep",
+          "[pipeline][rfi]") {
+    const auto root = frost::test::unique_temp_dir("broad_warn");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans      = 64;
+    spec.nsamps      = 1024;
+    spec.tsamp       = 128e-6;
+    spec.fch1        = 4500.0;
+    spec.foff        = 11.7; // 4500..5237 MHz: DM 100 sweep ~5.3 ms = 41 samps
+    spec.noise_sigma = 5.0F;
+    const auto fil   = frost::testing::write_fake_filterbank(
+        (root / "hf.fil").string(), spec, {});
+
+    auto capture_for = [&](SizeType broad_max) {
+        frost::config::PipelineConfig cfg;
+        cfg.input.files          = {fil};
+        cfg.dedisp.dm_min        = 100.0F;
+        cfg.dedisp.dm_max        = 500.0F;
+        cfg.search.boxcar_max    = 64;
+        cfg.nsamps_gulp          = 1024;
+        cfg.baseline_length      = 0.1F;
+        cfg.rfi.broad.boxcar_max = broad_max;
+        cfg.output.output_dir =
+            (root / ("out_" + std::to_string(broad_max))).string();
+        std::filesystem::create_directories(cfg.output.output_dir);
+        std::ostringstream captured;
+        auto previous = spdlog::default_logger();
+        auto logger   = std::make_shared<spdlog::logger>(
+            "broad_warn",
+            std::make_shared<spdlog::sinks::ostream_sink_mt>(captured));
+        logger->set_level(spdlog::level::warn);
+        spdlog::set_default_logger(logger);
+        struct Restore {
+            std::shared_ptr<spdlog::logger> prev;
+            ~Restore() { spdlog::set_default_logger(prev); }
+        } restore{std::move(previous)};
+        auto source = frost::pipeline::open_input(cfg.input);
+        frost::pipeline::Pipeline pipeline(cfg, source);
+        logger->flush();
+        return captured.str();
+    };
+
+    CHECK_THAT(capture_for(64),
+               Catch::Matchers::ContainsSubstring("rfi.broad.boxcar_max"));
+    CHECK(capture_for(1).find("rfi.broad.boxcar_max") == std::string::npos);
+    std::filesystem::remove_all(root);
+}

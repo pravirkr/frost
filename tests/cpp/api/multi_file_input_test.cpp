@@ -89,23 +89,6 @@ std::pair<double, SizeType> brightest(const std::string& cands) {
     return best;
 }
 
-double best_snr_near(const std::string& cands, SizeType samp, double dm) {
-    std::istringstream rows(cands);
-    std::string row;
-    double best = 0.0;
-    while (std::getline(rows, row)) {
-        std::istringstream cols(row);
-        double snr = 0.0, time = 0.0, cand_dm = 0.0;
-        SizeType idx = 0, filter = 0, dm_idx = 0;
-        cols >> snr >> idx >> time >> filter >> dm_idx >> cand_dm;
-        const auto dt = idx > samp ? idx - samp : samp - idx;
-        if (dt < 64 && cand_dm > dm - 10.0 && cand_dm < dm + 10.0) {
-            best = std::max(best, snr);
-        }
-    }
-    return best;
-}
-
 } // namespace
 
 TEST_CASE("contiguous sigproc files read as one stream", "[input]") {
@@ -180,8 +163,7 @@ TEST_CASE("search-mode PSRFITS is searched as calibrated Stokes I",
     in.files = {sf};
 
     SECTION("float32: the calibrated values are the stored samples") {
-        in.psrfits_nbits = 32;
-        auto source      = frost::pipeline::open_input(in);
+        auto source = frost::pipeline::open_input(in);
         CHECK(source.sample_type() == psrio::SampleType::kFloat32);
         CHECK(source.nchans() == kNChans);
         CHECK(source.nsamples() == kNSamps);
@@ -223,44 +205,6 @@ TEST_CASE("search-mode PSRFITS is searched as calibrated Stokes I",
         CHECK((coh_samp > fil_samp ? coh_samp - fil_samp
                                    : fil_samp - coh_samp) <= 2);
     }
-    SECTION("8-bit (default): requantised, and the pulse is still found") {
-        auto source = frost::pipeline::open_input(in);
-        CHECK(source.sample_type() == psrio::SampleType::kUInt8);
-        CHECK(source.nchans() == kNChans);
-        CHECK(source.nsamples() == kNSamps);
-        CHECK(source.tsamp() == s.tsamp);
-
-        auto fil_cfg        = search_config(dir / "fil8_out");
-        fil_cfg.input.files = {fil};
-        std::filesystem::create_directories(fil_cfg.output.output_dir);
-        auto sf_cfg  = search_config(dir / "sf8_out");
-        sf_cfg.input = in;
-        std::filesystem::create_directories(sf_cfg.output.output_dir);
-        // Locate the pulse in the .fil search, then look for it in the
-        // requantised PSRFITS search at the same sample and DM.
-        const auto from_fil = run(fil_cfg);
-        const auto from_sf  = run(sf_cfg);
-        double fil_best = 0.0, sf_best = 0.0;
-        SizeType fil_samp = 0;
-        {
-            std::istringstream rows(from_fil);
-            std::string row;
-            while (std::getline(rows, row)) {
-                std::istringstream cols(row);
-                double snr   = 0.0;
-                SizeType idx = 0;
-                cols >> snr >> idx;
-                if (snr > fil_best) {
-                    fil_best = snr;
-                    fil_samp = idx;
-                }
-            }
-        }
-        sf_best = best_snr_near(from_sf, fil_samp, 40.0);
-        REQUIRE(fil_best > 10.0);
-        // Requantisation to 8 bits keeps the pulse within a few percent.
-        CHECK(sf_best > 0.9 * fil_best);
-    }
     SECTION("contiguous PSRFITS files join in start-time order") {
         constexpr SizeType kSplit = 4096;
         auto second               = s;
@@ -274,9 +218,8 @@ TEST_CASE("search-mode PSRFITS is searched as calibrated Stokes I",
             (dir / "part_b.sf").string(), second, all.subspan(kSplit * kNChans),
             256, 12.5);
         frost::config::InputConfig out_of_order;
-        out_of_order.files         = {sf_b, sf_a};
-        out_of_order.psrfits_nbits = 32;
-        auto joined                = frost::pipeline::open_input(out_of_order);
+        out_of_order.files = {sf_b, sf_a};
+        auto joined        = frost::pipeline::open_input(out_of_order);
         CHECK(joined.nsamples() == kNSamps);
         const auto values = joined.read_samples<float>(kNSamps);
         REQUIRE(values.size() == samples.size());
@@ -332,14 +275,6 @@ TEST_CASE("a PSRFITS NSTOT short of the file's rows is reported",
 }
 
 TEST_CASE("input file configuration", "[input][config]") {
-    frost::config::PipelineConfig cfg;
-    cfg.input.psrfits_nbits = 16;
-    CHECK_THROWS_WITH(cfg.validate(), ContainsSubstring("psrfits_nbits"));
-    cfg.input.psrfits_nbits        = 8;
-    cfg.input.psrfits_rescale_clip = -1.0F;
-    CHECK_THROWS_WITH(cfg.validate(),
-                      ContainsSubstring("psrfits_rescale_clip"));
-
     // The 0.1 key names one file; both keys at once are an error.
     const auto alias = frost::config::PipelineConfig::from_toml_string(
         "[input]\nsigproc_file = \"a.fil\"\n");

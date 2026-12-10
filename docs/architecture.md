@@ -91,12 +91,16 @@ lookup tables). Do not hand-optimise code that is not hot.
   validation, planning) and driven by `execute()` per gulp or call.
 - A class with a `std::unique_ptr<Impl>` declares, and defines out of line,
   its destructor and move operations. Copy is disabled unless needed.
-- `Pipeline` constructs `dmt::algorithms::FDMTBoxcar` directly. No
+- `Pipeline` constructs `dmt::algorithms::FDMTBoxcar` directly, and
+  `BasebandPipeline` constructs `dmt::algorithms::CohFDMTBoxcar` directly. No
   dedispersion wrapper or engine hierarchy.
 - CPU-only plans are implemented directly in `lib/cpu/`, without a
   forwarding facade.
 - New user-facing capability is a CLI11 option on `frost`, never a new
-  executable, and is documented in the user docs (see Documentation). No
+  executable, and is documented in the user docs (see Documentation). A
+  search of a different kind of input with its own options is a CLI11
+  subcommand, as `frost baseband` is: its options never reach the intensity
+  search. No
   Python bindings or Python dependency; building, testing and running
   frost never need Python. The documentation build and the logo generator
   (`docs/logo-src/make_logo.py`) are the only exceptions.
@@ -156,6 +160,11 @@ Release builds use `-O3 -ffast-math` and, by default, `-march=native`.
   kill_mask)`. Static zaps are the constructor mask; a gulp whose mask
   equals it passes an empty span.
 - Result views are consumed before the next engine call.
+- Baseband (`frost baseband`): frost passes CohFDMTBoxcar raw voltages in
+  recorded order (`FTPRI`, one group per stitched band, `descending` when the
+  channel width is negative), each subband from its own read offset. dmt
+  normalises the channels. Candidates of DM rows a coarse trial does not own
+  are dropped before post-processing.
 
 ## Memory
 

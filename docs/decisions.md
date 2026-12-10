@@ -80,10 +80,25 @@ deliberate decision recorded here in the same change.
   order, `#` comments allowed, any other token or a channel-count mismatch
   is an error. They merge into `zap_chans` and are mirrored under `--fswap`.
 - Non-finite input is rejected, never repaired.
-- Search-mode PSRFITS is decoded to Stokes I and requantised to 8 bits by
-  default, for real-time and offline searches alike: it keeps a quarter of
-  the float32 input memory and I/O, worth the few percent of S/N the second
-  quantisation costs. `--psrfits-nbits 32` stays available.
+- Search-mode PSRFITS is always decoded to calibrated float32 Stokes I (never
+  requantised inside frost), avoiding second-quantisation S/N loss and host
+  requantisation work. On CUDA and HIP, 8- and 16-bit time-major PSRFITS
+  streams raw stored bytes through a small pinned host chunk ring (`<= 2 x 64
+  MiB`) directly to the GPU and decodes on device into `DeviceRfi`'s float32
+  input buffer, overlapping gulp N+1 reads and decode with gulp N search;
+  1/2/4-bit and non-time-major layouts fall back to host float32 reads. On the
+  CPU, the PSRFITS reader thread stays on 1 OpenMP thread (multi-thread
+  `pread` regresses on KVM nodes while 1 thread saturates storage). Users who
+  want an 8-bit or lower-bit search of PSRFITS requantise it first with
+  `psrio digifil` and search the resulting filterbank.
+- With `--rfi-iqrm`, channels whose robust block RMS falls below 5% of the
+  passband's 90th-percentile RMS (deep out-of-band receiver rolloff, >13 dB
+  drop) are masked automatically alongside high-RMS outliers, even when more
+  than half the recorded band lies in the rolloff.
+- When `rfi.broad.enabled` and `rfi.broad.boxcar_max > 1` with `dm_min > 0`,
+  startup warns if `boxcar_max` exceeds 25% of the minimum-DM dispersion sweep
+  across the active band (to guard against self-zapping bright bursts at high
+  frequency or low DM).
 
 ## Candidates
 
@@ -112,8 +127,7 @@ deliberate decision recorded here in the same change.
   the fewest trials. Rank and threshold on `snr_best` and `dm_best`; the
   format does not change.
 - A full pending store stays an error. Its message names the remedies
-  for bright periodic sources (a longer gulp or seeded clustering); the
-  default sub-band gulp stays the shortest the dispersion delay allows.
+  for bright periodic sources (a longer gulp or seeded clustering).
 - The last, short gulp stays zero-padded and ended with dmt's `drain()`;
   `drain(tail, n_tail)` is not adopted unless an end-of-input defect
   shows up.
@@ -124,11 +138,101 @@ deliberate decision recorded here in the same change.
   dispersion delay late; one pulse is never split into rows by a gulp
   boundary.
 - A sub-band search sizes `max_candidates` to the per-trial stores of
-  every DM row each plane searches (from the plan) under `keep_brightest`, and with the default gulp starts at the
-  shortest gulp the dispersion delay allows: device memory grows with the
-  plane count, and a longer gulp gains little speed there.
+  every DM row each plane searches (from the plan) under `keep_brightest`.
+  Internally, `keep_brightest` uses dmt's `kKeepBrightestByWidth` soft-floor
+  logarithmic width split (`width^2 <= boxcar_max` vs `width^2 > boxcar_max`,
+  guaranteeing at least `ceil(q / 2)` narrow and `floor(q / 2)` wide slots
+  per DM row while lending unused slots across bands) so wide-boxcar red
+  noise cannot evict narrow bursts without adding extra CLI flags.
+  When `max_pending_candidates` is left at 0, automatic pending capacity caps
+  at `min(max_candidates, 1048576)` so sub-band host memory estimates stay
+  realistic while leaving ample headroom over measured skewed-window carry.
+  With the default gulp, it keeps 262144 when that fits comfortably within
+  half the memory pool (avoiding short-gulp clustering blowup on RFI-heavy
+  bands), and otherwise drops toward `max(floor_gulp, 4 * baseline_length)`
+  (rounded to 1024; tight pools still shrink down to `floor_gulp`).
+- In sub-band post-processing, sub-band planes (`subband_level > 0`) with
+  fewer than 25% unmasked channels in a gulp are skipped before clustering so
+  narrow zap-edge slivers do not emit single-channel artefacts; full-band
+  depth 0 is never skipped.
 - `.cand` files have 23 tab-separated columns; the first nine follow the
   common single-pulse layout.
+
+## Baseband search
+
+- Coherent search of raw voltages is the `frost baseband` subcommand, with
+  its own options. Bare `frost` stays the intensity search and its CLI is
+  unchanged. An intensity-only setting (CLI or configuration file) is an
+  error in baseband mode (`PipelineConfig::validate_baseband()`), and an
+  intensity run refuses a non-default `[baseband]` table.
+- The search is dmt's `CohFDMTBoxcar` with skewed input. An incoherent first
+  pass is not part of the first version.
+- `--sideband` and `--tsamp` are required. Headers do not record the
+  sideband, and the time resolution sets the cost and the science, so
+  neither has a default.
+- psrio reads the voltages in recorded order into a ring in host memory, the
+  same on every backend, using a background double-buffered reader thread by
+  default (`--async-io`, matching the intensity search's prefetch while keeping
+  GPU compute at one thread). Each search block takes each subband from its own
+  dispersion offset. On a GPU the block is uploaded once, on the pipeline's
+  explicit stream (dmt's host-memory `execute` takes no stream). Blocks
+  overlap, so a raw sample is uploaded more than once: an exception to the
+  intensity rule in "Platform". A ring in device memory may come later.
+- The last, short block is searched with `CohFDMTBoxcar::execute_tail()`,
+  not zero-padded (unlike the intensity search's `drain()`).
+- Channel zaps by index (`--zap-chans`, `--kill-file`) are refused: plan
+  channels depend on `--tsamp`. `--zap-freqs` become sky-frequency notches
+  on every block, which leave dmt's noise tables unchanged.
+- A DM that two coarse trials compute is written by the trial that owns it
+  (`CohFDMTPlan::get_row_owned()`). The owned rows are numbered without gaps,
+  so DM adjacency in clustering spans coarse seams, and DMs come from
+  `get_dm(k, r)` in double precision.
+- RFI is found on a zero-DM view of each stretch of voltages (dmt's
+  `BasebandFilterbank`, on the search backend) by the unchanged
+  `RFICleaner`, on the host on every backend: a GPU run downloads the view.
+  This is an exception to the rule in "Platform" that every RFI strategy
+  runs on the device. Inside
+  `CohFDMTBoxcar` the channels are already aligned at a coarse DM, so a
+  zero-DM burst is smeared there; the view is the only place it is a spike.
+- The view has the search's channels (`n_v` = `n_p` for any `n_p` in
+  `[1, 4096]`), always. Both `BasebandFilterbank` and `CohFDMTPlan` use the
+  same edge-aligned channel grid, so view channels map 1-to-1 to search
+  channels.
+- Channel RFI follows a two-pass model per search block: the analysis runs
+  ahead, and each block gets one channel mask, all channels flagged in the
+  data that block reads (per subband, its own read window). `CohFDMTBoxcar`
+  refills its noise tables from the fine FDMT histogram (~0.5 ms per change at
+  6144 channels and 6629 DM trials), so blocks default to `min_useful_fraction`
+  0.5, falling back to 0.25 (with a warning) when device or host memory cannot
+  hold 0.5. Planning uses `CohFDMTBoxcar::estimate_plan()` without allocating
+  engine buffers; on GPU runs, cgroup-aware host memory may shorten the block
+  from 0.5 to 0.25 and warns if even 0.25 exceeds 90% of available host memory
+  (never refusing on host memory alone, matching the intensity search).
+  `frost baseband` exposes the view-applicable RFI options on the CLI
+  (`--baseline-length`, `--clean-broad`, `--rfi-tol`, `--rfi-broad-boxcar-max`,
+  `--rfi-dropout`, `--rfi-moments`, `--rfi-iqrm`, `--rfi-mask-grow`,
+  `--rfi-kadane-spectrum`) and turns `moments` and `iqrm` on by default at
+  their standard thresholds (4.0 and 3.0) unless the CLI or configuration file
+  sets them.
+- Candidate caps (`max_cands_per_dm`, `max_candidates`) remain per block and
+  are not scaled with block length. With 0.5 blocks on scan 0006, `--boxcar-max`
+  128 has 0 drops and 1024 drops from 115k (at 0.9) to 755.
+- The cleaner's time flags
+  and the recorder's gaps are written over in the ring with noise matched to
+  each subband's polarisations and components, in the sample encoding,
+  before any block reads them: dmt takes no time mask, and zeros would bias
+  its channel statistics. The noise is seeded per stream sample, so it does
+  not depend on how the stream is read. Cell-level strategies, fills and
+  transforms do not apply.
+- `--boxcar-max` defaults to 128 output samples in baseband mode (4096 in
+  the intensity search), unless the command line or the configuration file
+  sets it. On the first 22.9 s of scan 0006 of AGBT24B_066_01 (DM 495-525,
+  21.85 us), before channel RFI was masked, every value from 256 up
+  overflowed the pending candidates, while pure noise of the same geometry
+  was clean at 1024: wide boxcars picked up narrow-band RFI.
+- `.cand` DMs are written with six decimals in both modes. Fine coherent
+  trials can be closer than six significant digits. An intensity DM is the
+  shortest decimal of its float trial, so 411.1 is written as 411.100000.
 
 ## Dependencies
 
@@ -163,7 +267,7 @@ deliberate decision recorded here in the same change.
 
 - One helper derives the frequency axis for both dedispersion and band
   extents.
-- On GPU runs, each raw block read by psrio is uploaded once, and RFI
+- On GPU intensity runs, each raw block read by psrio is uploaded once, and RFI
   excision, normalization and the search all run on the device; the data
   block never comes back to the host. Only reductions (per-sample series,
   per-channel sums, counts) are downloaded, for decisions made by the same

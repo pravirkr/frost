@@ -27,6 +27,7 @@
 #include "lib/pipeline/engine_config.hpp"
 #include "lib/prepare/channel_stats.hpp"
 #include "lib/prepare/device_rfi.hpp"
+#include "lib/prepare/psrfits_raw.hpp"
 #include "lib/prepare/rfi_decisions.hpp"
 
 namespace frost::pipeline {
@@ -304,6 +305,17 @@ DeviceOwned device_owned(const config::PipelineConfig& cfg,
             saturating_mul(nchans, 3 * 3125 * sizeof(float) + 64),
             saturating_mul(saturating_mul(windows, nchans), per_cell)),
         saturating_add(device_rfi_chunk_bytes(cfg, nchans, gulp), poly_fixed));
+    if (const auto raw = detail::psrfits_raw_layout(source)) {
+        // DevicePsrfitsDecoder holds one raw chunk staging buffer plus the
+        // calibration arrays of the SUBINT rows one chunk touches (at least
+        // 2 MiB, the previous fixed headroom).
+        const SizeType raw_stage = saturating_add(
+            detail::psrfits_raw_chunk_bytes(*raw, gulp),
+            std::max<SizeType>(
+                detail::psrfits_raw_calibration_bytes(source, *raw, gulp),
+                2 * kMiB));
+        out.rfi_tables = saturating_add(out.rfi_tables, raw_stage);
+    }
     // The waterfall FDMTBoxcar reads: float, or with --waterfall-nbits 8
     // the codes, cleaned chunk by chunk through a float scratch of one chunk
     // and its halo. Zero-DM subtract, zdot and equalise clean the whole
@@ -332,9 +344,18 @@ MemoryEstimate gpu_host_estimate(const config::PipelineConfig& cfg,
                                  SizeType gulp,
                                  SizeType engine_bytes) {
     MemoryEstimate est;
-    const SizeType raw_per_sample =
-        saturating_mul(cfg.async_io ? 2 : 1, source.bytes_per_sample());
-    est.input_bytes = saturating_mul(raw_per_sample, gulp);
+    if (const auto raw = detail::psrfits_raw_layout(source)) {
+        // GPU raw PSRFITS path streams through a small pinned chunk ring
+        // (1 or 2 chunks) instead of holding whole float32 gulps on the host.
+        const SizeType slots = cfg.async_io ? 2 : 1;
+        est.input_bytes      = saturating_add(
+            saturating_mul(slots, detail::psrfits_raw_chunk_bytes(*raw, gulp)),
+            4 * kMiB);
+    } else {
+        const SizeType raw_per_sample =
+            saturating_mul(cfg.async_io ? 2 : 1, source.bytes_per_sample());
+        est.input_bytes = saturating_mul(raw_per_sample, gulp);
+    }
     // RFI runs on the device; the host keeps only the downloaded reductions
     // (per-sample series and flags, chunk tables).
     est.rfi_bytes =
@@ -721,15 +742,8 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
                          SizeType available_host_bytes) {
     MemoryCheck out;
     cfg.validate();
-    out.device_memory  = cfg.dedisp.device != dmt::Backend::kCPU;
-    out.gulp_requested = cfg.nsamps_gulp;
-    if (gulp_is_default && cfg.search.subband_levels > 0) {
-        const SizeType floor = floor_gulp(cfg, source);
-        if (floor < cfg.nsamps_gulp) {
-            cfg.nsamps_gulp   = floor;
-            out.subband_floor = true;
-        }
-    }
+    out.device_memory   = cfg.dedisp.device != dmt::Backend::kCPU;
+    out.gulp_requested  = cfg.nsamps_gulp;
     out.gulp_used       = cfg.nsamps_gulp;
     out.available_bytes = pool_bytes(cfg, available_bytes);
     if (out.device_memory) {
@@ -768,7 +782,39 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
         }
     };
 
-    const auto requested = planner.plan(cfg.nsamps_gulp);
+    auto requested = planner.plan(cfg.nsamps_gulp);
+    // For a default sub-band gulp, keep 262144 when it fits comfortably
+    // (<= 50% of the pool and within host memory): short gulps multiply
+    // per-call candidate emissions into host clustering on RFI-heavy bands.
+    // When 262144 is heavy for the pool (e.g. wide-band Parkes UWL depth 4),
+    // drop toward max(floor_gulp, 4 * baseline_length) before falling back to
+    // binary search down to floor_gulp.
+    if (gulp_is_default && cfg.search.subband_levels > 0 &&
+        out.available_bytes > 0 &&
+        (!requested.fits || !host_ok(requested) ||
+         requested.estimate.total_bytes > out.available_bytes / 2)) {
+        const SizeType floor = floor_gulp(cfg, source);
+        const double baseline_samps =
+            source.tsamp() > 0.0
+                ? std::ceil((4.0 * static_cast<double>(cfg.baseline_length)) /
+                            source.tsamp())
+                : 0.0;
+        const SizeType min_baseline =
+            baseline_samps > 0.0 &&
+                    baseline_samps < static_cast<double>(cfg.nsamps_gulp)
+                ? saturating_mul((static_cast<SizeType>(baseline_samps) +
+                                  kGulpRounding - 1) /
+                                     kGulpRounding,
+                                 kGulpRounding)
+                : cfg.nsamps_gulp;
+        const SizeType target = std::max(floor, min_baseline);
+        if (target < cfg.nsamps_gulp) {
+            cfg.nsamps_gulp   = target;
+            out.gulp_used     = target;
+            out.subband_floor = true;
+            requested         = planner.plan(cfg.nsamps_gulp);
+        }
+    }
     record(requested);
     out.requested_bytes = requested.estimate.total_bytes;
     // An unknown pool is not enforced: do not guess.

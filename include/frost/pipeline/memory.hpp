@@ -68,9 +68,10 @@ struct MemoryCheck {
     SizeType gulp_used      = 0;
     bool lowered            = false;
     bool device_memory      = false;
-    // A default gulp of a sub-band search starts at its floor (max_delay +
-    // boxcar_max, rounded up to 1024): frost's buffers grow with the gulp
-    // and dmt streams the blocks, so a longer gulp only buys a little speed.
+    // A default gulp of a sub-band search was shortened from 262144 because
+    // it is heavy for the memory pool (over half of it, or over host memory):
+    // to max(floor, 4 * baseline_length), where the floor is max_delay +
+    // boxcar_max rounded up to 1024.
     bool subband_floor = false;
     // FDMTBoxcar's plan at gulp_used and its budget, from
     // FDMTBoxcar::estimate_memory(): the transform path ("tree" for the

@@ -19,6 +19,7 @@
 #include <frost/pipeline/pipeline.hpp>
 
 #include "support/fake_filterbank.hpp"
+#include "support/fake_psrfits.hpp"
 #include "support/temp_dir.hpp"
 
 using frost::SizeType;
@@ -459,6 +460,115 @@ TEST_CASE("device pipeline matches CPU with 8-bit waterfall, kill masks and "
                     CHECK(cpu[r][c] == Catch::Approx(gpu[r][c]).epsilon(1e-4));
                 } else {
                     CHECK(cpu[r][c] == gpu[r][c]);
+                }
+            }
+        }
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("GPU raw PSRFITS decode matches CPU float32 search end to end",
+          "[gpu][parity][psrfits]") {
+    const auto backend = first_gpu_backend();
+    if (backend == dmt::Backend::kCPU) {
+        SKIP("no CUDA or HIP backend in this build");
+    }
+    const auto root = frost::test::unique_temp_dir("gpu_psrfits_parity");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans                                             = 64;
+    spec.nsamps                                             = 4096;
+    spec.tsamp                                              = 0.001;
+    spec.fch1                                               = 1500.0;
+    spec.foff                                               = -4.0;
+    spec.noise_sigma                                        = 6.0F;
+    const std::vector<frost::testing::InjectedPulse> pulses = {
+        {.start = 1800, .width = 4, .amplitude = 25.0F, .dm = 80.0F},
+    };
+    const auto samples        = frost::testing::fake_samples(spec, pulses);
+    constexpr SizeType kSplit = 2048;
+    auto second               = spec;
+    second.tstart =
+        spec.tstart + (static_cast<double>(kSplit) * spec.tsamp / 86400.0);
+    const std::span<const uint8_t> all(samples);
+    const auto sf_a = frost::testing::write_fake_psrfits(
+        (root / "part_a.sf").string(), spec, all.first(kSplit * spec.nchans),
+        256, 0.0);
+    const auto sf_b = frost::testing::write_fake_psrfits(
+        (root / "part_b.sf").string(), second,
+        all.subspan(kSplit * spec.nchans), 256, 0.0);
+
+    const auto run_psrfits = [&](dmt::Backend which, bool fswap, bool async_io,
+                                 SizeType waterfall_nbits,
+                                 const std::filesystem::path& out_dir) {
+        frost::config::PipelineConfig cfg;
+        cfg.input.files            = {sf_a, sf_b};
+        cfg.input.fswap            = fswap;
+        cfg.dedisp.device          = which;
+        cfg.dedisp.device_id       = 0;
+        cfg.dedisp.dm_min          = 0.0F;
+        cfg.dedisp.dm_max          = 120.0F;
+        cfg.search.boxcar_max      = 32;
+        cfg.search.detect_thresh   = 6.0F;
+        cfg.search.waterfall_nbits = waterfall_nbits;
+        cfg.rfi.moments.enabled    = true;
+        cfg.rfi.iqrm.enabled       = true;
+        cfg.rfi.zero_dm            = frost::prepare::rfi::ZeroDMMode::kPoly;
+        cfg.nsamps_gulp            = 1536; // non-NSBLK multiple across files
+        cfg.baseline_length        = 0.5F;
+        cfg.async_io               = async_io;
+        cfg.output.output_dir      = out_dir.string();
+        std::filesystem::create_directories(out_dir);
+        auto source = frost::pipeline::open_input(cfg.input);
+        {
+            frost::pipeline::Pipeline pipeline(cfg, source);
+            while (pipeline.execute() != 0) {
+            }
+        }
+        CandRows rows;
+        std::ifstream cand(out_dir / "candidates.cand");
+        REQUIRE(cand.is_open());
+        std::string line;
+        while (std::getline(cand, line)) {
+            if (line.empty() || line[0] == '#') {
+                continue;
+            }
+            std::istringstream in(line);
+            std::vector<double> row;
+            double v = 0.0;
+            while (in >> v) {
+                row.push_back(v);
+            }
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    };
+
+    for (const bool fswap : {false, true}) {
+        for (const bool async_io : {true, false}) {
+            for (const SizeType wn : {SizeType{32}, SizeType{8}}) {
+                CAPTURE(fswap, async_io, wn);
+                const std::string tag = std::string(fswap ? "f" : "n") +
+                                        (async_io ? "a" : "s") +
+                                        std::to_string(wn);
+                const auto cpu = run_psrfits(dmt::Backend::kCPU, fswap,
+                                             async_io, wn, root / ("c_" + tag));
+                const auto gpu = run_psrfits(backend, fswap, async_io, wn,
+                                             root / ("g_" + tag));
+                REQUIRE(cpu.size() == gpu.size());
+                // With --fswap the injected sweep runs the wrong way, so
+                // those runs only check that both backends agree.
+                if (!fswap) {
+                    REQUIRE_FALSE(cpu.empty());
+                }
+                for (SizeType r = 0; r < cpu.size(); ++r) {
+                    REQUIRE(cpu[r].size() == gpu[r].size());
+                    CHECK(std::abs(cpu[r][0] - gpu[r][0]) <=
+                          1.0e-3 * std::abs(cpu[r][0]));
+                    CHECK(cpu[r][1] == gpu[r][1]); // samp_idx
+                    CHECK(cpu[r][3] == gpu[r][3]); // filter_idx
+                    CHECK(cpu[r][4] == gpu[r][4]); // dm_idx
+                    CHECK(cpu[r][5] ==
+                          Catch::Approx(gpu[r][5]).epsilon(1e-4)); // dm
                 }
             }
         }

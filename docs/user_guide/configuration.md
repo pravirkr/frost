@@ -49,8 +49,6 @@ files        = []           # input files in time order (.fil, .sf/.fits or one 
 dada_key     = ""           # PSRDADA key (hex); exclusive with files
 beam         = 0            # 0-based beam of a multi-beam HDF5 file
 fswap        = false        # reverse the channel order
-psrfits_nbits = 8           # PSRFITS: 8 requantises, 32 keeps float32
-psrfits_rescale_clip = 0.0  # PSRFITS: sigma clip of the 8-bit rescale; 0 off
 
 [dedisp]
 device         = "cpu"      # cpu | cuda | hip
@@ -66,7 +64,7 @@ subband_max_snr_loss = 0.0  # (0, 1): prune sub-band trials; 0 searches all
 dm_nbits       = 32         # FDMT writes float32; only 32 is accepted
 
 [search]
-boxcar_max             = 4096          # widest matched filter, samples (<= 4096)
+boxcar_max             = 4096          # widest matched filter, samples (<= 4096; 128 in frost baseband)
 wtsp                   = 2.0           # width spacing: 2 doubles, 1 every width
 use_trapezoid          = false         # trapezoids for widths >= 3
 detect_thresh          = 6.0           # S/N threshold
@@ -74,7 +72,7 @@ peak_mode              = "per_width"   # per_width | across_widths | all
 max_candidates         = 131072        # detections per engine call
 max_cands_per_dm       = 16            # detections per plane and DM trial
 overflow_policy        = "keep_brightest" # or drop_new; keep_brightest needs max_cands_per_dm <= 1024
-max_pending_candidates = 0             # carried across gulps; 0 = max_candidates
+max_pending_candidates = 0             # carried across gulps; 0 = max_candidates, at most 1048576
 cluster                = true          # cluster and merge before writing
 cand_sep_time          = 3             # clustering tolerance in time, samples
 cand_sep_filter        = 3             # clustering tolerance in width index
@@ -90,6 +88,11 @@ output_dir     = "."
 beam           = 0          # 1-based beam in file names; 0 = from the input
 per_gulp_files = false      # one <utc>_<beam>.cand per gulp
 provenance     = false      # write run.toml
+
+[baseband]                  # read only by `frost baseband`
+# sideband   = "lower"      # required there: upper | lower
+# freq_range = [660.0, 942.0]  # MHz; absent keeps every subband
+tsamp      = 0.0            # required there: time resolution, microseconds
 
 [rfi]
 zap_chans = []              # inclusive channel ranges, e.g. [[0, 10], [250, 255]]
@@ -115,7 +118,7 @@ enabled          = false
 min_std_fraction = 0.1
 
 [rfi.moments]
-enabled      = false
+enabled      = false        # true in frost baseband unless set here
 threshold    = 4.0
 mean         = true
 std          = true
@@ -125,7 +128,7 @@ autocorr     = true
 kurtosis_max = 0.0
 
 [rfi.iqrm]
-enabled   = false
+enabled   = false           # true in frost baseband unless set here
 threshold = 3.0
 radius    = 0               # 0 = nchans / 10
 

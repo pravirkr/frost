@@ -79,16 +79,16 @@ the total false-alarm rate, or a trials-corrected significance column.
   burst in the same gulp can be crowded out the same way. The opt-in
   `--cluster-mode seeded --peak-mode across_widths` writes 1.3-1.7 times as
   many pulses (J1752: 696 instead of 410 of about 1019) and clusters 10-20
-  times faster, with 3.6-7.5 times the rows. With the default (shortest)
-  sub-band gulp the pending store overflows on these sources and the run
-  stops with a message naming a longer gulp or seeded clustering.
-- **Post-processing estimate for sub-band searches.** The estimate charges
-  about 1.8 KB per `max_candidates` + `max_pending_candidates` slot, and a
-  depth-4 search raises `max_candidates` to 2.94M on Parkes UWL: 10.4 GB
-  estimated, against 2.3 GB peak host memory measured (527k raw rows in
-  the busiest call, 69k pending). The pending limit follows the raised
-  `max_candidates` and is the largest term; a separate default needs
-  measurements on longer, RFI-heavy data, since overflow is an error.
+  times faster, with 3.6-7.5 times the rows. With the shortest
+  sub-band gulp (the default when 262144 samples is heavy for the memory
+  pool) the pending store overflows on these sources and the run stops with
+  a message naming a longer gulp or seeded clustering.
+- **Post-processing estimate for sub-band searches.** Automatic
+  `max_pending_candidates` (when left at `0`) now caps at
+  `min(max_candidates, 1048576)` and `CandidatePostprocessPlan::estimate_memory`
+  tracks the actual reserved vectors plus per-slot scratch (~2.8 GB estimated
+  vs 2.3 GB measured on depth-4 Parkes UWL, down from 10.4 GB; explicit
+  `--max-pending-candidates` values remain honoured verbatim).
 - Pending candidates can grow for as long as an excursion stays open;
   `max_pending_candidates` still fails explicitly. Decide whether long
   excursions need a splitting policy. On the skewed-window path the
@@ -225,14 +225,16 @@ processing and output stay on the host.
 Measure before optimising; none of these is known to be the current
 bottleneck on the fused engine.
 
-- Host clustering of large red-noise candidate counts per gulp is a
-  significant cost of GPU runs at `--subband-levels 2`. Device clustering
-  or a DM-binned neighbour search would remove it.
-- `SubbandDedupPlan` compares all pairs per gulp, and within-plane
-  clustering is quadratic inside a dense time window (a broadband burst at
-  every DM and width). Windowing on aligned time would bound both.
+- Within-plane clustering now uses a DM-binned CSR neighbour index (keeping
+  GPU runs on 1 host core); device clustering remains an option if depth-5
+  UWL or extreme candidate storms still bottleneck host clustering.
+- `SubbandDedupPlan` compares all pairs per gulp (measured < 0.35 s per
+  30-min scan on Effelsberg UBB depth 3); windowing on aligned time would
+  bound worst-case storms.
 - GPU runs use pageable host copies and do not overlap the next gulp's
-  FDMT/RFI with the current search. Non-default host RFI uploads a block
+  FDMT/RFI with the current search, except 8- and 16-bit search-mode
+  PSRFITS, which streams through a pinned ring and decodes the next gulp
+  on the device during the search. Non-default host RFI uploads a block
   per gulp.
 - The bandpass stage (remedian seed plus clipped refinement) is about 70%
   of default cleaning time.
@@ -248,9 +250,8 @@ self-contained library prefix). frost also works as a CPM subproject. The
 user documentation is a Sphinx site for Read the Docs. Still to do:
 
 - **Reproducible pins.** `URL_HASH` on every downloaded dependency archive;
-  a more reliable source for PSRDADA than SourceForge git. dmt is pinned to
-  tag `v0.9.0`; psrio is pinned to a `main` commit after 0.6.0 and should
-  re-pin to its next release tag.
+  a more reliable source for PSRDADA than SourceForge git. psrio is pinned
+  to tag `v0.7.5` and dmt to tag `v0.9.5`.
 - **Read the Docs pull-request builds.** Enable them on the `frost` project,
   so documentation changes are checked without CI minutes.
 - **GitHub social preview.** Upload `social-preview.png` from
@@ -280,11 +281,38 @@ matched across beams.
 
 ### Baseband search
 
-psrio reads GUPPI RAW through `psrio::formats::guppi::RawReader`, but frost
-does not yet channelise, dedisperse or search voltages. This needs design
-work: coherent versus incoherent dedispersion, channelisation (PFB) and
-detection, what RFI excision means for voltages, and whether the intensity
-pipeline is reused after detection. Write a design before starting.
+`frost baseband` searches GUPPI RAW voltages with dmt's `CohFDMTBoxcar`
+(`lib/pipeline/baseband.cpp`; design and decisions in `decisions.md`,
+"Baseband search"). The pipeline is complete and validated on CPU and CUDA:
+async double-buffered GUPPI reads, edge-aligned zero-DM RFI analysis (`n_v` =
+`n_p` in `[1, 4096]`), matched-noise time/gap replacement, per-block channel
+masks with fast histogram-refill noise tables, non-allocating memory planning
+with GPU host-memory checks, clustering and `.cand`.
+
+- **Real-data acceptance (passed, scan 0006 of AGBT24B_066_01, RTX 6000 Ada).**
+  Six coherently dispersed pulses injected into real int8 voltages with
+  stochastic rounding (DMs 500–520, widths 1–64 output samples, including
+  0.7 ms after a mask change and straddling a block seam) recover
+  91.2–95.8% of their RFI-off S/N (mean 93.4%, `|dDM| <= 0.006`), with 0
+  false alarms above 7 sigma (max 6.62 sigma, vs 30.91 sigma with RFI off)
+  and ~14.5% of channels masked on average. Full scan 0006 (68 GB, 45.8 s,
+  DM 495–525, `n_p` 64, `--boxcar-max` 128) runs in 37.4 s (1.2x real time,
+  search 7.5 s / 6.1x RT, 2.7 GiB GPU engine, 4.4 GiB peak host RSS, 0
+  candidate drops, 86 candidates, max S/N 7.07 sigma).
+- **Known limitations:**
+  - Cal-on / switched noise-diode scans (such as scan 0003 of AGBT24B_066_01,
+    with a 25 Hz diode) are not handled: the search responds to the diode edges
+    at every DM.
+  - Candidate caps (`max_cands_per_dm`, `max_candidates`) apply per block and
+    stay unscaled (`--boxcar-max` 128 default has 0 drops on scan 0006; at
+    1024 with 0.5 blocks, 755 per-DM drops occur across 116 blocks).
+
+Deferred: fine-spectrum (`n_v` 4096) CW line notches (only 0.05% of the band on
+scan 0006, already excised by `moments + iqrm`), an incoherent first pass
+(`BasebandFilterbank` into the intensity search), several DM ranges or time
+resolutions from one read of the data, two-stage search with `BasebandDechirp`
+at fine time resolution, raw-voltage cutouts of candidates, multi-beam
+baseband, DADA and PSRDADA voltages, and a ring in device memory.
 
 ### Injection mode
 
