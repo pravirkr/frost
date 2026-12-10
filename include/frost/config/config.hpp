@@ -92,7 +92,8 @@ struct SearchConfig {
     // <= 1024); kDropNew the first ones (unspecified which).
     dmt::OverflowPolicy overflow_policy = dmt::OverflowPolicy::kKeepBrightest;
     // Retained members of unfinished clusters, not just their winners.
-    // 0 uses max_candidates. Exceeding the carry bound fails explicitly.
+    // 0 uses max_candidates, capped at 1048576. Exceeding the carry bound
+    // fails explicitly.
     SizeType max_pending_candidates = 0;
     float detect_thresh             = 6.0F;
     SizeType cand_sep_time          = 3;

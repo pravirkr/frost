@@ -56,9 +56,9 @@ links successive pulses into one cluster: on CryoPAF data 26-50% of such a
 pulsar's pulses are written, and a burst in the same gulp can be crowded
 out. A shorter gulp or a larger `--max-cands-per-dm` keeps more pulses, at a
 large cost in clustering time: with `--max-cands-per-dm 128` such a search
-can fall below real time. With `--subband-levels` and the default (shortest)
+can fall below real time. With `--subband-levels` and a short
 gulp, such a source can also overflow the pending candidates and stop the
-run; set `--nsamps-gulp`. For such fields, see
+run; set a longer `--nsamps-gulp`. For such fields, see
 [Bright periodic sources](candidates.md#bright-periodic-sources).
 
 ## `snr` is the widest band's, not the brightest

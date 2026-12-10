@@ -222,19 +222,31 @@ public:
             m_host_slots.emplace_back(chunk_bytes);
         }
         m_dev_raw.resize(chunk_bytes);
-        FROST_CUDA_CHECK(
-            cudaStreamCreateWithFlags(&m_decode_stream, cudaStreamNonBlocking));
-        for (int s = 0; s < m_slots; ++s) {
-            FROST_CUDA_CHECK(cudaEventCreateWithFlags(&m_slot_free[s],
+        try {
+            FROST_CUDA_CHECK(cudaStreamCreateWithFlags(&m_decode_stream,
+                                                       cudaStreamNonBlocking));
+            for (int s = 0; s < m_slots; ++s) {
+                FROST_CUDA_CHECK(cudaEventCreateWithFlags(
+                    &m_slot_free[s], cudaEventDisableTiming));
+            }
+            FROST_CUDA_CHECK(cudaEventCreateWithFlags(&m_decode_done,
                                                       cudaEventDisableTiming));
+            FROST_CUDA_CHECK(
+                cudaEventCreateWithFlags(&m_rfi_done, cudaEventDisableTiming));
+        } catch (...) {
+            release();
+            throw;
         }
-        FROST_CUDA_CHECK(
-            cudaEventCreateWithFlags(&m_decode_done, cudaEventDisableTiming));
-        FROST_CUDA_CHECK(
-            cudaEventCreateWithFlags(&m_rfi_done, cudaEventDisableTiming));
     }
 
-    ~Impl() {
+    ~Impl() { release(); }
+
+    Impl(const Impl&)            = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    // Destroys the stream and events created so far; safe on a partially
+    // constructed decoder and never throws.
+    void release() noexcept {
         cudaSetDevice(m_device_id);
         if (m_decode_stream != nullptr) {
             cudaStreamSynchronize(m_decode_stream);
@@ -250,6 +262,12 @@ public:
         }
         if (m_rfi_done != nullptr) {
             cudaEventDestroy(m_rfi_done);
+        }
+        m_decode_stream = nullptr;
+        m_decode_done   = nullptr;
+        m_rfi_done      = nullptr;
+        for (int s = 0; s < m_slots; ++s) {
+            m_slot_free[s] = nullptr;
         }
     }
 
@@ -340,6 +358,14 @@ public:
         const float* d_off      = nullptr;
         const float* d_wts      = nullptr;
         if (m_layout.calibrated) {
+            // Growing a calibration vector frees the old device storage while
+            // the previous chunk's decode on `q` may still read it.
+            if (m_dev_segments.size() < nseg ||
+                m_dev_scales.size() < cal.scales.size() ||
+                m_dev_offsets.size() < cal.offsets.size() ||
+                m_dev_weights.size() < cal.weights.size()) {
+                FROST_CUDA_CHECK(cudaStreamSynchronize(q));
+            }
             fit_vec(m_dev_segments, nseg);
             fit_vec(m_dev_scales, cal.scales.size());
             fit_vec(m_dev_offsets, cal.offsets.size());

@@ -93,7 +93,8 @@ TEST_CASE(
                       "Pending candidate capacity exceeded; increase "
                       "max_pending_candidates or reduce candidate production "
                       "(for a bright periodic source, a longer nsamps_gulp or "
-                      "cluster_mode seeded)");
+                      "cluster_mode seeded); max_pending_candidates = 0 means "
+                      "max_candidates, at most 1048576");
     CHECK(plan.memory_usage() == reserved);
     frost::search::CandidatePostprocessPlan bounded(cfg, {8, 0.001, 1.0});
     raw.resize(1);
@@ -210,7 +211,8 @@ TEST_CASE(
                       "Pending candidate capacity exceeded; increase "
                       "max_pending_candidates or reduce candidate production "
                       "(for a bright periodic source, a longer nsamps_gulp or "
-                      "cluster_mode seeded)");
+                      "cluster_mode seeded); max_pending_candidates = 0 means "
+                      "max_candidates, at most 1048576");
 }
 
 TEST_CASE("postprocessor rejects nonfinite or degenerate observing geometry",

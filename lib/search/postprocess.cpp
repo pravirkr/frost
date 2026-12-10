@@ -32,7 +32,8 @@ namespace {
 constexpr const char* kPendingOverflow =
     "Pending candidate capacity exceeded; increase max_pending_candidates or "
     "reduce candidate production (for a bright periodic source, a longer "
-    "nsamps_gulp or cluster_mode seeded)";
+    "nsamps_gulp or cluster_mode seeded); max_pending_candidates = 0 means "
+    "max_candidates, at most 1048576";
 
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point start) {
@@ -57,6 +58,10 @@ double float_dm(float dm) {
 // <= 258k on skewed-window UWL and < 1k on UBB). Explicit
 // max_pending_candidates values are honoured verbatim.
 constexpr SizeType kDefaultPendingCap = 1'048'576;
+// A sub-band plane (subband_level > 0) whose band has fewer active channels
+// than 1/kMinActiveDenominator is skipped: narrow zap-edge slivers emit
+// single-channel artefacts. The full band (level 0) is never skipped.
+constexpr SizeType kMinActiveDenominator = 4;
 
 SizeType pending_limit(const config::SearchConfig& cfg) {
     return (cfg.max_pending_candidates != 0u)
@@ -149,7 +154,7 @@ public:
                 const SizeType span = raw.chan_end - raw.chan_begin;
                 const SizeType active =
                     active_prefix[raw.chan_end] - active_prefix[raw.chan_begin];
-                if (active * 4 < span) {
+                if (active * kMinActiveDenominator < span) {
                     continue;
                 }
             }

@@ -183,7 +183,8 @@ TEST_CASE("GPU PSRFITS raw decode matches psrio::decode_raw across layouts",
         FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
 
         // Tolerance accounts for single-precision FMA vs non-FMA rounding
-        // before cancellation of the two polarisations (D-2): ~1-2 ULPs of
+        // before cancellation of the two polarisations (docs/architecture.md,
+        // "Numerics"): ~1-2 ULPs of
         // the input-scaled product magnitude.
         const float mag_bound = (lc.nbits == 16 ? 32768.0F : 256.0F) *
                                 (lc.calibrated ? 2.5F : 1.0F);
@@ -198,6 +199,97 @@ TEST_CASE("GPU PSRFITS raw decode matches psrio::decode_raw across layouts",
         }
     }
 
+    FROST_CUDA_CHECK(cudaStreamDestroy(queue));
+}
+
+TEST_CASE("GPU PSRFITS decoder ring alternates slots over many chunks",
+          "[gpu][parity][psrfits]") {
+    if (!have_device()) {
+        SKIP("no CUDA or HIP device is visible");
+    }
+    // Small chunks on the internal decode stream, as the pipeline's reader
+    // thread uses them: both slots are refilled after wait_slot(), and the
+    // calibration buffers grow while earlier chunks may still be decoding.
+    constexpr SizeType kNchan = 193;
+    constexpr SizeType kChunk = 16;
+    RawLayout layout;
+    layout.nchan         = kNchan;
+    layout.npol          = 4;
+    layout.nbits         = 8;
+    layout.sample_bytes  = 4 * kNchan;
+    layout.pol0          = 0;
+    layout.sum           = true;
+    layout.signint       = false;
+    layout.little_endian = false;
+    layout.calibrated    = true;
+    layout.zero          = 128.0F;
+
+    const std::vector<std::vector<SizeType>> chunk_segs{
+        {16}, {9, 7}, {5, 6, 5}, {4, 4, 4, 4}, {3, 4}};
+    SizeType total = 0;
+    for (const auto& segs : chunk_segs) {
+        for (const SizeType len : segs) {
+            total += len;
+        }
+    }
+
+    std::vector<RawCalibration> cals;
+    std::vector<std::vector<std::byte>> raws;
+    std::vector<float> ref(total * kNchan, 0.0F);
+    SizeType offset = 0;
+    for (std::size_t c = 0; c < chunk_segs.size(); ++c) {
+        SizeType ns = 0;
+        for (const SizeType len : chunk_segs[c]) {
+            ns += len;
+        }
+        REQUIRE(ns <= kChunk);
+        const auto seed = static_cast<uint32_t>(c);
+        cals.push_back(make_calibration(layout, chunk_segs[c], 500 + seed));
+        raws.push_back(make_raw_bytes(layout, ns, 600 + seed));
+        psrio::formats::psrfits::decode_raw(
+            layout, raws.back(), cals.back(),
+            std::span<float>(ref.data() + (offset * kNchan), ns * kNchan));
+        offset += ns;
+    }
+
+    cudaStream_t queue = nullptr;
+    FROST_CUDA_CHECK(cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+    frost::gpu::DeviceVector<float> d_out(total * kNchan, 0.0F);
+    dmt::DeviceSpan<float> out_span(thrust::raw_pointer_cast(d_out.data()),
+                                    d_out.size(), {kBackend, 0});
+    {
+        DevicePsrfitsDecoder decoder(kBackend, 0, layout, false, kChunk, true);
+        decoder.record_rfi_done(dmt::Stream(queue));
+        decoder.wait_rfi_on_decode_stream();
+        int slot = 0;
+        offset   = 0;
+        for (std::size_t c = 0; c < raws.size(); ++c) {
+            const SizeType ns = raws[c].size() / layout.sample_bytes;
+            decoder.wait_slot(slot);
+            std::memcpy(decoder.pinned_host(slot).data(), raws[c].data(),
+                        raws[c].size());
+            decoder.decode_chunk(slot, ns, cals[c], out_span, offset);
+            offset += ns;
+            slot = 1 - slot;
+        }
+        decoder.record_decode_done();
+        decoder.wait_decode_on_stream(dmt::Stream(queue));
+    }
+
+    std::vector<float> got(total * kNchan, 0.0F);
+    FROST_CUDA_CHECK(cudaMemcpyAsync(got.data(), out_span.data(),
+                                     got.size() * sizeof(float),
+                                     cudaMemcpyDeviceToHost, queue));
+    FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
+    const float tol = 1.0e-5F * 256.0F * 2.5F;
+    for (SizeType i = 0; i < got.size(); ++i) {
+        const float diff = std::abs(got[i] - ref[i]);
+        if (diff > tol) {
+            FAIL_CHECK("mismatch at " << i << ": got " << got[i] << " ref "
+                                      << ref[i] << " (tol " << tol << ")");
+            break;
+        }
+    }
     FROST_CUDA_CHECK(cudaStreamDestroy(queue));
 }
 

@@ -899,6 +899,9 @@ private:
     search::CandidatePostprocessResult postprocess(
         const dmt::CandidateResultView& owned, SizeType searched, bool final) {
         try {
+            // No channel mask: baseband searches only the full band
+            // (validate_baseband() rejects subband_levels), and the sub-band
+            // sliver skip never applies to level 0.
             return m_postprocess.execute(owned, searched, owned.input_nsamps,
                                          final, searched);
         } catch (const std::runtime_error& e) {
@@ -910,7 +913,8 @@ private:
                 "Pending candidate capacity exceeded; increase "
                 "--max-pending-candidates or reduce candidate production (a "
                 "higher --detect-thresh, a smaller --boxcar-max or a "
-                "narrower DM range)");
+                "narrower DM range); --max-pending-candidates 0 means "
+                "--max-candidates, at most 1048576");
         }
     }
 

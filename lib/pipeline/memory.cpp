@@ -306,10 +306,14 @@ DeviceOwned device_owned(const config::PipelineConfig& cfg,
             saturating_mul(saturating_mul(windows, nchans), per_cell)),
         saturating_add(device_rfi_chunk_bytes(cfg, nchans, gulp), poly_fixed));
     if (const auto raw = detail::psrfits_raw_layout(source)) {
-        // DevicePsrfitsDecoder holds one raw chunk staging buffer plus small
-        // per-segment calibration arrays (~2 MiB headroom).
+        // DevicePsrfitsDecoder holds one raw chunk staging buffer plus the
+        // calibration arrays of the SUBINT rows one chunk touches (at least
+        // 2 MiB, the previous fixed headroom).
         const SizeType raw_stage = saturating_add(
-            detail::psrfits_raw_chunk_bytes(*raw, gulp), 2 * kMiB);
+            detail::psrfits_raw_chunk_bytes(*raw, gulp),
+            std::max<SizeType>(
+                detail::psrfits_raw_calibration_bytes(source, *raw, gulp),
+                2 * kMiB));
         out.rfi_tables = saturating_add(out.rfi_tables, raw_stage);
     }
     // The waterfall FDMTBoxcar reads: float, or with --waterfall-nbits 8

@@ -555,6 +555,8 @@ TEST_CASE("GPU raw PSRFITS decode matches CPU float32 search end to end",
                 const auto gpu = run_psrfits(backend, fswap, async_io, wn,
                                              root / ("g_" + tag));
                 REQUIRE(cpu.size() == gpu.size());
+                // With --fswap the injected sweep runs the wrong way, so
+                // those runs only check that both backends agree.
                 if (!fswap) {
                     REQUIRE_FALSE(cpu.empty());
                 }
@@ -562,7 +564,11 @@ TEST_CASE("GPU raw PSRFITS decode matches CPU float32 search end to end",
                     REQUIRE(cpu[r].size() == gpu[r].size());
                     CHECK(std::abs(cpu[r][0] - gpu[r][0]) <=
                           1.0e-3 * std::abs(cpu[r][0]));
-                    CHECK(cpu[r][1] == gpu[r][1]);
+                    CHECK(cpu[r][1] == gpu[r][1]); // samp_idx
+                    CHECK(cpu[r][3] == gpu[r][3]); // filter_idx
+                    CHECK(cpu[r][4] == gpu[r][4]); // dm_idx
+                    CHECK(cpu[r][5] ==
+                          Catch::Approx(gpu[r][5]).epsilon(1e-4)); // dm
                 }
             }
         }

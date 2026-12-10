@@ -205,8 +205,9 @@ void flag_channels_from_moments(const RfiConfig& cfg,
         // so a wide stopband (>50% of the band, e.g. UBB search1) cannot
         // collapse IQRM's lagged-difference IQR and falsely flag the passband
         // edge. Comparing against the 90th percentile of unmasked channels
-        // ignores the top 10% (high-RMS RFI) while always landing inside the
-        // passband.
+        // ignores the top 10% (high-RMS RFI); it lands inside the passband
+        // while at least ~10% of those channels are passband (below that the
+        // cut only loosens). Channels with zero RMS are masked here too.
         constexpr double kStopbandRmsFraction = 0.05;
         std::vector<double> clean_std;
         clean_std.reserve(n);

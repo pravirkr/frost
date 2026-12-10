@@ -89,6 +89,13 @@ TEST_CASE("config string loading preserves strict key and type checks",
     CHECK_THROWS_AS(
         frost::config::PipelineConfig::from_toml_string("nsamps_gulp = -1"),
         std::invalid_argument);
+    // Removed before 0.2: PSRFITS is always decoded to float32.
+    CHECK_THROWS_AS(frost::config::PipelineConfig::from_toml_string(
+                        "[input]\npsrfits_nbits = 8"),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(frost::config::PipelineConfig::from_toml_string(
+                        "[input]\npsrfits_rescale_clip = 6.0"),
+                    std::invalid_argument);
     CHECK_THROWS_AS(frost::config::PipelineConfig::from_toml_string(
                         "[dedisp]\ncoherent_dm = \"header\""),
                     std::invalid_argument);

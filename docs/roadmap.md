@@ -79,9 +79,10 @@ the total false-alarm rate, or a trials-corrected significance column.
   burst in the same gulp can be crowded out the same way. The opt-in
   `--cluster-mode seeded --peak-mode across_widths` writes 1.3-1.7 times as
   many pulses (J1752: 696 instead of 410 of about 1019) and clusters 10-20
-  times faster, with 3.6-7.5 times the rows. With the default (shortest)
-  sub-band gulp the pending store overflows on these sources and the run
-  stops with a message naming a longer gulp or seeded clustering.
+  times faster, with 3.6-7.5 times the rows. With the shortest
+  sub-band gulp (the default when 262144 samples is heavy for the memory
+  pool) the pending store overflows on these sources and the run stops with
+  a message naming a longer gulp or seeded clustering.
 - **Post-processing estimate for sub-band searches.** Automatic
   `max_pending_candidates` (when left at `0`) now caps at
   `min(max_candidates, 1048576)` and `CandidatePostprocessPlan::estimate_memory`
@@ -231,7 +232,9 @@ bottleneck on the fused engine.
   30-min scan on Effelsberg UBB depth 3); windowing on aligned time would
   bound worst-case storms.
 - GPU runs use pageable host copies and do not overlap the next gulp's
-  FDMT/RFI with the current search. Non-default host RFI uploads a block
+  FDMT/RFI with the current search, except 8- and 16-bit search-mode
+  PSRFITS, which streams through a pinned ring and decodes the next gulp
+  on the device during the search. Non-default host RFI uploads a block
   per gulp.
 - The bandpass stage (remedian seed plus clipped refinement) is about 70%
   of default cleaning time.

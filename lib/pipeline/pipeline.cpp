@@ -372,7 +372,12 @@ private:
         if (m_thread.joinable()) {
             m_thread.join();
         }
-        m_decoder.synchronize_decode_stream();
+        // Called from the destructor, possibly while an exception unwinds:
+        // a device error here must not reach std::terminate.
+        try {
+            m_decoder.synchronize_decode_stream();
+        } catch (...) {
+        }
     }
 
     void trigger(bool wait_rfi) {
@@ -427,7 +432,8 @@ private:
     }
 
     void run() {
-        // Keep PSRFITS disk reads on 1 OpenMP thread (D-4).
+        // Keep PSRFITS disk reads on 1 OpenMP thread (docs/decisions.md,
+        // "RFI and calibration").
         omp_set_num_threads(1);
         try {
             m_decoder.bind_device();
@@ -683,8 +689,10 @@ void warn_wide_broad_boxcar(const config::PipelineConfig& cfg,
     }
     const auto axis   = data_frequency_axis(source);
     const auto nchans = static_cast<SizeType>(source.nchans());
-    double f_lo       = std::numeric_limits<double>::infinity();
-    double f_hi       = 0.0;
+    // Not infinity: -ffast-math assumes no infinities (docs/architecture.md,
+    // "Numerics"). With every channel masked, f_hi > f_lo fails below.
+    double f_lo = std::numeric_limits<double>::max();
+    double f_hi = 0.0;
     for (SizeType c = 0; c < nchans; ++c) {
         if (!static_mask.empty() && static_mask[c] == 0) {
             continue;
@@ -773,8 +781,9 @@ public:
         if (!m_raw_prefetch)
 #endif
         {
-            // Keep PSRFITS host reads at 1 OpenMP thread (D-4: multi-thread
-            // pread regresses on KVM nodes while 1 thread saturates I/O).
+            // Keep PSRFITS host reads at 1 OpenMP thread (docs/decisions.md,
+            // "RFI and calibration": multi-thread pread regresses on KVM
+            // nodes while 1 thread saturates I/O).
             const int io_threads =
                 detail::is_psrfits_source(source) ? 1 : m_exec.nthreads;
             m_prefetch.emplace(source, m_block, m_stride, m_cfg.async_io,
@@ -895,7 +904,8 @@ private:
                 m_cfg.search.overflow_policy == dmt::OverflowPolicy::kDropNew
                     ? " (the first detections were kept; "
                       "--overflow-policy keep_brightest keeps the brightest)"
-                    : " (the brightest were kept)");
+                    : " (the brightest of the narrow and of the wide widths "
+                      "were kept)");
             m_overflow_warned = true;
         }
         // Host results are synchronous; device results were copied back
@@ -1018,6 +1028,12 @@ private:
                 device_waterfall = m_device_rfi->normalize_to_fdmt(
                     m_nchans, m_block, nread, m_df < 0.0,
                     m_device_buffer->stream());
+            // Sample the decoder's device buffers before the reader thread
+            // wakes and may resize them.
+            if (m_raw_prefetch) {
+                m_raw_decode_bytes = std::max(m_raw_decode_bytes,
+                                              m_raw_prefetch->device_bytes());
+            }
             // DeviceRfi is done reading its raw input buffer; overlap disk
             // reads and GPU decode of the next gulp with FDMT and clustering.
             if (m_raw_prefetch && !m_eof) {
@@ -1040,8 +1056,7 @@ private:
 #ifdef FROST_ENABLE_GPU
         if (m_device_rfi) {
             const SizeType dev_rfi_bytes =
-                m_device_rfi->memory_usage() +
-                (m_raw_prefetch ? m_raw_prefetch->device_bytes() : 0);
+                m_device_rfi->memory_usage() + m_raw_decode_bytes;
             m_profile.device_rfi_reserved_bytes =
                 std::max(m_profile.device_rfi_reserved_bytes, dev_rfi_bytes);
         }
@@ -1134,6 +1149,7 @@ private:
     // Destroyed before m_device_rfi so the reader thread finishes and
     // synchronises its decode stream before DeviceRfi frees its input buffer.
     std::optional<RawPsrfitsPrefetch> m_raw_prefetch;
+    SizeType m_raw_decode_bytes = 0;
 #endif
 };
 

@@ -72,7 +72,7 @@ peak_mode              = "per_width"   # per_width | across_widths | all
 max_candidates         = 131072        # detections per engine call
 max_cands_per_dm       = 16            # detections per plane and DM trial
 overflow_policy        = "keep_brightest" # or drop_new; keep_brightest needs max_cands_per_dm <= 1024
-max_pending_candidates = 0             # carried across gulps; 0 = max_candidates
+max_pending_candidates = 0             # carried across gulps; 0 = max_candidates, at most 1048576
 cluster                = true          # cluster and merge before writing
 cand_sep_time          = 3             # clustering tolerance in time, samples
 cand_sep_filter        = 3             # clustering tolerance in width index

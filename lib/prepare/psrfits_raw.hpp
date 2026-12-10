@@ -70,6 +70,35 @@ psrfits_raw_chunk_bytes(const psrio::formats::psrfits::RawLayout& layout,
            static_cast<SizeType>(layout.sample_bytes);
 }
 
+// Device calibration staging for one chunk: DAT_SCL and DAT_OFFS per
+// (pol, chan), DAT_WTS per chan and one RawSegment per SUBINT row the chunk
+// touches (a chunk can start mid-row and cross a file boundary).
+inline SizeType
+psrfits_raw_calibration_bytes(const psrio::BlockSource& source,
+                              const psrio::formats::psrfits::RawLayout& layout,
+                              SizeType block) noexcept {
+    using psrio::formats::psrfits::SearchFile;
+    using psrio::formats::psrfits::SearchStream;
+    if (!layout.calibrated) {
+        return 0;
+    }
+    std::uint64_t nsblk = 0;
+    if (const auto* stream = source.target<SearchStream>()) {
+        nsblk = stream->subint_samples();
+    } else if (const auto* file = source.target<SearchFile>()) {
+        nsblk = file->subint_samples();
+    }
+    const SizeType chunk = psrfits_raw_chunk_samples(layout, block);
+    const SizeType rows =
+        (nsblk > 0 ? (chunk + nsblk - 1) / static_cast<SizeType>(nsblk)
+                   : chunk) +
+        2;
+    const SizeType per_row =
+        (((2 * layout.npol) + 1) * layout.nchan * sizeof(float)) +
+        sizeof(psrio::formats::psrfits::RawSegment);
+    return rows * per_row;
+}
+
 inline SizeType read_psrfits_raw(psrio::BlockSource& source,
                                  SizeType count,
                                  std::span<std::byte> dest,

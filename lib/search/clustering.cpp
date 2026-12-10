@@ -19,6 +19,25 @@ SizeType time_reach(SizeType width, SizeType time_tol) noexcept {
     constexpr auto kMax = std::numeric_limits<SizeType>::max();
     return time_tol != 0 && width > kMax / time_tol ? kMax : width * time_tol;
 }
+
+// The DM smear test of are_coincident(), given the band's dispersive DM step
+// (> 0) and the wider boxcar of the pair. Shared with the indexed clustering
+// so both paths stay bit-identical.
+bool within_dm_smear(const Giant& a,
+                     const Giant& b,
+                     const ClusterTolerances& tol,
+                     double step,
+                     SizeType widest) noexcept {
+    const double ddm =
+        std::abs(static_cast<double>(a.dm) - static_cast<double>(b.dm));
+    double growth = 1.0;
+    if (tol.snr_floor > 0.0) {
+        const double ratio =
+            static_cast<double>(std::max(a.snr, b.snr)) / tol.snr_floor;
+        growth = std::max(1.0, std::sqrt(std::max(0.0, (ratio * ratio) - 1.0)));
+    }
+    return ddm <= tol.dm_smear * static_cast<double>(widest) * step * growth;
+}
 } // namespace
 
 bool are_coincident(const Giant& a,
@@ -53,17 +72,9 @@ bool are_coincident(const Giant& a,
     if (!(step > 0.0)) {
         return true; // no dispersive delay to scale by
     }
-    const double widest = static_cast<double>(
+    return within_dm_smear(
+        a, b, tol, step,
         std::max(giant_boxcar_width(a), giant_boxcar_width(b)));
-    const double ddm =
-        std::abs(static_cast<double>(a.dm) - static_cast<double>(b.dm));
-    double growth = 1.0;
-    if (tol.snr_floor > 0.0) {
-        const double ratio =
-            static_cast<double>(std::max(a.snr, b.snr)) / tol.snr_floor;
-        growth = std::max(1.0, std::sqrt(std::max(0.0, (ratio * ratio) - 1.0)));
-    }
-    return ddm <= tol.dm_smear * widest * step * growth;
 }
 
 namespace {
@@ -208,17 +219,7 @@ ClusterLabelPlan::execute(std::span<const Giant> candidates,
         if (!(step > 0.0)) {
             return true;
         }
-        const double ddm =
-            std::abs(static_cast<double>(a.dm) - static_cast<double>(b.dm));
-        double growth = 1.0;
-        if (tol.snr_floor > 0.0) {
-            const double ratio =
-                static_cast<double>(std::max(a.snr, b.snr)) / tol.snr_floor;
-            growth =
-                std::max(1.0, std::sqrt(std::max(0.0, (ratio * ratio) - 1.0)));
-        }
-        return ddm <=
-               tol.dm_smear * static_cast<double>(widest) * step * growth;
+        return within_dm_smear(a, b, tol, step, widest);
     };
 
     if (m_mode == ClusterMode::kChain) {

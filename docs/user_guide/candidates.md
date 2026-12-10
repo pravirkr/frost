@@ -71,8 +71,9 @@ Parkes UWL FRB at S/N 54 gave about ten rows above S/N 40). Do not use
 `across_widths` with the default clustering in such a field: it can join a
 burst to the pulsar's wing cluster.
 
-With `--subband-levels` and the default (shortest) gulp, a bright pulsar
-keeps chained clusters open across many short gulps; frost then stops
+With `--subband-levels` and a short gulp (the default shortens it when
+262144 samples is heavy for the memory pool), a bright pulsar keeps
+chained clusters open across many short gulps; frost then stops
 with "Pending candidate capacity exceeded". Set a longer gulp (for
 example `--nsamps-gulp 65536`) or use seeded clustering.
 
@@ -81,8 +82,8 @@ example `--nsamps-gulp 65536`) or use seeded clustering.
 A pulse near the end of a gulp may continue into the next one. frost holds
 unfinished clusters until no later detection can join them, then writes
 them. `--max-pending-candidates` bounds how many detections are held
-(default 0, meaning the same as `--max-candidates`); exceeding it stops the
-run with an error rather than dropping candidates.
+(default 0, meaning the same as `--max-candidates` but at most 1048576);
+exceeding it stops the run with an error rather than dropping candidates.
 
 Sub-band rows wait longer. A narrow sub-band times a pulse at its own
 lowest frequency, up to one dispersion delay before the full band does,

@@ -21,7 +21,7 @@ namespace frost::pipeline::device {
  * Stokes-I gulp buffer (`[sample][channel]`, with optional channel reversal
  * for `--fswap`).
  *
- * When constructed with `async_stream == true`, owns a dedicated non-blocking
+ * When constructed with `double_buffer == true`, owns a dedicated non-blocking
  * device stream and events so a background reader thread can overlap disk
  * reads, H2D transfers and GPU decode of gulp N+1 with FDMTBoxcar and host
  * clustering of gulp N, synchronising against `DeviceRfi`'s input buffer via

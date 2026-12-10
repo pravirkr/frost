@@ -319,8 +319,8 @@ int main(int argc, char** argv) {
                    "device memory on GPU); 0 automatic");
     app.add_option("--max-pending-candidates",
                    cfg.search.max_pending_candidates,
-                   "Cross-gulp candidate capacity; 0 uses max-candidates "
-                   "(exceeding it fails)");
+                   "Cross-gulp candidate capacity; 0 uses max-candidates, "
+                   "at most 1048576 (exceeding it fails)");
     app.add_flag("--provenance,!--no-provenance", cfg.output.provenance,
                  "Write effective configuration and run metadata to run.toml");
     app.add_flag("--profile,!--no-profile", cfg.profile,
@@ -616,8 +616,8 @@ int main(int argc, char** argv) {
         ->check(CLI::IsMember({"drop_new", "keep_brightest"}));
     bb->add_option("--max-pending-candidates",
                    cfg.search.max_pending_candidates,
-                   "Cross-block candidate capacity; 0 uses max-candidates "
-                   "(exceeding it fails)");
+                   "Cross-block candidate capacity; 0 uses max-candidates, "
+                   "at most 1048576 (exceeding it fails)");
     bb->add_option("--cand-sep-time", cfg.search.cand_sep_time,
                    "Min candidate separation in time (samples)");
     bb->add_option("--cand-sep-filter", cfg.search.cand_sep_filter,
@@ -908,9 +908,10 @@ int main(int argc, char** argv) {
                 return static_cast<double>(bytes) / 1073741824.0;
             };
             if (memory.subband_floor) {
-                spdlog::info("Sub-band search: nsamps_gulp {} (the shortest "
-                             "the dispersion delay allows) instead of {}; set "
-                             "--nsamps-gulp for a longer, slightly faster one",
+                spdlog::info("Sub-band search: nsamps_gulp {} instead of {} "
+                             "(the default is heavy for this memory pool; at "
+                             "least the dispersion delay and four calibration "
+                             "windows); set --nsamps-gulp to override",
                              cfg.nsamps_gulp, memory.gulp_requested);
             }
             if (memory.lowered) {
