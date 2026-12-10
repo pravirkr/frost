@@ -310,8 +310,12 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
                     search.max_boxcar       = cfg.search.boxcar_max;
                     search.max_candidates   = cfg.search.max_candidates;
                     search.max_cands_per_dm = cfg.search.max_cands_per_dm;
-                    search.overflow_policy  = cfg.search.overflow_policy;
-                    search.per_call_masks   = true;
+                    search.overflow_policy =
+                        cfg.search.overflow_policy ==
+                                dmt::OverflowPolicy::kKeepBrightest
+                            ? dmt::OverflowPolicy::kKeepBrightestByWidth
+                            : cfg.search.overflow_policy;
+                    search.per_call_masks = true;
                     if (nbits == 8) {
                         // Codes 128 + 8 z: unit noise is 8 codes, plus the
                         // rounding's 1/12 code^2.

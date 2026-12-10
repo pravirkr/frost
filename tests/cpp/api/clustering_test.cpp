@@ -334,3 +334,84 @@ TEST_CASE("Seeded clustering keeps the pulses of a bright periodic source "
         }
     }
 }
+
+TEST_CASE("DM-binned clustering matches pairwise oracle on wide DM ranges",
+          "[clustering]") {
+    // 1200 candidates spanning 9000 DM trials (exercises multi-bin CSR path
+    // with tol.dm_tol << dm_span) for both kChain and kSeeded.
+    std::vector<Giant> cands;
+    cands.reserve(1200);
+    unsigned state  = 9876543U;
+    const auto next = [&state](unsigned mod) {
+        state = (state * 1664525U) + 1013904223U;
+        return (state >> 8U) % mod;
+    };
+    for (int i = 0; i < 1200; ++i) {
+        Giant g      = uwl_giant(6.0F + (static_cast<float>(next(300)) / 10.0F),
+                                 next(4000), next(9000));
+        g.filter_idx = next(6);
+        g.filter_width = SizeType{1} << g.filter_idx;
+        cands.push_back(g);
+    }
+    const std::size_t n = cands.size();
+    for (const auto& tol :
+         {ClusterTolerances{3, 3, 200}, ClusterTolerances{3, 3, 0},
+          ClusterTolerances{3, 3, 120, 8.0, 512.0e-6}}) {
+        // Pairwise chain reference.
+        std::vector<SizeType> parent(n);
+        for (SizeType i = 0; i < n; ++i) {
+            parent[i] = i;
+        }
+        const auto root = [&](SizeType x) {
+            while (parent[x] != x) {
+                x = parent[x];
+            }
+            return x;
+        };
+        for (SizeType i = 0; i < n; ++i) {
+            for (SizeType j = i + 1; j < n; ++j) {
+                if (frost::search::are_coincident(cands[i], cands[j], tol)) {
+                    const SizeType a = root(i);
+                    const SizeType b = root(j);
+                    if (a != b) {
+                        parent[std::max(a, b)] = std::min(a, b);
+                    }
+                }
+            }
+        }
+        const auto chain =
+            ClusterLabelPlan{ClusterMode::kChain}.execute(cands, tol);
+        for (SizeType i = 0; i < n; ++i) {
+            REQUIRE(chain[i] == root(i));
+        }
+
+        // Pairwise seeded reference.
+        std::vector<SizeType> order(n);
+        for (SizeType i = 0; i < n; ++i) {
+            order[i] = i;
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [&](SizeType a, SizeType b) {
+                             return cands[a].snr > cands[b].snr;
+                         });
+        std::vector<SizeType> ref_seeded(n);
+        std::vector<uint8_t> claimed(n, 0);
+        for (const SizeType seed : order) {
+            if (claimed[seed] != 0) {
+                continue;
+            }
+            claimed[seed]    = 1;
+            ref_seeded[seed] = seed;
+            for (SizeType j = 0; j < n; ++j) {
+                if (claimed[j] == 0 &&
+                    frost::search::are_coincident(cands[seed], cands[j], tol)) {
+                    claimed[j]    = 1;
+                    ref_seeded[j] = seed;
+                }
+            }
+        }
+        const auto seeded =
+            ClusterLabelPlan{ClusterMode::kSeeded}.execute(cands, tol);
+        REQUIRE(seeded == ref_seeded);
+    }
+}

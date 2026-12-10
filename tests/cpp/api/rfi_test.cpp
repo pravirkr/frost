@@ -1294,3 +1294,43 @@ TEST_CASE("RFI planning bounds persistent workspace and scales with geometry",
     bigger.max_nsamps *= 2;
     CHECK(RFICleaner::estimate_memory(cfg, bigger, 0.1F, 4) > estimate);
 }
+
+TEST_CASE("IQRM masks out-of-band receiver rolloff even when >50% of the band "
+          "is attenuated",
+          "[rfi][iqrm]") {
+    constexpr SizeType kNsamps = 1024;
+    constexpr SizeType kNchans = 128;
+    // 84 of 128 channels (66%, like UBB search1) sit 200x below passband RMS;
+    // remaining 44 channels span a healthy 3x bandpass slope (0.6..1.8).
+    std::mt19937 rng(123);
+    std::normal_distribution<float> unit(0.0F, 1.0F);
+    std::vector<uint8_t> bytes(kNsamps * kNchans * sizeof(float));
+    for (SizeType t = 0; t < kNsamps; ++t) {
+        for (SizeType c = 0; c < kNchans; ++c) {
+            const float sigma =
+                c < 84 ? 0.005F
+                       : 0.6F + (1.2F * static_cast<float>(c - 84) / 43.0F);
+            const float v = sigma * unit(rng);
+            std::memcpy(bytes.data() + (((t * kNchans) + c) * sizeof(float)),
+                        &v, sizeof(float));
+        }
+    }
+    BlockLayout layout;
+    layout.nchans     = kNchans;
+    layout.max_nsamps = kNsamps;
+    layout.dtype      = DataType::kFloat32;
+    layout.tsamp      = 1.0e-3;
+    layout.f0         = 726.0;
+    layout.df         = 5.85;
+    RfiConfig cfg;
+    cfg.iqrm.enabled = true;
+    RFICleaner cleaner(cfg, layout, 0.25F);
+    (void)cleaner.execute_normalized(bytes);
+    const auto mask = cleaner.channel_mask();
+    for (SizeType c = 0; c < 84; ++c) {
+        CHECK(mask[c] == 0);
+    }
+    for (SizeType c = 84; c < kNchans; ++c) {
+        CHECK(mask[c] == 1);
+    }
+}

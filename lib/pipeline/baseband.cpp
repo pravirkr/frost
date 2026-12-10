@@ -292,7 +292,7 @@ make_cohfdmt_config(const config::PipelineConfig& cfg,
     b.peak_mode        = cfg.search.peak_mode;
     b.max_candidates   = cfg.search.max_candidates;
     b.max_cands_per_dm = cfg.search.max_cands_per_dm;
-    b.overflow_policy  = cfg.search.overflow_policy;
+    b.overflow_policy = engine::dmt_overflow_policy(cfg.search.overflow_policy);
     return out;
 }
 

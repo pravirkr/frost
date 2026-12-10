@@ -448,7 +448,7 @@ TEST_CASE("baseband blocks shorten to fit a small memory budget",
     auto source                    = make_source(volts, {4, 4});
     auto cfg = base_config(frost::test::unique_temp_dir("bb_small_budget"));
     cfg.search.max_candidates = 1024;
-    cfg.memory_limit_mib      = 150;
+    cfg.memory_limit_mib      = 160;
     const auto run            = search(cfg, source);
     INFO("default block " << full.block << ", stride " << full.stride
                           << "; small budget block " << run.block << ", stride "

@@ -76,22 +76,6 @@ SizeType find_root(std::vector<SizeType>& parent, SizeType x) {
     return x;
 }
 
-void unite(std::vector<SizeType>& parent, SizeType a, SizeType b) {
-    a = find_root(parent, a);
-    b = find_root(parent, b);
-    if (a == b) {
-        return;
-    }
-    // Keep the smaller index as root: the root is then always the smallest
-    // index of its component, so the labels do not depend on the order in
-    // which pairs are visited.
-    if (a < b) {
-        parent[b] = a;
-    } else {
-        parent[a] = b;
-    }
-}
-
 // Largest sample distance at which two giants can coincide: the time
 // tolerance scales with the wider boxcar of the pair.
 SizeType max_time_reach(std::span<const Giant> candidates, SizeType time_tol) {
@@ -113,71 +97,181 @@ ClusterLabelPlan::execute(std::span<const Giant> candidates,
     if (n < 2) {
         return labels;
     }
+    constexpr auto kMax  = std::numeric_limits<SizeType>::max();
     const SizeType reach = max_time_reach(candidates, tol.time_tol);
 
-    // Indices by sample, so a giant only meets those inside the window.
+    // Sort indices by sample once; stable counting-sort into DM bins below
+    // preserves ascending sample order inside every bin.
     std::vector<SizeType> by_time(n);
     std::iota(by_time.begin(), by_time.end(), SizeType{0});
     std::stable_sort(by_time.begin(), by_time.end(),
                      [&](SizeType a, SizeType b) {
                          return candidates[a].samp_idx < candidates[b].samp_idx;
                      });
-    const auto samp = [&](SizeType rank) {
-        return candidates[by_time[rank]].samp_idx;
+
+    SizeType min_dm = candidates[0].dm_idx;
+    SizeType max_dm = min_dm;
+    for (SizeType i = 1; i < n; ++i) {
+        min_dm = std::min(min_dm, candidates[i].dm_idx);
+        max_dm = std::max(max_dm, candidates[i].dm_idx);
+    }
+    const SizeType dm_span = max_dm - min_dm;
+    SizeType bin_width     = dm_span == 0 ? 1 : dm_span + 1;
+    SizeType nbins         = 1;
+    if (n >= 64 && dm_span > 0 && tol.dm_tol < dm_span) {
+        constexpr SizeType kTargetBinWidth = 64;
+        constexpr SizeType kMaxBins        = 4096;
+        bin_width =
+            std::max<SizeType>(1, std::min(tol.dm_tol, kTargetBinWidth));
+        if (dm_span / bin_width >= kMaxBins) {
+            bin_width = (dm_span / kMaxBins) + 1;
+        }
+        nbins = (dm_span / bin_width) + 1;
+    }
+    const auto bin_of = [&](SizeType dm_idx) noexcept -> SizeType {
+        return nbins == 1 ? 0 : (dm_idx - min_dm) / bin_width;
+    };
+    const auto dm_bin_range =
+        [&](SizeType dm_idx) noexcept -> std::pair<SizeType, SizeType> {
+        if (nbins == 1) {
+            return {0, 0};
+        }
+        const SizeType lo_dm = dm_idx > tol.dm_tol ? dm_idx - tol.dm_tol : 0;
+        const SizeType hi_dm = tol.dm_tol > kMax - dm_idx
+                                   ? max_dm
+                                   : std::min(max_dm, dm_idx + tol.dm_tol);
+        const SizeType b_lo = lo_dm > min_dm ? (lo_dm - min_dm) / bin_width : 0;
+        const SizeType b_hi =
+            hi_dm >= min_dm ? std::min(nbins - 1, (hi_dm - min_dm) / bin_width)
+                            : 0;
+        return {b_lo, b_hi};
+    };
+
+    // CSR layout grouped by DM bin, with each bin ordered by ascending
+    // samp_idx so time-window queries binary-search only nearby DM bins.
+    std::vector<SizeType> bin_begin(nbins + 1, 0);
+    for (SizeType i = 0; i < n; ++i) {
+        ++bin_begin[bin_of(candidates[i].dm_idx) + 1];
+    }
+    for (SizeType b = 0; b < nbins; ++b) {
+        bin_begin[b + 1] += bin_begin[b];
+    }
+    std::vector<SizeType> cursor = bin_begin;
+    std::vector<SizeType> b_orig(n);
+    std::vector<SizeType> b_samp(n);
+    std::vector<SizeType> b_dm(n);
+    std::vector<SizeType> b_filter(n);
+    std::vector<SizeType> b_width(n);
+    for (const SizeType orig : by_time) {
+        const Giant& g     = candidates[orig];
+        const SizeType pos = cursor[bin_of(g.dm_idx)]++;
+        b_orig[pos]        = orig;
+        b_samp[pos]        = g.samp_idx;
+        b_dm[pos]          = g.dm_idx;
+        b_filter[pos]      = g.filter_idx;
+        b_width[pos]       = giant_boxcar_width(g);
+    }
+
+    // Precompute the per-plane dispersive DM step when all candidates share one
+    // subband (the common case inside postprocess) so the inner loop avoids
+    // repeated subband_dm_step() divisions while staying bit-identical.
+    const bool use_dm_smear = tol.dm_smear > 0.0 && tol.tsamp > 0.0;
+    bool uniform_band       = use_dm_smear;
+    const float ref_f_low   = candidates[0].f_low;
+    const float ref_f_high  = candidates[0].f_high;
+    if (uniform_band) {
+        for (SizeType i = 1; i < n; ++i) {
+            if (candidates[i].f_low != ref_f_low ||
+                candidates[i].f_high != ref_f_high) {
+                uniform_band = false;
+                break;
+            }
+        }
+    }
+    const double uniform_step =
+        uniform_band ? subband_dm_step(ref_f_low, ref_f_high,
+                                       static_cast<float>(tol.tsamp))
+                     : 0.0;
+    const auto coincident_pair = [&](const Giant& a, const Giant& b,
+                                     SizeType widest) noexcept -> bool {
+        if (a.plane != b.plane || a.chan_begin != b.chan_begin ||
+            a.chan_end != b.chan_end) {
+            return false;
+        }
+        if (!use_dm_smear || abs_diff(a.dm_idx, b.dm_idx) <= 1) {
+            return true;
+        }
+        const double step =
+            uniform_band ? uniform_step
+                         : subband_dm_step(a.f_low, a.f_high,
+                                           static_cast<float>(tol.tsamp));
+        if (!(step > 0.0)) {
+            return true;
+        }
+        const double ddm =
+            std::abs(static_cast<double>(a.dm) - static_cast<double>(b.dm));
+        double growth = 1.0;
+        if (tol.snr_floor > 0.0) {
+            const double ratio =
+                static_cast<double>(std::max(a.snr, b.snr)) / tol.snr_floor;
+            growth =
+                std::max(1.0, std::sqrt(std::max(0.0, (ratio * ratio) - 1.0)));
+        }
+        return ddm <=
+               tol.dm_smear * static_cast<double>(widest) * step * growth;
     };
 
     if (m_mode == ClusterMode::kChain) {
-        // Pair (i, j) is tested once, from the wider giant (ties: the
-        // lower rank), over that giant's own time window. The window of a
-        // narrow giant then never grows to that of the widest boxcar, and
-        // the scan streams over compact time-ordered arrays.
-        std::vector<SizeType> r_samp(n);
-        std::vector<SizeType> r_dm(n);
-        std::vector<SizeType> r_filter(n);
-        std::vector<SizeType> r_width(n);
-        for (SizeType r = 0; r < n; ++r) {
-            const Giant& g = candidates[by_time[r]];
-            r_samp[r]      = static_cast<SizeType>(g.samp_idx);
-            r_dm[r]        = static_cast<SizeType>(g.dm_idx);
-            r_filter[r]    = static_cast<SizeType>(g.filter_idx);
-            r_width[r]     = giant_boxcar_width(g);
-        }
+        // Pair (pos, q) is tested once from the wider giant (ties: the lower
+        // CSR index), over that giant's own time window and only across DM
+        // bins within tol.dm_tol. Because unite() always chooses the smaller
+        // original index as root, component labels are independent of pair
+        // order.
         std::vector<SizeType> parent = labels;
-        const auto test              = [&](SizeType r, SizeType q) {
-            const auto ddm =
-                r_dm[r] > r_dm[q] ? r_dm[r] - r_dm[q] : r_dm[q] - r_dm[r];
-            const auto dfl = r_filter[r] > r_filter[q]
-                                 ? r_filter[r] - r_filter[q]
-                                 : r_filter[q] - r_filter[r];
-            if (ddm > tol.dm_tol || dfl > tol.filter_tol) {
-                return;
-            }
-            const SizeType i = by_time[r];
-            const SizeType j = by_time[q];
-            // Already one cluster: the (costlier) full test cannot change it.
-            if (find_root(parent, i) != find_root(parent, j) &&
-                are_coincident(candidates[i], candidates[j], tol)) {
-                unite(parent, i, j);
-            }
-        };
-        for (SizeType r = 0; r < n; ++r) {
-            const SizeType w       = r_width[r];
-            const SizeType own     = time_reach(w, tol.time_tol);
-            const SizeType reach_r = std::min(own, reach);
-            for (SizeType q = r + 1; q < n; ++q) {
-                if (r_samp[q] - r_samp[r] > reach_r) {
-                    break;
+        for (SizeType pos = 0; pos < n; ++pos) {
+            const SizeType w        = b_width[pos];
+            const SizeType own      = time_reach(w, tol.time_tol);
+            const SizeType reach_r  = std::min(own, reach);
+            const SizeType s        = b_samp[pos];
+            const SizeType s_lo     = s > reach_r ? s - reach_r : 0;
+            const SizeType s_hi     = reach_r > kMax - s ? kMax : s + reach_r;
+            const SizeType d        = b_dm[pos];
+            const SizeType f        = b_filter[pos];
+            const SizeType i        = b_orig[pos];
+            const Giant& gi         = candidates[i];
+            SizeType root_i         = find_root(parent, i);
+            const auto [b_lo, b_hi] = dm_bin_range(d);
+            for (SizeType nb = b_lo; nb <= b_hi; ++nb) {
+                const auto begin = bin_begin[nb];
+                const auto end   = bin_begin[nb + 1];
+                if (begin == end) {
+                    continue;
                 }
-                if (r_width[q] <= w) {
-                    test(r, q);
-                }
-            }
-            for (SizeType q = r; q-- > 0;) {
-                if (r_samp[r] - r_samp[q] > reach_r) {
-                    break;
-                }
-                if (r_width[q] < w) {
-                    test(r, q);
+                const auto first = static_cast<SizeType>(
+                    std::lower_bound(
+                        b_samp.begin() + static_cast<std::ptrdiff_t>(begin),
+                        b_samp.begin() + static_cast<std::ptrdiff_t>(end),
+                        s_lo) -
+                    b_samp.begin());
+                for (SizeType q = first; q < end && b_samp[q] <= s_hi; ++q) {
+                    if (b_width[q] > w || (b_width[q] == w && q <= pos)) {
+                        continue;
+                    }
+                    if (abs_diff(d, b_dm[q]) > tol.dm_tol ||
+                        abs_diff(f, b_filter[q]) > tol.filter_tol) {
+                        continue;
+                    }
+                    const SizeType j      = b_orig[q];
+                    const SizeType root_j = find_root(parent, j);
+                    if (root_i != root_j &&
+                        coincident_pair(gi, candidates[j], w)) {
+                        if (root_i < root_j) {
+                            parent[root_j] = root_i;
+                        } else {
+                            parent[root_i] = root_j;
+                            root_i         = root_j;
+                        }
+                    }
                 }
             }
         }
@@ -194,32 +288,48 @@ ClusterLabelPlan::execute(std::span<const Giant> candidates,
         return candidates[a].snr > candidates[b].snr;
     });
     std::vector<uint8_t> assigned(n, 0);
-    // Rank of each giant in `by_time`, to start the window at the seed.
-    std::vector<SizeType> rank_of(n);
-    for (SizeType r = 0; r < n; ++r) {
-        rank_of[by_time[r]] = r;
-    }
     for (const SizeType seed : by_snr) {
         if (assigned[seed] != 0) {
             continue;
         }
-        assigned[seed]      = 1;
-        labels[seed]        = seed;
-        const SizeType rank = rank_of[seed];
-        const SizeType s0   = candidates[seed].samp_idx;
-        const auto claim    = [&](SizeType q) {
-            const SizeType j = by_time[q];
-            if (assigned[j] == 0 &&
-                are_coincident(candidates[seed], candidates[j], tol)) {
-                assigned[j] = 1;
-                labels[j]   = seed;
+        assigned[seed]          = 1;
+        labels[seed]            = seed;
+        const Giant& g_seed     = candidates[seed];
+        const SizeType s0       = g_seed.samp_idx;
+        const SizeType d0       = g_seed.dm_idx;
+        const SizeType f0       = g_seed.filter_idx;
+        const SizeType w0       = giant_boxcar_width(g_seed);
+        const SizeType s_lo     = s0 > reach ? s0 - reach : 0;
+        const SizeType s_hi     = reach > kMax - s0 ? kMax : s0 + reach;
+        const auto [b_lo, b_hi] = dm_bin_range(d0);
+        for (SizeType nb = b_lo; nb <= b_hi; ++nb) {
+            const auto begin = bin_begin[nb];
+            const auto end   = bin_begin[nb + 1];
+            if (begin == end) {
+                continue;
             }
-        };
-        for (SizeType q = rank + 1; q < n && samp(q) - s0 <= reach; ++q) {
-            claim(q);
-        }
-        for (SizeType q = rank; q-- > 0 && s0 - samp(q) <= reach;) {
-            claim(q);
+            const auto first = static_cast<SizeType>(
+                std::lower_bound(
+                    b_samp.begin() + static_cast<std::ptrdiff_t>(begin),
+                    b_samp.begin() + static_cast<std::ptrdiff_t>(end), s_lo) -
+                b_samp.begin());
+            for (SizeType q = first; q < end && b_samp[q] <= s_hi; ++q) {
+                if (abs_diff(d0, b_dm[q]) > tol.dm_tol ||
+                    abs_diff(f0, b_filter[q]) > tol.filter_tol) {
+                    continue;
+                }
+                const SizeType widest = std::max(w0, b_width[q]);
+                if (abs_diff(s0, b_samp[q]) >
+                    time_reach(widest, tol.time_tol)) {
+                    continue;
+                }
+                const SizeType j = b_orig[q];
+                if (assigned[j] == 0 &&
+                    coincident_pair(g_seed, candidates[j], widest)) {
+                    assigned[j] = 1;
+                    labels[j]   = seed;
+                }
+            }
         }
     }
     return labels;

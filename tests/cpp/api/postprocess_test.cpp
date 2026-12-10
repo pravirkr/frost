@@ -557,3 +557,63 @@ TEST_CASE("parallel per-plane clustering matches single-threaded output",
         }
     }
 }
+
+TEST_CASE("post-processing skips heavily-masked sub-band slivers but keeps "
+          "full band",
+          "[postprocess][subband]") {
+    frost::config::SearchConfig cfg;
+    cfg.boxcar_max     = 16;
+    cfg.subband_levels = 1;
+    frost::search::CandidatePostprocessPlan plan(cfg, {16, 0.001, 1.0, 1000.0});
+
+    // 13 of 16 channels masked: full band has 18.75% active (kept because
+    // level 0 is never suppressed); lower half [0, 8) has 1/8 = 12.5% active
+    // (< 25%, dropped); upper half [8, 16) has 2/8 = 25% active (kept).
+    std::vector<uint8_t> mask(16, 0);
+    mask[0] = 1;
+    mask[8] = 1;
+    mask[9] = 1;
+
+    auto full          = peak();
+    full.peak_sample   = 200;
+    full.begin_sample  = 200;
+    full.end_sample    = 200;
+    full.chan_begin    = 0;
+    full.chan_end      = 16;
+    full.f_low_mhz     = 1000.0F;
+    full.f_high_mhz    = 1016.0F;
+    full.subband_level = 0;
+    full.subband_idx   = 0;
+
+    auto sliver          = full;
+    sliver.peak_sample   = 800;
+    sliver.begin_sample  = 800;
+    sliver.end_sample    = 800;
+    sliver.chan_begin    = 0;
+    sliver.chan_end      = 8;
+    sliver.f_high_mhz    = 1008.0F;
+    sliver.subband_level = 1;
+    sliver.subband_idx   = 0;
+
+    auto kept_sub          = full;
+    kept_sub.peak_sample   = 1400;
+    kept_sub.begin_sample  = 1400;
+    kept_sub.end_sample    = 1400;
+    kept_sub.chan_begin    = 8;
+    kept_sub.chan_end      = 16;
+    kept_sub.f_low_mhz     = 1008.0F;
+    kept_sub.f_high_mhz    = 1016.0F;
+    kept_sub.subband_level = 1;
+    kept_sub.subband_idx   = 1;
+
+    const auto out = plan.execute(view({full, sliver, kept_sub}), 2000, 2000,
+                                  true, 2000, mask);
+    REQUIRE(out.candidates.size() == 2);
+    CHECK(out.candidates[0].samp_idx == 200);
+    CHECK(out.candidates[1].samp_idx == 1400);
+
+    std::vector<uint8_t> bad_mask(8, 1);
+    CHECK_THROWS_AS(
+        plan.execute(view({full}), 2000, 2000, true, 2000, bad_mask),
+        std::invalid_argument);
+}
