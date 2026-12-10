@@ -1005,6 +1005,8 @@ std::string to_string(dmt::OverflowPolicy policy) {
         return "drop_new";
     case dmt::OverflowPolicy::kKeepBrightest:
         return "keep_brightest";
+    case dmt::OverflowPolicy::kKeepBrightestByWidth:
+        break;
     }
     throw std::invalid_argument("Invalid overflow_policy");
 }
