@@ -3,12 +3,8 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
-#include <string_view>
 #include <type_traits>
-#include <unordered_map>
-#include <vector>
 
 #include <psrio/common/types.hpp>
 
@@ -21,27 +17,6 @@ using ComplexType = std::complex<float>;
 
 template <typename T>
 concept Arithmetic = std::is_arithmetic_v<T>;
-
-template <typename T>
-concept IntegralDataType = std::is_integral_v<T>;
-
-/**
- * @enum BasebandDataOrder
- * @brief Describes the data order for different unpacking methods.
- *
- */
-enum class BasebandDataOrder : uint8_t {
-    kPRITF, /**< Polarisation-Real/Imag-time-frequency */
-    kFTPRI, /**< Frequency-Time-Polarisation-Real/Imag */
-    kRITFP, /**< Real/Imag-time-frequency-Polarisation */
-};
-
-static const std::unordered_map<std::string_view, BasebandDataOrder>
-    kBasebandDataOrderMap = {
-        {"FTPRI", BasebandDataOrder::kFTPRI},
-        {"PRITF", BasebandDataOrder::kPRITF},
-        {"RITFP", BasebandDataOrder::kRITFP},
-};
 
 /**
  * @enum DataType

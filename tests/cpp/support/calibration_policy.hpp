@@ -8,7 +8,7 @@
 #include <frost/prepare/spectra.hpp>
 
 #include "lib/cpu/bandpass_kernels.hpp"
-#include "lib/prepare/bandpass_sampling.hpp"
+#include "lib/prepare/channel_stats.hpp"
 
 #include "support/calibration.hpp"
 

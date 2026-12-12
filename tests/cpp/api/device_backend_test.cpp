@@ -19,16 +19,15 @@ namespace {
 
 DedispPlanConfig tiny_plan() {
     DedispPlanConfig cfg;
-    cfg.nchans         = 8;
-    cfg.dt             = 1.0e-3F;
-    cfg.f0             = 1500.0F;
-    cfg.df             = -1.0F;
-    cfg.dm_min         = 0.0F;
-    cfg.dm_max         = 10.0F;
-    cfg.dm_pulse_width = 1000.0F;
-    cfg.dm_tol         = 1.25F;
-    cfg.dm_dtype       = frost::DataType::kFloat32;
-    cfg.block_nsamps   = 64;
+    cfg.nchans          = 8;
+    cfg.dt              = 1.0e-3F;
+    cfg.f0              = 1500.0F;
+    cfg.df              = -1.0F;
+    cfg.dm_min          = 0.0F;
+    cfg.dm_max          = 50.0F;
+    cfg.dm_pulse_width  = 1000.0F;
+    cfg.dm_max_snr_loss = 0.10F;
+    cfg.block_nsamps    = 64;
     return cfg;
 }
 

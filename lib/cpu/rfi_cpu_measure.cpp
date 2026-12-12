@@ -12,7 +12,7 @@
 
 #include "lib/cpu/bandpass_kernels.hpp"
 #include "lib/cpu/rfi_cpu_detail.hpp"
-#include "lib/prepare/bandpass_sampling.hpp"
+#include "lib/prepare/channel_stats.hpp"
 
 namespace frost::prepare::rfi {
 

@@ -41,14 +41,14 @@ PipelineConfig load_toml(const std::string& text) {
 
 frost::dedisp::DedispPlanConfig plan_config() {
     frost::dedisp::DedispPlanConfig dd;
-    dd.nchans         = 64;
-    dd.dt             = 1.0e-3F;
-    dd.f0             = 1500.0F;
-    dd.df             = -2.0F;
-    dd.dm_min         = 0.0F;
-    dd.dm_max         = 100.0F;
-    dd.dm_pulse_width = 40.0F;
-    dd.dm_tol         = 1.25F;
+    dd.nchans          = 64;
+    dd.dt              = 1.0e-3F;
+    dd.f0              = 1500.0F;
+    dd.df              = -2.0F;
+    dd.dm_min          = 0.0F;
+    dd.dm_max          = 100.0F;
+    dd.dm_pulse_width  = 40.0F;
+    dd.dm_max_snr_loss = 0.10F;
     return dd;
 }
 
@@ -156,16 +156,17 @@ TEST_CASE("PipelineConfig::validate rejects degenerate settings",
     CHECK_NOTHROW(cfg.validate());
 }
 
-TEST_CASE("generate_dm_list rejects a non-advancing or invalid tolerance",
-          "[dedisp][robust]") {
+TEST_CASE(
+    "generate_dm_list rejects an invalid dm_max_snr_loss or non-finite input",
+    "[dedisp][robust]") {
     auto dd = plan_config();
     CHECK_NOTHROW(frost::dedisp::generate_dm_list(dd));
 
-    dd.dm_tol = 1.0F; // would never terminate the DM list
+    dd.dm_max_snr_loss = 0.0F;
     CHECK_THROWS_AS(frost::dedisp::generate_dm_list(dd), std::invalid_argument);
-    dd.dm_tol = 0.9F;
+    dd.dm_max_snr_loss = 1.0F;
     CHECK_THROWS_AS(frost::dedisp::generate_dm_list(dd), std::invalid_argument);
-    dd.dm_tol = std::numeric_limits<float>::quiet_NaN();
+    dd.dm_max_snr_loss = std::numeric_limits<float>::quiet_NaN();
     CHECK_THROWS_AS(frost::dedisp::generate_dm_list(dd), std::invalid_argument);
 
     dd = plan_config();

@@ -7,7 +7,7 @@
 // same accumulation order so the two paths agree to float precision.
 
 #include "lib/cuda/device_rfi_detail.cuh"
-#include "lib/prepare/bandpass_sampling.hpp"
+#include "lib/prepare/channel_stats.hpp"
 
 namespace frost::pipeline::device {
 

@@ -7,7 +7,7 @@
 // See lib/cuda/device_rfi_detail.cuh for why they stay split that way.
 
 #include "lib/cuda/device_rfi_detail.cuh"
-#include "lib/prepare/rfi_validation.hpp"
+#include "lib/prepare/rfi_decisions.hpp"
 
 namespace frost::pipeline::device {
 

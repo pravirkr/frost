@@ -8,7 +8,7 @@
 #include <frost/common/numeric.hpp>
 #include <frost/prepare/rfi.hpp>
 
-#include "lib/prepare/rfi_validation.hpp"
+#include "lib/prepare/rfi_decisions.hpp"
 
 namespace frost::prepare::rfi {
 

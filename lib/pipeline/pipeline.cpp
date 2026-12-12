@@ -602,12 +602,10 @@ make_dedisp_plan_config(const config::PipelineConfig& cfg,
     dd.df                   = static_cast<float>(axis.df);
     dd.dm_min               = cfg.dedisp.dm_min;
     dd.dm_max               = cfg.dedisp.dm_max;
-    dd.dm_tol               = cfg.dedisp.dm_tol;
     dd.dm_pulse_width       = cfg.dedisp.dm_pulse_width;
     dd.dm_max_snr_loss      = cfg.dedisp.dm_max_snr_loss;
     dd.chan_dm              = resolve_coherent_dm(cfg.dedisp, data_source);
     dd.subband_max_snr_loss = cfg.dedisp.subband_max_snr_loss;
-    dd.dm_dtype             = cfg.dedisp.dm_dtype;
     dd.block_nsamps         = cfg.nsamps_gulp;
     dd.subband_depth        = cfg.search.subband_levels;
     return dd;

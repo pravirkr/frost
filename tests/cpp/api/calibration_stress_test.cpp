@@ -107,7 +107,7 @@ TEST_CASE("noise stress study measures correlation gain drift and replacements",
                         frost::dedisp::make_dmt_fdmt_plan(cfg), search);
                     RFICleaner cleaner(scenario.config, layout(), 2);
                     const auto& plane = engine.get_search_plans().front();
-                    REQUIRE(plane.dm_grid.size() == 2);
+                    REQUIRE(plane.dm_grid.size() >= 2);
                     REQUIRE(plane.dm_grid.front() == 0);
                     // full: full-gulp endpoints; tail: 37 real final samples;
                     // burst: endpoints inside the injected 4-row broadband RFI.

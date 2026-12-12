@@ -1,9 +1,9 @@
-#include "lib/prepare/bandpass_sampling.hpp"
-
 #include <array>
 #include <limits>
 
 #include <catch2/catch_test_macros.hpp>
+
+#include "lib/prepare/channel_stats.hpp"
 
 TEST_CASE("bandpass sample counts use bounded integer powers of five",
           "[spectra][contracts]") {

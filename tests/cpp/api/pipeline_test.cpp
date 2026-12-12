@@ -528,15 +528,14 @@ TEST_CASE("Pipeline finds a pulse across the half-band boundary",
     const auto fil = frost::testing::write_fake_filterbank(
         (root / "boundary.fil").string(), spec, {pulse});
     frost::config::PipelineConfig cfg;
-    cfg.rfi.broad.enabled      = false;
-    cfg.rfi.narrow.enabled     = false;
-    cfg.dedisp.dm_max          = 10.0F;
-    cfg.dedisp.dm_max_snr_loss = 0.0F; // Levin: the range is under a sample
-    cfg.search.boxcar_max      = 16;
-    cfg.search.max_giant_rate  = 0.0F;
-    cfg.search.cluster         = false;
-    cfg.search.subband_levels  = 1;
-    cfg.nsamps_gulp            = spec.nsamps;
+    cfg.rfi.broad.enabled     = false;
+    cfg.rfi.narrow.enabled    = false;
+    cfg.dedisp.dm_max         = 100.0F;
+    cfg.search.boxcar_max     = 16;
+    cfg.search.max_giant_rate = 0.0F;
+    cfg.search.cluster        = false;
+    cfg.search.subband_levels = 1;
+    cfg.nsamps_gulp           = spec.nsamps;
     const auto rows = read_extent_rows(run_to_dir(cfg, fil, root / "out"));
     // Only the staggered half spans original channels [4, 11]. Tree halves
     // split this pulse at channel 8; no output format change is required.
@@ -1186,10 +1185,8 @@ TEST_CASE("fused search warns once on candidate truncation", "[pipeline]") {
     const auto fil   = frost::testing::write_fake_filterbank(
         (dir / "noise.fil").string(), spec, {});
     frost::config::PipelineConfig cfg;
-    cfg.nsamps_gulp   = 512;
-    cfg.dedisp.dm_max = 10.0F;
-    // Under a sample of delay: only the Levin rule's overshoot has trials.
-    cfg.dedisp.dm_max_snr_loss  = 0.0F;
+    cfg.nsamps_gulp             = 512;
+    cfg.dedisp.dm_max           = 100.0F;
     cfg.search.boxcar_max       = 8;
     cfg.search.detect_thresh    = 0.1F;
     cfg.search.cluster          = false;
@@ -1320,11 +1317,10 @@ TEST_CASE("pipeline flushes a peak at the exact final sample once",
     const auto fil = frost::testing::write_fake_filterbank(
         (dir / "last.fil").string(), spec, {{511, 1, 60.0F, 0.0F}});
     frost::config::PipelineConfig cfg;
-    cfg.nsamps_gulp            = 512;
-    cfg.dedisp.dm_max          = 1.0F;
-    cfg.dedisp.dm_max_snr_loss = 0.0F; // Levin: the range is under a sample
-    cfg.search.boxcar_max      = 8;
-    cfg.search.cluster         = false;
+    cfg.nsamps_gulp        = 512;
+    cfg.dedisp.dm_max      = 100.0F;
+    cfg.search.boxcar_max  = 8;
+    cfg.search.cluster     = false;
     cfg.rfi.narrow.enabled = cfg.rfi.broad.enabled = false;
     cfg.output.output_dir                          = (dir / "out").string();
     auto source_cfg                                = cfg.input;

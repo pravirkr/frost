@@ -17,7 +17,7 @@
 
 #include "lib/cpu/rfi_cpu_detail.hpp"
 #include "lib/prepare/device_rfi.hpp"
-#include "lib/prepare/rfi_validation.hpp"
+#include "lib/prepare/rfi_decisions.hpp"
 
 namespace frost::prepare::rfi {
 

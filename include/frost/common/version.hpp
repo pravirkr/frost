@@ -4,9 +4,7 @@
 
 namespace frost {
 
-// Identity of the linked frost library, for `frost --version`, bug reports
-// and provenance. The values describe the library build, not the headers a
-// consumer compiled against.
+// Identity of the linked frost library, for `frost --version`
 struct BuildInfo {
     // Release version from the CMake project, "MAJOR.MINOR.PATCH".
     std::string_view version;

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <span>
@@ -533,4 +534,58 @@ CandidatePostprocessPlan::estimate_memory(const config::SearchConfig& cfg) {
     return (((4 * cfg.max_candidates) + (6 * pending)) * sizeof(Giant)) +
            (total * 192);
 }
+
+RateLimiter::RateLimiter(float max_giant_rate)
+    : m_max_giant_rate(max_giant_rate) {}
+
+void RateLimiter::record(SizeType count, double duration_seconds) {
+    m_total_giants += count;
+    m_total_seconds += duration_seconds;
+}
+
+bool RateLimiter::exceeded() const {
+    if (m_max_giant_rate <= 0.0F || m_total_seconds <= 0.0) {
+        return false;
+    }
+    const double minutes = m_total_seconds / 60.0;
+    const double rate    = static_cast<double>(m_total_giants) / minutes;
+    return rate > static_cast<double>(m_max_giant_rate);
+}
+
+void RateLimiter::reset() {
+    m_total_giants  = 0;
+    m_total_seconds = 0.0;
+}
+
+std::vector<Giant>
+MergeCandidatesPlan::execute(std::span<const Giant> candidates,
+                             std::span<const SizeType> labels) const {
+    if (candidates.size() != labels.size()) {
+        throw std::invalid_argument("candidates/labels size mismatch");
+    }
+
+    // Output is ordered by label, so runs are reproducible.
+    std::map<SizeType, Giant> best;
+    for (SizeType i = 0; i < candidates.size(); ++i) {
+        const SizeType label = labels[i];
+        auto it              = best.find(label);
+        if (it == best.end()) {
+            best.emplace(label, candidates[i]);
+            continue;
+        }
+        const auto members_sum = it->second.members + candidates[i].members;
+        if (candidates[i].snr > it->second.snr) {
+            it->second = candidates[i];
+        }
+        it->second.members = members_sum;
+    }
+
+    std::vector<Giant> merged;
+    merged.reserve(best.size());
+    for (const auto& [label, giant] : best) {
+        merged.push_back(giant);
+    }
+    return merged;
+}
+
 } // namespace frost::search

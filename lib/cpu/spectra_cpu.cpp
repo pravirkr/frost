@@ -12,7 +12,7 @@
 #include <frost/prepare/spectra.hpp>
 
 #include "lib/cpu/stats_kernels.hpp"
-#include "lib/prepare/bandpass_sampling.hpp"
+#include "lib/prepare/channel_stats.hpp"
 
 namespace frost::prepare::spectra {
 

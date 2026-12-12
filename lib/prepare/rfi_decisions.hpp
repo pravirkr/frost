@@ -188,4 +188,11 @@ void kadane_channel_segments(const KadaneChannelConfig& cfg,
                              std::span<Segment> seg_pos,
                              std::span<Segment> seg_neg);
 
+// Host-compiled validation shared by CPU and device orchestration. Device
+// fast-math flags must not erase checks on observing metadata.
+void validate_layout(const BlockLayout& layout, float baseline_length);
+
+// Inspect packed IEEE float32 representations before decoding or arithmetic.
+void validate_float_samples(std::span<const uint8_t> bytes, SizeType nchans);
+
 } // namespace frost::prepare::rfi::detail

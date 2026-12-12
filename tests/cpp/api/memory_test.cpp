@@ -299,7 +299,7 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
                     cfg.search.waterfall_nbits = nbits;
                     // A coherent DM, dmt's grid and pruned sub-band grids.
                     cfg.dedisp.coherent_dm          = coherent ? 60.0F : 0.0F;
-                    cfg.dedisp.dm_max_snr_loss      = coherent ? 0.1F : 0.0F;
+                    cfg.dedisp.dm_max_snr_loss      = coherent ? 0.1F : 0.2F;
                     cfg.dedisp.subband_max_snr_loss = coherent ? 0.2F : 0.0F;
                     INFO("channels=" << nchans << " threads=" << threads
                                      << " gulp=" << gulp << " depth=" << depth

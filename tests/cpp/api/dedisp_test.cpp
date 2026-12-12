@@ -17,14 +17,14 @@ namespace {
 
 DedispPlanConfig make_config() {
     DedispPlanConfig cfg;
-    cfg.nchans         = 16;
-    cfg.dt             = 1.0e-3F; // 1 ms
-    cfg.f0             = 1400.0F; // MHz
-    cfg.df             = -1.0F;   // MHz, decreasing with channel index
-    cfg.dm_min         = 0.0F;
-    cfg.dm_max         = 50.0F;
-    cfg.dm_pulse_width = 1000.0F; // microseconds
-    cfg.dm_tol         = 1.25F;
+    cfg.nchans          = 16;
+    cfg.dt              = 1.0e-3F; // 1 ms
+    cfg.f0              = 1400.0F; // MHz
+    cfg.df              = -1.0F;   // MHz, decreasing with channel index
+    cfg.dm_min          = 0.0F;
+    cfg.dm_max          = 50.0F;
+    cfg.dm_pulse_width  = 1000.0F; // microseconds
+    cfg.dm_max_snr_loss = 0.10F;
     return cfg;
 }
 
@@ -109,12 +109,7 @@ TEST_CASE("FDMT plan uses ascending channel edges for either axis",
 
 TEST_CASE("dm_max_snr_loss uses dmt's S/N-loss grid and chan_dm",
           "[dedisp][grid]") {
-    auto cfg = make_config();
-    // The default rule is frost's Levin list, which chan_dm does not change.
-    const auto levin = generate_dm_list(cfg);
-    cfg.chan_dm      = 20.0;
-    CHECK(generate_dm_list(cfg) == levin);
-
+    auto cfg            = make_config();
     cfg.dm_max_snr_loss = 0.05F;
     for (const double chan_dm : {0.0, 20.0}) {
         cfg.chan_dm     = chan_dm;
@@ -162,6 +157,4 @@ TEST_CASE("dmt's grid refuses a DM range under one sample of delay",
     cfg.dm_max          = 10.0F;         // about half a sample
     cfg.dm_max_snr_loss = 0.1F;
     CHECK_THROWS_AS(generate_dm_list(cfg), std::invalid_argument);
-    cfg.dm_max_snr_loss = 0.0F; // Levin overshoots dm_max
-    CHECK_NOTHROW(generate_dm_list(cfg));
 }
