@@ -11,6 +11,7 @@
 #include <utility>
 
 #include <dmt/common/plans.hpp>
+#include <fmt/format.h>
 #include <psrio/baseband.hpp>
 #include <toml++/toml.h>
 #include <unistd.h>
@@ -218,7 +219,7 @@ public:
             std::filesystem::create_directories(m_path.parent_path());
         }
         auto tmp = m_path;
-        tmp += ".tmp." + std::to_string(static_cast<long>(::getpid()));
+        tmp += fmt::format(".tmp.{}", static_cast<long>(::getpid()));
         try {
             std::ofstream out(tmp);
             out << m_record << '\n';

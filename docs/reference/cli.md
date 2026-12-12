@@ -104,12 +104,10 @@ See [RFI excision](../user_guide/rfi.md).
 |---|---|---|---|
 | `--dm-min DM` | `0.0` | `dedisp.dm_min` | Lowest DM searched, pc cm⁻³. |
 | `--dm-max DM` | `1000.0` | `dedisp.dm_max` | Highest DM searched, pc cm⁻³. |
-| `--dm-tol F` | `1.25` | `dedisp.dm_tol` | Allowed smearing growth between DM trials (Levin spacing), above 1. Used only with `--dm-max-snr-loss 0`. |
 | `--dm-pulse-width US` | `40.0` | `dedisp.dm_pulse_width` | Intrinsic pulse width assumed for DM spacing, microseconds. |
-| `--dm-max-snr-loss F` | `0.1` | `dedisp.dm_max_snr_loss` | Space DM trials by dmt's S/N-loss rule at this loss, in (0, 1). `0` spaces them by `--dm-tol` instead. |
+| `--dm-max-snr-loss F` | `0.1` | `dedisp.dm_max_snr_loss` | Space DM trials by dmt's S/N-loss rule at this loss, in (0, 1). |
 | `--coherent-dm DM` | `0` | `dedisp.coherent_dm` | DM the channels were coherently dedispersed to, or `auto` to read it from the input (PSRFITS `CHAN_DM`, sigproc `refdm`). |
 | `--subband-max-snr-loss F` | `0` | `dedisp.subband_max_snr_loss` | With `--subband-levels`, search only the sub-band DM trials needed at this loss, in (0, 1). `0` searches every sub-band trial. |
-| `--dm-nbits N` | `32` | `dedisp.dm_nbits` | Bits per dedispersed sample. FDMT writes float32, so only 32 is accepted. |
 
 ## Search
 

@@ -55,7 +55,7 @@ SizeType broadband_time_flags(std::vector<float> series,
             const float norm =
                 measured > 0.0F ? 1.0F / measured
                                 : 1.0F / std::sqrt(static_cast<float>(width));
-            std::fill(filtered_mask.begin(), filtered_mask.end(), 0.0F);
+            std::ranges::fill(filtered_mask, 0.0F);
             for (SizeType i = 0; i < filtered_len; ++i) {
                 filtered_mask[filter_offset + i] = static_cast<float>(
                     std::abs(filtered[i] * norm) > threshold);
@@ -89,8 +89,8 @@ void fit_zdot(std::span<const ZdotSums> sums,
               SizeType n,
               std::span<float> a,
               std::span<float> b) {
-    std::fill(a.begin(), a.end(), 0.0F);
-    std::fill(b.begin(), b.end(), 0.0F);
+    std::ranges::fill(a, 0.0F);
+    std::ranges::fill(b, 0.0F);
     for (SizeType c = 0; c < n; ++c) {
         ZdotSums s;
         for (SizeType k = 0; k < nchunks; ++k) {
@@ -157,8 +157,8 @@ void kadane_channel_segments(const KadaneChannelConfig& cfg,
                              std::span<Segment> seg_pos,
                              std::span<Segment> seg_neg) {
     const double min_len = static_cast<double>(cfg.min_duration) / tsamp;
-    std::fill(seg_pos.begin(), seg_pos.end(), Segment{});
-    std::fill(seg_neg.begin(), seg_neg.end(), Segment{});
+    std::ranges::fill(seg_pos, Segment{});
+    std::ranges::fill(seg_neg, Segment{});
     const auto accept = [&](const kernels::Run& r, Segment& out) {
         const auto len = static_cast<double>(r.length());
         if (len > 0.0 && len >= min_len &&
@@ -248,7 +248,7 @@ std::vector<uint8_t> iqrm_mask(std::span<const float> x,
             if (sorted.empty()) {
                 continue;
             }
-            std::sort(sorted.begin(), sorted.end());
+            std::ranges::sort(sorted);
             const double q1  = kernels::quantile_sorted(sorted, 0.25);
             const double med = kernels::quantile_sorted(sorted, 0.5);
             const double q3  = kernels::quantile_sorted(sorted, 0.75);
@@ -267,14 +267,15 @@ std::vector<uint8_t> iqrm_mask(std::span<const float> x,
             break;
     }
     for (auto& v : cast) {
-        std::sort(v.begin(), v.end());
-        v.erase(std::unique(v.begin(), v.end()), v.end());
+        std::ranges::sort(v);
+        const auto [first, last] = std::ranges::unique(v);
+        v.erase(first, last);
     }
     for (SizeType i = 0; i < n; ++i) {
         auto& casters = received[i];
-        std::sort(casters.begin(), casters.end());
-        casters.erase(std::unique(casters.begin(), casters.end()),
-                      casters.end());
+        std::ranges::sort(casters);
+        const auto [first, last] = std::ranges::unique(casters);
+        casters.erase(first, last);
         for (const SizeType j : casters) {
             if (cast[j].size() < casters.size()) {
                 mask[i] = 1;

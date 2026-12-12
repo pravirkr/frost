@@ -81,13 +81,12 @@ TEST_CASE("frost rejects values that would never terminate or overflow",
     const auto fil = small_filterbank(dir);
     const auto base =
         "--file " + fil + " --output-dir " + (dir / "o").string() + " ";
-    const auto tol1 = run_frost(base + kFast + " --dm-tol 1");
-    CHECK(tol1.status == 1);
-    CHECK_THAT(tol1.output, ContainsSubstring("dm_tol"));
-    const auto tol_half = run_frost(
-        base + "--dm-max 20 --boxcar-max 16 --nsamps-gulp 2048 --dm-tol 0.5");
-    CHECK(tol_half.status == 1);
-    CHECK_THAT(tol_half.output, ContainsSubstring("dm_tol"));
+    const auto loss0 = run_frost(base + kFast + " --dm-max-snr-loss 0");
+    CHECK(loss0.status == 1);
+    CHECK_THAT(loss0.output, ContainsSubstring("dm_max_snr_loss"));
+    const auto loss1 = run_frost(base + kFast + " --dm-max-snr-loss 1");
+    CHECK(loss1.status == 1);
+    CHECK_THAT(loss1.output, ContainsSubstring("dm_max_snr_loss"));
     // boxcar_max must stay below the gulp length.
     const auto box =
         run_frost(base + "--dm-max 20 --nsamps-gulp 2048 --boxcar-max 4096");

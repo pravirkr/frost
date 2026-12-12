@@ -6,6 +6,7 @@
 #include <string>
 #include <utility>
 
+#include <fmt/format.h>
 #include <omp.h>
 #include <spdlog/spdlog.h>
 
@@ -27,10 +28,10 @@ void require_same_setup(const psrio::BlockSource& first,
     const auto b = data_frequency_axis(other);
     if (other.nchans() != first.nchans() || other.tsamp() != first.tsamp() ||
         a.f0 != b.f0 || a.df != b.df) {
-        throw std::invalid_argument(
-            "frost: beam " + std::to_string(beam) +
-            " has a different observing setup (channels, sampling time or "
-            "frequency axis) than beam 1");
+        throw std::invalid_argument(fmt::format(
+            "frost: beam {} has a different observing setup (channels, "
+            "sampling time or frequency axis) than beam 1",
+            beam));
     }
 }
 
@@ -87,8 +88,8 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
     out.beam_threads         = split_threads(cfg.dedisp, nbeams).inner;
     const SizeType share_mib = out.share_bytes / kMiB;
     if (share_mib == 0) {
-        throw std::runtime_error("frost: memory pool too small for " +
-                                 std::to_string(nbeams) + " beams");
+        throw std::runtime_error(
+            fmt::format("frost: memory pool too small for {} beams", nbeams));
     }
     out.configs.reserve(nbeams);
     out.checks.reserve(nbeams);
@@ -99,7 +100,7 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
         beam_cfg.memory_limit_mib = share_mib;
         beam_cfg.output.output_dir =
             (std::filesystem::path(cfg.output.output_dir) /
-             ("beam" + std::to_string(k + 1)))
+             fmt::format("beam{}", k + 1))
                 .string();
         out.checks.push_back(check_memory(beam_cfg, *sources[k],
                                           gulp_is_default, share_mib * kMiB,

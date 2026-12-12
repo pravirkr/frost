@@ -101,7 +101,6 @@ TEST_CASE("device search reports the injected pulse sample", "[gpu][parity]") {
         cfg.dedisp.device_id         = 0;
         cfg.dedisp.dm_min            = 0.0F;
         cfg.dedisp.dm_max            = 20.0F;
-        cfg.dedisp.dm_tol            = 1.25F;
         cfg.dedisp.dm_pulse_width    = 1000.0F;
         cfg.rfi.broad.enabled        = false;
         cfg.rfi.narrow.enabled       = false;
@@ -168,7 +167,6 @@ CandRows run_cand_file(const std::string& fil,
     cfg.dedisp.device_id      = 0;
     cfg.dedisp.dm_min         = 0.0F;
     cfg.dedisp.dm_max         = 80.0F;
-    cfg.dedisp.dm_tol         = 1.25F;
     cfg.dedisp.dm_pulse_width = 1000.0F;
     cfg.search.boxcar_max     = 32;
     cfg.search.detect_thresh  = 5.0F;
@@ -293,7 +291,6 @@ TEST_CASE("device search survives more giants than the per-DM cap",
     cfg.dedisp.device         = backend;
     cfg.dedisp.dm_min         = 0.0F;
     cfg.dedisp.dm_max         = 10.0F;
-    cfg.dedisp.dm_tol         = 1.25F;
     cfg.dedisp.dm_pulse_width = 1000.0F;
     cfg.rfi.broad.enabled     = false;
     cfg.rfi.narrow.enabled    = false;
@@ -305,7 +302,6 @@ TEST_CASE("device search survives more giants than the per-DM cap",
     // The first-come policy at the old per-DM cap: more rows than it.
     cfg.search.max_cands_per_dm = 4096;
     cfg.search.overflow_policy  = dmt::OverflowPolicy::kDropNew;
-    cfg.dedisp.dm_max_snr_loss  = 0.0F; // dm_tol spacing, as above
     cfg.nsamps_gulp             = spec.nsamps;
     cfg.baseline_length         = 0.5F;
     cfg.output.output_dir       = (root / "out").string();
@@ -381,7 +377,6 @@ TEST_CASE("device pipeline matches CPU with 8-bit waterfall, kill masks and "
         cfg.dedisp.device_id      = 0;
         cfg.dedisp.dm_min         = 0.0F;
         cfg.dedisp.dm_max         = 80.0F;
-        cfg.dedisp.dm_tol         = 1.25F;
         cfg.dedisp.dm_pulse_width = 1000.0F;
         cfg.rfi.zap_chans.push_back({4, 7});
         cfg.rfi.moments.enabled    = true;

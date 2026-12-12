@@ -8,6 +8,12 @@ the library API.
 
 ## [Unreleased]
 
+### Removed
+
+- Legacy `--dm-tol` (`dedisp.dm_tol`) and `--dm-nbits` (`dedisp.dm_nbits` /
+  `DedispConfig::dm_dtype` / `dm_dtype_from_nbits()`): DM trial spacing now
+  always uses `--dm-max-snr-loss` in `(0, 1)`, and FDMT always writes float32.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

@@ -24,12 +24,6 @@ sample of dispersion delay across the band; frost refuses a smaller range.
 Raise `--dm-max` for distant sources. The number of trials grows with the
 range and the band, and so do run time and memory.
 
-`--dm-max-snr-loss 0` uses the earlier rule instead (Levin 2012), with
-`--dm-tol` (default 1.25) as the allowed smearing growth between trials.
-It evaluates the smearing at the band centre, so on wide bands it can lose
-more than intended (up to 16% on Parkes UWL at 704–4032 MHz), and it
-ignores coherent dedispersion. Its last trial may lie beyond `--dm-max`.
-
 ### Coherently dedispersed data
 
 Some backends coherently dedisperse each channel to a fixed DM before
@@ -43,9 +37,7 @@ be finer to keep it:
   value when it records one and the option is 0.
 - With a coherent DM, the matched filters in each channel cover only the
   remaining smearing, `|DM - coherent DM|`, which keeps S/N near that DM.
-- The default DM grid then places more trials near the coherent DM. The
-  `--dm-tol` rule does not model coherent dedispersion and is far too
-  coarse there (frost warns).
+- The DM grid then places more trials near the coherent DM.
 
 Candidate times still refer to the arrival time at the bottom edge of the
 band. A peak can move by a sample, because the matched filters in each

@@ -6,6 +6,8 @@
 // measure_bandpass mirrors refine_bandpass in lib/cpu/bandpass_kernels.hpp;
 // same accumulation order so the two paths agree to float precision.
 
+#include <fmt/format.h>
+
 #include "lib/cuda/device_rfi_detail.cuh"
 #include "lib/prepare/channel_stats.hpp"
 
@@ -663,13 +665,10 @@ void DeviceRfi::Impl::validate_samples(cudaStream_t q,
         FROST_CUDA_CHECK(cudaStreamSynchronize(q));
         (void)row;
         if (first != count) {
-            throw std::invalid_argument(
-                "RFI: non-finite float32 input at sample " +
-                std::to_string(first /
-                               static_cast<unsigned long long>(nchans)) +
-                ", channel " +
-                std::to_string(first %
-                               static_cast<unsigned long long>(nchans)));
+            throw std::invalid_argument(fmt::format(
+                "RFI: non-finite float32 input at sample {}, channel {}",
+                first / static_cast<unsigned long long>(nchans),
+                first % static_cast<unsigned long long>(nchans)));
         }
     }
 }

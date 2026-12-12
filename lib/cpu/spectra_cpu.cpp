@@ -110,7 +110,7 @@ void measure_bandpass(std::span<const float> h_in,
 
     const auto bandpass =
         remedian_over_time(sample_spectra, spectrum_count, nchans);
-    std::copy(bandpass.begin(), bandpass.end(), h_bandpass.begin());
+    std::ranges::copy(bandpass, h_bandpass.begin());
 
     auto abs_diff =
         std::make_unique_for_overwrite<float[]>(spectrum_count * nchans);

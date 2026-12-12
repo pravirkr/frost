@@ -91,9 +91,10 @@ TEST_CASE("frost --dedisp-backend aliases --device and --device-id",
     CHECK(alias.status != 0);
     CHECK_THAT(alias.output, ContainsSubstring("device-id"));
 
-    const auto id = run_frost("--device cuda --device-id 1 --dm-nbits 8");
+    const auto id = run_frost(
+        "--device cuda --device-id 1 --file missing.fil --dm-max-snr-loss 0");
     CHECK(id.status != 0);
-    CHECK_THAT(id.output, ContainsSubstring("dm-nbits"));
+    CHECK_THAT(id.output, ContainsSubstring("dm_max_snr_loss"));
 
     const auto help = run_frost("--help");
     CHECK(help.status == 0);

@@ -116,7 +116,6 @@ tiny_config(const std::string& out_dir, bool async_io, SizeType gulp) {
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
     cfg.dedisp.dm_max            = 50.0F;
-    cfg.dedisp.dm_tol            = 1.25F;
     cfg.dedisp.dm_pulse_width    = 1000.0F;
     cfg.search.boxcar_max        = 32;
     cfg.search.detect_thresh     = 5.0F;

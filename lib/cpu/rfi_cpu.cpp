@@ -13,6 +13,8 @@
 #include <string>
 #include <utility>
 
+#include <fmt/format.h>
+
 #include <frost/common/numeric.hpp>
 
 #include "lib/cpu/rfi_cpu_detail.hpp"
@@ -72,9 +74,9 @@ void RFICleaner::Impl::execute(std::span<uint8_t> block, bool validated) {
     }
     const SizeType nsamps = block.size() / m_row_bytes;
     if (nsamps > m_layout.max_nsamps) {
-        throw std::invalid_argument(
-            "RFICleaner: block exceeds the layout's max_nsamps (" +
-            std::to_string(m_layout.max_nsamps) + ")");
+        throw std::invalid_argument(fmt::format(
+            "RFICleaner: block exceeds the layout's max_nsamps ({})",
+            m_layout.max_nsamps));
     }
     if (!validated && is_floating(m_layout.dtype))
         detail::validate_float_samples(block, m_nchans);
@@ -340,7 +342,7 @@ void RFICleaner::Impl::remove_polynomial(SizeType capacity, SizeType valid) {
         for (SizeType k = 0; k < nchunks; ++k) {
             const SizeType t0  = k * kChunk;
             const SizeType len = std::min(kChunk, valid - t0);
-            std::fill(coef.begin(), coef.end(), 0.0);
+            std::ranges::fill(coef, 0.0);
             for (SizeType c = 0; c < n; ++c) {
                 if (active[c] == 0)
                     continue;
@@ -805,7 +807,7 @@ void RFICleaner::execute(std::span<const uint8_t> in, std::span<uint8_t> out) {
         throw std::invalid_argument("RFICleaner: out smaller than in");
     }
     if (in.data() != out.data()) {
-        std::copy(in.begin(), in.end(), out.begin());
+        std::ranges::copy(in, out.begin());
     }
     m_impl->execute(out.first(in.size()));
 }

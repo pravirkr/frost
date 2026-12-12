@@ -98,9 +98,8 @@ back to `1`).
 For filterbanks whose channels were coherently dedispersed to a fixed DM:
 
 - Pass **`--coherent-dm auto`** when the input header records the coherent DM
-  (PSRFITS `CHAN_DM` or sigproc `refdm`), and keep **`--dm-max-snr-loss`**
-  enabled (e.g., `0.05`–`0.1`) rather than `--dm-tol` so the DM grid refines
-  properly near the coherent DM.
+  (PSRFITS `CHAN_DM` or sigproc `refdm`), with **`--dm-max-snr-loss`**
+  (e.g., `0.05`–`0.1`) so the DM grid refines properly near the coherent DM.
 - **Verify the header metadata:** some recording pipelines record coherent DM
   only in free-form history entries and leave standard header fields unset
   (`refdm = 0`). Check `coherent_dm` in `run.toml` or the `-v` startup log,

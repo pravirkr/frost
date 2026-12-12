@@ -121,8 +121,7 @@ prepare::rfi::BlockLayout view_layout(const dmt::BasebandFilterbankConfig& c,
 
 // Sorted, disjoint union of `spans`.
 void merge_spans(std::vector<psrio::SampleSpan>& spans) {
-    std::sort(spans.begin(), spans.end(),
-              [](const auto& a, const auto& b) { return a.start < b.start; });
+    std::ranges::sort(spans, {}, &psrio::SampleSpan::start);
     std::size_t out = 0;
     for (const auto& s : spans) {
         if (s.count == 0)

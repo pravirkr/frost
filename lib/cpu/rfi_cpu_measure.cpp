@@ -67,7 +67,7 @@ void flag_iqr_outliers(std::span<const double> stat,
     if (vals.size() < 4) {
         return;
     }
-    std::sort(vals.begin(), vals.end());
+    std::ranges::sort(vals);
     const double q1  = kernels::quantile_sorted(vals, 0.25);
     const double q3  = kernels::quantile_sorted(vals, 0.75);
     const double iqr = q3 - q1;
@@ -217,7 +217,7 @@ void flag_channels_from_moments(const RfiConfig& cfg,
             }
         }
         if (clean_std.size() >= 8) {
-            std::sort(clean_std.begin(), clean_std.end());
+            std::ranges::sort(clean_std);
             const double ref = kernels::quantile_sorted(clean_std, 0.90);
             const double cut = kStopbandRmsFraction * ref;
             if (cut > 0.0) {

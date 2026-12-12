@@ -71,9 +71,7 @@ whole_band_fraction = 0.9
 [dedisp]
 dm_min = 1.0
 dm_max = 500.0
-dm_tol = 1.1
 dm_pulse_width = 50.0
-dm_nbits = 16
 device = "cpu"
 
 [search]
@@ -150,7 +148,6 @@ TEST_CASE("PipelineConfig::from_toml loads every field", "[config]") {
 
     CHECK(cfg.dedisp.dm_min == 1.0F);
     CHECK(cfg.dedisp.dm_max == 500.0F);
-    CHECK(cfg.dedisp.dm_tol == 1.1F);
     CHECK(cfg.dedisp.dm_pulse_width == 50.0F);
 
     CHECK(cfg.search.boxcar_max == 64);
@@ -172,7 +169,6 @@ TEST_CASE("PipelineConfig::from_toml loads every field", "[config]") {
     CHECK(cfg.rfi.zap_chans[0].end == 3);
     CHECK(cfg.rfi.zap_chans[1].start == 100);
     CHECK(cfg.rfi.zap_chans[1].end == 120);
-    CHECK(cfg.dedisp.dm_dtype == frost::DataType::kUInt16);
     CHECK(cfg.dedisp.device == dmt::Backend::kCPU);
     CHECK(cfg.output.beam == 5);
     CHECK(cfg.output.per_gulp_files);
@@ -222,7 +218,6 @@ TEST_CASE("PipelineConfig defaults are the documented search defaults",
     CHECK_FALSE(cfg.rfi.equalize);
     CHECK(cfg.dedisp.dm_min == 0.0F);
     CHECK(cfg.dedisp.dm_max == 1000.0F);
-    CHECK(cfg.dedisp.dm_tol == 1.25F);
     CHECK(cfg.dedisp.dm_pulse_width == 40.0F);
     CHECK(cfg.search.boxcar_max == 4096);
     CHECK(cfg.search.wtsp == 2.0F);
@@ -257,15 +252,6 @@ TEST_CASE("PipelineConfig::from_toml rejects a bad PSRDADA key", "[config]") {
     }
     CHECK_THROWS_AS(PipelineConfig::from_toml(path), std::invalid_argument);
     std::remove(path.c_str());
-}
-
-TEST_CASE("dm_dtype_from_nbits maps dm_nbits", "[config]") {
-    using frost::DataType;
-    using frost::config::dm_dtype_from_nbits;
-    CHECK(dm_dtype_from_nbits(8) == DataType::kUInt8);
-    CHECK(dm_dtype_from_nbits(16) == DataType::kUInt16);
-    CHECK(dm_dtype_from_nbits(32) == DataType::kFloat32);
-    CHECK_THROWS_AS(dm_dtype_from_nbits(4), std::invalid_argument);
 }
 
 TEST_CASE("PipelineConfig::from_toml parses the FDMT device", "[config]") {

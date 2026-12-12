@@ -17,8 +17,9 @@ void ensure_parent_dir(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::create_directories(parent, ec);
     if (ec) {
-        throw std::runtime_error("Cannot create output directory " +
-                                 parent.string() + ": " + ec.message());
+        throw std::runtime_error(
+            fmt::format("Cannot create output directory {}: {}",
+                        parent.string(), ec.message()));
     }
 }
 } // namespace

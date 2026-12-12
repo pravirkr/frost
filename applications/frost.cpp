@@ -411,16 +411,12 @@ int main(int argc, char** argv) {
                    "on cpu)");
     app.add_option("--dm-min", cfg.dedisp.dm_min, "Minimum DM to search");
     app.add_option("--dm-max", cfg.dedisp.dm_max, "Maximum DM to search");
-    auto* dm_tol_opt = app.add_option(
-        "--dm-tol", cfg.dedisp.dm_tol,
-        "Smear tolerance factor between DM trials (Levin spacing); used "
-        "only with --dm-max-snr-loss 0");
     app.add_option("--dm-pulse-width", cfg.dedisp.dm_pulse_width,
                    "Expected intrinsic pulse width (microseconds)");
     app.add_option("--dm-max-snr-loss", cfg.dedisp.dm_max_snr_loss,
                    "Space DM trials by dmt's S/N-loss rule: the largest "
                    "fractional S/N loss between two trials, in (0, 1) "
-                   "(default 0.1). 0 spaces them by --dm-tol instead");
+                   "(default 0.1)");
     std::string coherent_dm;
     auto* coherent_opt = app.add_option(
         "--coherent-dm", coherent_dm,
@@ -430,14 +426,6 @@ int main(int argc, char** argv) {
                    "Search only the sub-band DM trials needed at this "
                    "fractional S/N loss, in (0, 1); 0 (default) searches "
                    "every sub-band trial");
-    int dm_nbits = frost::is_floating(cfg.dedisp.dm_dtype)
-                       ? 32
-                       : frost::bits_of(cfg.dedisp.dm_dtype);
-    app.add_option(
-           "--dm-nbits", dm_nbits,
-           "Bits per dedispersed sample; FDMT writes float32, so only 32 "
-           "is accepted")
-        ->check(CLI::IsMember({8, 16, 32}));
 
     app.add_option("--boxcar-max", cfg.search.boxcar_max,
                    "Maximum boxcar width to convolve with");
@@ -788,19 +776,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-    }
-    if (dm_tol_opt->count() > 0 && cfg.dedisp.dm_max_snr_loss != 0.0F) {
-        fmt::print(stderr,
-                   "frost: warning: --dm-tol has no effect while "
-                   "--dm-max-snr-loss is {} (dmt's grid); pass "
-                   "--dm-max-snr-loss 0 to space trials by --dm-tol\n",
-                   cfg.dedisp.dm_max_snr_loss);
-    }
-    cfg.dedisp.dm_dtype = frost::config::dm_dtype_from_nbits(dm_nbits);
-    if (dm_nbits != 32) {
-        fmt::print(stderr, "frost: error: FDMT writes float32 DM-time samples; "
-                           "--dm-nbits must be 32\n");
-        return 1;
     }
     for (const auto& [start, end] : zap_chans) {
         if (end < start) {

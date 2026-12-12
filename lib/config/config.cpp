@@ -1,8 +1,8 @@
 #include <algorithm>
 #include <bit>
-#include <cerrno>
-#include <cstdlib>
+#include <charconv>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -64,9 +64,10 @@ search::SubbandDedupMode parse_subband_dedup(std::string_view s) {
     if (s == "seeded") {
         return search::SubbandDedupMode::kSeeded;
     }
-    throw std::invalid_argument(
-        "Unknown [search].subband_dedup value: " + std::string(s) +
-        " (expected transitive or seeded)");
+    throw std::invalid_argument(fmt::format(
+        "Unknown [search].subband_dedup value: {} (expected transitive or "
+        "seeded)",
+        s));
 }
 
 search::ClusterMode parse_cluster_mode(std::string_view s) {
@@ -76,8 +77,9 @@ search::ClusterMode parse_cluster_mode(std::string_view s) {
     if (s == "seeded") {
         return search::ClusterMode::kSeeded;
     }
-    throw std::invalid_argument("Unknown [search].cluster_mode value: " +
-                                std::string(s) + " (expected chain or seeded)");
+    throw std::invalid_argument(fmt::format(
+        "Unknown [search].cluster_mode value: {} (expected chain or seeded)",
+        s));
 }
 
 // One TOML table plus its dotted path. Construction rejects keys outside
@@ -88,15 +90,14 @@ class Section {
 public:
     Section(const toml::table& table,
             std::string path,
-            std::vector<std::string_view> allowed)
+            std::initializer_list<std::string_view> allowed)
         : m_table(table),
           m_path(std::move(path)) {
         for (const auto& [key, node] : table) {
             const std::string_view name = key.str();
-            if (std::find(allowed.begin(), allowed.end(), name) ==
-                allowed.end()) {
-                throw std::invalid_argument("Unknown config key '" +
-                                            qualified(name) + "'");
+            if (std::ranges::find(allowed, name) == allowed.end()) {
+                throw std::invalid_argument(
+                    fmt::format("Unknown config key '{}'", qualified(name)));
             }
         }
     }
@@ -109,15 +110,15 @@ public:
         if constexpr (std::is_floating_point_v<T>) {
             if (const auto* raw = node->as_floating_point();
                 raw != nullptr && !is_finite(raw->get())) {
-                throw std::invalid_argument("Config key '" + qualified(key) +
-                                            "' must be finite");
+                throw std::invalid_argument(fmt::format(
+                    "Config key '{}' must be finite", qualified(key)));
             }
         }
         if (const auto value = node->template value<T>()) {
             return *value;
         }
-        throw std::invalid_argument("Config key '" + qualified(key) +
-                                    "' has the wrong type");
+        throw std::invalid_argument(
+            fmt::format("Config key '{}' has the wrong type", qualified(key)));
     }
 
     SizeType size(std::string_view key, SizeType fallback) const {
@@ -127,8 +128,8 @@ public:
         }
         const auto value = node->template value<int64_t>();
         if (!value || *value < 0) {
-            throw std::invalid_argument("Config key '" + qualified(key) +
-                                        "' must be an integer >= 0");
+            throw std::invalid_argument(fmt::format(
+                "Config key '{}' must be an integer >= 0", qualified(key)));
         }
         return static_cast<SizeType>(*value);
     }
@@ -145,8 +146,8 @@ public:
         } else if (node->is_number()) {
             return get(key, 0.0F);
         }
-        throw std::invalid_argument("Config key '" + qualified(key) +
-                                    "' must be a number or \"auto\"");
+        throw std::invalid_argument(fmt::format(
+            "Config key '{}' must be a number or \"auto\"", qualified(key)));
     }
 
     std::optional<std::string> str(std::string_view key) const {
@@ -157,8 +158,8 @@ public:
         if (auto value = node->template value<std::string>()) {
             return value;
         }
-        throw std::invalid_argument("Config key '" + qualified(key) +
-                                    "' must be a string");
+        throw std::invalid_argument(
+            fmt::format("Config key '{}' must be a string", qualified(key)));
     }
 
     const toml::array* array(std::string_view key) const {
@@ -169,27 +170,28 @@ public:
         if (const auto* arr = node->as_array()) {
             return arr;
         }
-        throw std::invalid_argument("Config key '" + qualified(key) +
-                                    "' must be an array");
+        throw std::invalid_argument(
+            fmt::format("Config key '{}' must be an array", qualified(key)));
     }
 
-    std::optional<Section> table(std::string_view key,
-                                 std::vector<std::string_view> allowed) const {
+    std::optional<Section>
+    table(std::string_view key,
+          std::initializer_list<std::string_view> allowed) const {
         const auto* node = m_table.get(key);
         if (node == nullptr) {
             return std::nullopt;
         }
         if (const auto* tbl = node->as_table()) {
-            return Section(*tbl, qualified(key), std::move(allowed));
+            return Section(*tbl, qualified(key), allowed);
         }
-        throw std::invalid_argument("Config key '" + qualified(key) +
-                                    "' must be a table");
+        throw std::invalid_argument(
+            fmt::format("Config key '{}' must be a table", qualified(key)));
     }
 
 private:
     std::string qualified(std::string_view key) const {
         return m_path.empty() ? std::string(key)
-                              : m_path + "." + std::string(key);
+                              : fmt::format("{}.{}", m_path, key);
     }
 
     const toml::table& m_table;
@@ -321,8 +323,8 @@ prepare::rfi::FillMode fill_mode_from_string(std::string_view s) {
     if (s == "noise") {
         return FillMode::kNoise;
     }
-    throw std::invalid_argument("Unknown RFI fill mode: " + std::string(s) +
-                                " (neighbour|mean|noise)");
+    throw std::invalid_argument(
+        fmt::format("Unknown RFI fill mode: {} (neighbour|mean|noise)", s));
 }
 
 prepare::rfi::ZeroDMMode zero_dm_from_string(std::string_view s) {
@@ -339,8 +341,8 @@ prepare::rfi::ZeroDMMode zero_dm_from_string(std::string_view s) {
     if (s == "poly") {
         return ZeroDMMode::kPoly;
     }
-    throw std::invalid_argument("Unknown zero-DM mode: " + std::string(s) +
-                                " (off|subtract|zdot|poly)");
+    throw std::invalid_argument(
+        fmt::format("Unknown zero-DM mode: {} (off|subtract|zdot|poly)", s));
 }
 
 std::string to_string(prepare::rfi::FillMode mode) {
@@ -373,35 +375,20 @@ std::uint32_t parse_dada_key(std::string_view text) {
     if (text.empty()) {
         throw std::invalid_argument("PSRDADA key is empty");
     }
-    std::string hex(text);
-    if (hex.size() > 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) {
-        hex.erase(0, 2);
+    if (text.starts_with("0x") || text.starts_with("0X")) {
+        text.remove_prefix(2);
     }
-    if (hex.empty()) {
+    if (text.empty()) {
         throw std::invalid_argument("PSRDADA key is empty");
     }
-    char* end        = nullptr;
-    errno            = 0;
-    const auto value = std::strtoul(hex.c_str(), &end, 16);
-    if (end == hex.c_str() || *end != '\0' || errno == ERANGE ||
-        value > 0xFFFFFFFFUL) {
+    std::uint32_t value  = 0;
+    const auto* end      = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value, 16);
+    if (ec != std::errc{} || ptr != end) {
         throw std::invalid_argument(
             "PSRDADA key must be a hex id such as dada or 0xdada");
     }
-    return static_cast<std::uint32_t>(value);
-}
-
-DataType dm_dtype_from_nbits(int nbits) {
-    switch (nbits) {
-    case 8:
-        return DataType::kUInt8;
-    case 16:
-        return DataType::kUInt16;
-    case 32:
-        return DataType::kFloat32;
-    default:
-        throw std::invalid_argument("dm_nbits must be 8, 16 or 32");
-    }
+    return value;
 }
 
 namespace {
@@ -453,12 +440,11 @@ PipelineConfig parse_config(const toml::table& tbl) {
         parse_rfi(*rfi, cfg.rfi);
     }
     if (const auto d = root.table(
-            "dedisp", {"dm_min", "dm_max", "dm_tol", "dm_pulse_width",
-                       "dm_max_snr_loss", "coherent_dm", "subband_max_snr_loss",
-                       "dm_nbits", "device", "nthreads", "device_id"})) {
+            "dedisp", {"dm_min", "dm_max", "dm_pulse_width", "dm_max_snr_loss",
+                       "coherent_dm", "subband_max_snr_loss", "device",
+                       "nthreads", "device_id"})) {
         cfg.dedisp.dm_min = d->get("dm_min", cfg.dedisp.dm_min);
         cfg.dedisp.dm_max = d->get("dm_max", cfg.dedisp.dm_max);
-        cfg.dedisp.dm_tol = d->get("dm_tol", cfg.dedisp.dm_tol);
         cfg.dedisp.dm_pulse_width =
             d->get("dm_pulse_width", cfg.dedisp.dm_pulse_width);
         cfg.dedisp.dm_max_snr_loss =
@@ -468,15 +454,12 @@ PipelineConfig parse_config(const toml::table& tbl) {
         if (d->has("coherent_dm")) {
             cfg.dedisp.coherent_dm = d->number_or_auto("coherent_dm");
         }
-        if (const auto nbits = d->get<int64_t>("dm_nbits", 0); nbits != 0) {
-            cfg.dedisp.dm_dtype = dm_dtype_from_nbits(static_cast<int>(nbits));
-        }
         if (const auto device = d->str("device")) {
             try {
                 cfg.dedisp.device = dmt::parse_backend(*device);
             } catch (const std::invalid_argument& err) {
-                throw std::invalid_argument("Unknown [dedisp].device value: " +
-                                            std::string(err.what()));
+                throw std::invalid_argument(fmt::format(
+                    "Unknown [dedisp].device value: {}", err.what()));
             }
         }
         const auto nt = d->get<int64_t>("nthreads", cfg.dedisp.nthreads);
@@ -535,8 +518,8 @@ PipelineConfig parse_config(const toml::table& tbl) {
             s->size("subband_levels", cfg.search.subband_levels);
         if (cfg.search.subband_levels > SearchConfig::kMaxSubbandLevels) {
             throw std::invalid_argument(
-                "[search].subband_levels must be at most " +
-                std::to_string(SearchConfig::kMaxSubbandLevels));
+                fmt::format("[search].subband_levels must be at most {}",
+                            SearchConfig::kMaxSubbandLevels));
         }
         if (const auto mode = s->str("subband_dedup")) {
             cfg.search.subband_dedup = parse_subband_dedup(*mode);
@@ -559,18 +542,17 @@ PipelineConfig parse_config(const toml::table& tbl) {
             cfg.baseband.sideband = sideband_from_string(*side);
         }
         if (const auto* range = b->array("freq_range")) {
-            const auto lo = range->size() == 2 ? range->get(0) : nullptr;
-            const auto hi = range->size() == 2 ? range->get(1) : nullptr;
-            const auto lo_v =
-                lo != nullptr ? lo->value<double>() : std::optional<double>{};
-            const auto hi_v =
-                hi != nullptr ? hi->value<double>() : std::optional<double>{};
-            if (!lo_v || !hi_v) {
+            if (range->size() != 2) {
                 throw std::invalid_argument(
                     "[baseband].freq_range must be [lo, hi] in MHz");
             }
-            cfg.baseband.freq_range =
-                prepare::rfi::FrequencyRange{*lo_v, *hi_v};
+            const auto lo = (*range)[0].value<double>();
+            const auto hi = (*range)[1].value<double>();
+            if (!lo || !hi) {
+                throw std::invalid_argument(
+                    "[baseband].freq_range must be [lo, hi] in MHz");
+            }
+            cfg.baseband.freq_range = prepare::rfi::FrequencyRange{*lo, *hi};
         }
         cfg.baseband.tsamp = b->get("tsamp", cfg.baseband.tsamp);
     }
@@ -626,7 +608,6 @@ std::string PipelineConfig::to_toml_string() const {
     toml::table dedisp_table;
     dedisp_table.insert("dm_min", dedisp.dm_min);
     dedisp_table.insert("dm_max", dedisp.dm_max);
-    dedisp_table.insert("dm_tol", dedisp.dm_tol);
     dedisp_table.insert("dm_pulse_width", dedisp.dm_pulse_width);
     dedisp_table.insert("dm_max_snr_loss", dedisp.dm_max_snr_loss);
     if (dedisp.coherent_dm) {
@@ -637,7 +618,6 @@ std::string PipelineConfig::to_toml_string() const {
     dedisp_table.insert("subband_max_snr_loss", dedisp.subband_max_snr_loss);
     dedisp_table.insert("nthreads", dedisp.nthreads);
     dedisp_table.insert("device_id", dedisp.device_id);
-    dedisp_table.insert("dm_nbits", bits_of(dedisp.dm_dtype));
     dedisp_table.insert("device", dmt::to_string(dedisp.device));
     toml::table search_table;
     search_table.insert("boxcar_max", integer(search.boxcar_max));
@@ -767,7 +747,6 @@ std::vector<std::string> intensity_settings_in_use(const PipelineConfig& cfg) {
     check(!cfg.input.dada_key.empty(), "dada_key");
     check(cfg.input.fswap != def.input.fswap, "fswap");
     check(cfg.input.beam != def.input.beam, "input beam");
-    check(cfg.dedisp.dm_tol != def.dedisp.dm_tol, "dm_tol");
     check(cfg.dedisp.dm_pulse_width != def.dedisp.dm_pulse_width,
           "dm_pulse_width");
     check(cfg.dedisp.dm_max_snr_loss != def.dedisp.dm_max_snr_loss,
@@ -775,7 +754,6 @@ std::vector<std::string> intensity_settings_in_use(const PipelineConfig& cfg) {
     check(cfg.dedisp.coherent_dm != def.dedisp.coherent_dm, "coherent_dm");
     check(cfg.dedisp.subband_max_snr_loss != def.dedisp.subband_max_snr_loss,
           "subband_max_snr_loss");
-    check(cfg.dedisp.dm_dtype != def.dedisp.dm_dtype, "dm_nbits");
     check(cfg.search.use_trapezoid != def.search.use_trapezoid, "trapezoid");
     check(cfg.search.subband_levels != def.search.subband_levels,
           "subband_levels");
@@ -830,21 +808,12 @@ void PipelineConfig::validate_baseband() const {
 
 namespace {
 void validate_shared(const PipelineConfig& cfg) {
-    const auto& dedisp          = cfg.dedisp;
-    const auto& input           = cfg.input;
-    const auto& search          = cfg.search;
-    const auto& rfi             = cfg.rfi;
-    const auto memory_limit_mib = cfg.memory_limit_mib;
-    const auto nsamps_gulp      = cfg.nsamps_gulp;
-    const auto baseline_length  = cfg.baseline_length;
-    constexpr auto kMaxBoxcar   = PipelineConfig::kMaxBoxcar;
-    constexpr auto kMaxGulp     = PipelineConfig::kMaxGulp;
-    constexpr auto kMaxKeepBrightestPerDm =
-        PipelineConfig::kMaxKeepBrightestPerDm;
+    const auto& dedisp  = cfg.dedisp;
+    const auto& search  = cfg.search;
     const auto positive = [](const float& v, const char* name) {
         if (!is_positive_finite(v)) {
-            throw std::invalid_argument(std::string(name) +
-                                        " must be a finite number > 0");
+            throw std::invalid_argument(
+                fmt::format("{} must be a finite number > 0", name));
         }
     };
     if (!is_finite(dedisp.dm_min) || !is_finite(dedisp.dm_max) ||
@@ -852,27 +821,24 @@ void validate_shared(const PipelineConfig& cfg) {
         throw std::invalid_argument(
             "dm range must be finite with 0 <= dm_min < dm_max");
     }
-    // generate_dm_list never advances at dm_tol == 1 and returns NaN below.
-    if (!is_finite(dedisp.dm_tol) || !(dedisp.dm_tol > 1.0F)) {
-        throw std::invalid_argument("dm_tol must be a finite number > 1");
+    if (!is_positive_finite(dedisp.dm_max_snr_loss) ||
+        !(dedisp.dm_max_snr_loss < 1.0F)) {
+        throw std::invalid_argument("dm_max_snr_loss must be in (0, 1)");
     }
-    const auto loss = [](float v, const char* name) {
-        if (!is_finite(v) || v < 0.0F || !(v < 1.0F)) {
-            throw std::invalid_argument(std::string(name) +
-                                        " must be in [0, 1)");
-        }
-    };
-    loss(dedisp.dm_max_snr_loss, "dm_max_snr_loss");
-    loss(dedisp.subband_max_snr_loss, "subband_max_snr_loss");
+    if (!is_finite(dedisp.subband_max_snr_loss) ||
+        dedisp.subband_max_snr_loss < 0.0F ||
+        !(dedisp.subband_max_snr_loss < 1.0F)) {
+        throw std::invalid_argument("subband_max_snr_loss must be in [0, 1)");
+    }
     if (dedisp.coherent_dm && !is_finite(*dedisp.coherent_dm)) {
         throw std::invalid_argument("coherent_dm must be finite or auto");
     }
-    for (const auto& file : input.files) {
+    for (const auto& file : cfg.input.files) {
         if (file.empty()) {
             throw std::invalid_argument("input file names must not be empty");
         }
     }
-    if (memory_limit_mib >
+    if (cfg.memory_limit_mib >
         std::numeric_limits<SizeType>::max() / (SizeType{1} << 20U))
         throw std::invalid_argument("memory_limit_mib overflows byte count");
     positive(dedisp.dm_pulse_width, "dm_pulse_width");
@@ -889,15 +855,17 @@ void validate_shared(const PipelineConfig& cfg) {
     (void)to_string(search.peak_mode);
     (void)to_string(search.overflow_policy);
     if (search.overflow_policy == dmt::OverflowPolicy::kKeepBrightest &&
-        search.max_cands_per_dm > kMaxKeepBrightestPerDm) {
-        throw std::invalid_argument(
+        search.max_cands_per_dm > PipelineConfig::kMaxKeepBrightestPerDm) {
+        throw std::invalid_argument(fmt::format(
             "overflow_policy keep_brightest keeps max_cands_per_dm per plane "
-            "and DM trial in memory: max_cands_per_dm must be <= " +
-            std::to_string(kMaxKeepBrightestPerDm) + " (for example 16)");
+            "and DM trial in memory: max_cands_per_dm must be <= {} (for "
+            "example 16)",
+            PipelineConfig::kMaxKeepBrightestPerDm));
     }
-    if (search.boxcar_max == 0 || search.boxcar_max > kMaxBoxcar) {
-        throw std::invalid_argument("boxcar_max must be in [1, " +
-                                    std::to_string(kMaxBoxcar) + "]");
+    if (search.boxcar_max == 0 ||
+        search.boxcar_max > PipelineConfig::kMaxBoxcar) {
+        throw std::invalid_argument(fmt::format("boxcar_max must be in [1, {}]",
+                                                PipelineConfig::kMaxBoxcar));
     }
     if (!is_finite(search.wtsp) || !(search.wtsp >= 1.0F)) {
         throw std::invalid_argument("wtsp must be a finite number >= 1");
@@ -922,22 +890,22 @@ void validate_shared(const PipelineConfig& cfg) {
     }
     if (search.subband_levels > SearchConfig::kMaxSubbandLevels) {
         throw std::invalid_argument(
-            "subband_levels must be at most " +
-            std::to_string(SearchConfig::kMaxSubbandLevels));
+            fmt::format("subband_levels must be at most {}",
+                        SearchConfig::kMaxSubbandLevels));
     }
     if (search.waterfall_nbits != 8 && search.waterfall_nbits != 32) {
         throw std::invalid_argument("waterfall_nbits must be 8 or 32");
     }
-    if (nsamps_gulp == 0 || nsamps_gulp > kMaxGulp) {
-        throw std::invalid_argument("nsamps_gulp must be in [1, " +
-                                    std::to_string(kMaxGulp) + "]");
+    if (cfg.nsamps_gulp == 0 || cfg.nsamps_gulp > PipelineConfig::kMaxGulp) {
+        throw std::invalid_argument(fmt::format(
+            "nsamps_gulp must be in [1, {}]", PipelineConfig::kMaxGulp));
     }
-    if (search.boxcar_max >= nsamps_gulp) {
+    if (search.boxcar_max >= cfg.nsamps_gulp) {
         throw std::invalid_argument(
             "boxcar_max must be smaller than nsamps_gulp");
     }
-    positive(baseline_length, "baseline_length");
-    rfi.validate();
+    positive(cfg.baseline_length, "baseline_length");
+    cfg.rfi.validate();
 }
 } // namespace
 
@@ -946,8 +914,8 @@ Sideband sideband_from_string(std::string_view s) {
         return Sideband::kUpper;
     if (s == "lower")
         return Sideband::kLower;
-    throw std::invalid_argument("sideband must be 'upper' or 'lower', not '" +
-                                std::string(s) + "'");
+    throw std::invalid_argument(
+        fmt::format("sideband must be 'upper' or 'lower', not '{}'", s));
 }
 
 std::string to_string(Sideband sideband) {
@@ -969,7 +937,7 @@ dmt::PeakFindingMode peak_mode_from_string(std::string_view s) {
         return dmt::PeakFindingMode::kContiguousPeakAcrossWidths;
     if (s == "all")
         return dmt::PeakFindingMode::kAllAboveThreshold;
-    throw std::invalid_argument("Unknown peak_mode: " + std::string(s));
+    throw std::invalid_argument(fmt::format("Unknown peak_mode: {}", s));
 }
 
 dmt::OverflowPolicy overflow_policy_from_string(std::string_view s) {
@@ -977,7 +945,7 @@ dmt::OverflowPolicy overflow_policy_from_string(std::string_view s) {
         return dmt::OverflowPolicy::kDropNew;
     if (s == "keep_brightest")
         return dmt::OverflowPolicy::kKeepBrightest;
-    throw std::invalid_argument("Unknown overflow_policy: " + std::string(s));
+    throw std::invalid_argument(fmt::format("Unknown overflow_policy: {}", s));
 }
 
 std::string to_string(dmt::OverflowPolicy policy) {

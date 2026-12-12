@@ -23,12 +23,10 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     cfg.input.beam                  = 2;
     cfg.dedisp.dm_min               = 2.0F;
     cfg.dedisp.dm_max               = 202.0F;
-    cfg.dedisp.dm_tol               = 1.1F;
     cfg.dedisp.dm_pulse_width       = 70.0F;
     cfg.dedisp.dm_max_snr_loss      = 0.07F;
     cfg.dedisp.coherent_dm          = 413.5F;
     cfg.dedisp.subband_max_snr_loss = 0.15F;
-    cfg.dedisp.dm_dtype             = frost::DataType::kUInt16;
     cfg.dedisp.device               = dmt::Backend::kHIP;
     cfg.dedisp.nthreads             = 4;
     cfg.dedisp.device_id            = 3;

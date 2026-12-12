@@ -77,8 +77,8 @@ void RfiConfig::validate() const {
         throw std::invalid_argument("Invalid rfi.zero_dm");
     }
     if (zero_dm_degree > kMaxZeroDmDegree) {
-        throw std::invalid_argument("rfi.zero_dm_degree must be <= " +
-                                    std::to_string(kMaxZeroDmDegree));
+        throw std::invalid_argument(
+            fmt::format("rfi.zero_dm_degree must be <= {}", kMaxZeroDmDegree));
     }
 }
 

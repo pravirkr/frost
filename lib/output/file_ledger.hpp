@@ -7,6 +7,7 @@
 #include <string>
 #include <system_error>
 
+#include <fmt/format.h>
 #include <unistd.h>
 
 namespace frost::output {
@@ -18,10 +19,9 @@ public:
         static std::atomic<uint64_t> next{0};
         const auto base = std::filesystem::temp_directory_path();
         for (;;) {
-            m_directory =
-                base / ("frost_files_" +
-                        std::to_string(static_cast<long>(::getpid())) + "_" +
-                        std::to_string(next.fetch_add(1)));
+            m_directory = base / fmt::format("frost_files_{}_{}",
+                                             static_cast<long>(::getpid()),
+                                             next.fetch_add(1));
             std::error_code ec;
             if (std::filesystem::create_directory(m_directory, ec))
                 break;

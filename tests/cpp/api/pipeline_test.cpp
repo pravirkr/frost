@@ -116,7 +116,6 @@ TEST_CASE("Pipeline runs a synthetic filterbank end to end and writes a "
 
     cfg.dedisp.dm_min         = 0.0F;
     cfg.dedisp.dm_max         = 50.0F;
-    cfg.dedisp.dm_tol         = 1.25F;
     cfg.dedisp.dm_pulse_width = 1000.0F;
 
     cfg.search.boxcar_max      = 32;
@@ -232,7 +231,6 @@ TEST_CASE("FDMT pipeline merges peaks that close in different gulps",
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
     cfg.dedisp.dm_max            = 50.0F;
-    cfg.dedisp.dm_tol            = 1.25F;
     cfg.dedisp.dm_pulse_width    = 1000.0F;
     cfg.search.boxcar_max        = kBoxcar;
     cfg.search.detect_thresh     = 5.0F;
@@ -373,7 +371,6 @@ TEST_CASE("Pipeline writes every detection when clustering is off",
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
     cfg.dedisp.dm_max            = 80.0F;
-    cfg.dedisp.dm_tol            = 1.25F;
     cfg.dedisp.dm_pulse_width    = 1000.0F;
     cfg.search.boxcar_max        = 16;
     cfg.search.detect_thresh     = 5.0F;
@@ -422,7 +419,6 @@ TEST_CASE("trapezoid filters reach the fused search", "[pipeline]") {
     cfg.rfi.narrow.enabled    = false;
     cfg.dedisp.dm_min         = 0.0F;
     cfg.dedisp.dm_max         = 80.0F;
-    cfg.dedisp.dm_tol         = 1.25F;
     cfg.dedisp.dm_pulse_width = 1000.0F;
     cfg.search.boxcar_max     = 16;
     cfg.search.wtsp           = 1.0F;
@@ -465,7 +461,6 @@ TEST_CASE("Pipeline sub-band search collapses nested hits when clustering",
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
     cfg.dedisp.dm_max            = 40.0F;
-    cfg.dedisp.dm_tol            = 1.25F;
     cfg.dedisp.dm_pulse_width    = 1000.0F;
     cfg.search.boxcar_max        = 16;
     cfg.search.detect_thresh     = 6.0F;
@@ -575,7 +570,6 @@ TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
     cfg.dedisp.dm_max            = 400.0F;
-    cfg.dedisp.dm_tol            = 1.25F;
     cfg.dedisp.dm_pulse_width    = 1000.0F;
     cfg.search.boxcar_max        = 16;
     cfg.search.detect_thresh     = 6.0F;
@@ -680,7 +674,6 @@ TEST_CASE(
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
     cfg.dedisp.dm_max            = 120.0F;
-    cfg.dedisp.dm_tol            = 1.25F;
     cfg.dedisp.dm_pulse_width    = 1000.0F;
     cfg.search.boxcar_max        = 16;
     cfg.search.detect_thresh     = 6.0F;
@@ -836,7 +829,6 @@ ColdPrefixRun run_cold_prefix_band(SizeType nsamps) {
     cfg.rfi.narrow.enabled    = false;
     cfg.dedisp.dm_min         = 0.0F;
     cfg.dedisp.dm_max         = 200.0F;
-    cfg.dedisp.dm_tol         = 1.25F;
     cfg.dedisp.dm_pulse_width = 10000.0F;
     cfg.search.boxcar_max     = 16;
     cfg.search.detect_thresh  = 6.0F;
@@ -956,7 +948,6 @@ TEST_CASE("fswap dedisperses on the swapped frequency axis", "[pipeline]") {
     cfg.rfi.narrow.enabled    = false;
     cfg.dedisp.dm_min         = 0.0F;
     cfg.dedisp.dm_max         = 200.0F;
-    cfg.dedisp.dm_tol         = 1.25F;
     cfg.dedisp.dm_pulse_width = 1000.0F;
     cfg.search.boxcar_max     = 16;
     cfg.search.detect_thresh  = 7.0F;
@@ -1046,7 +1037,6 @@ frost::config::PipelineConfig mask_order_config(SizeType gulp) {
     cfg.rfi.narrow.enabled    = false;
     cfg.dedisp.dm_min         = 0.0F;
     cfg.dedisp.dm_max         = 200.0F;
-    cfg.dedisp.dm_tol         = 1.25F;
     cfg.dedisp.dm_pulse_width = 1000.0F;
     cfg.search.boxcar_max     = 16;
     cfg.search.detect_thresh  = 7.0F;

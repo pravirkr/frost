@@ -46,13 +46,11 @@ using RfiConfig = prepare::rfi::RfiConfig;
 struct DedispConfig {
     float dm_min         = 0.0F;
     float dm_max         = 1000.0F;
-    float dm_tol         = 1.25F;
     float dm_pulse_width = 40.0F; // microseconds
     // Trial spacing: a loss in (0, 1) uses dmt's generate_dm_grid(),
     // keeping a pulse halfway between two trials at 1 - loss of its S/N
-    // (which models `coherent_dm`); 0 spaces trials by `dm_tol` (frost's
-    // Levin rule) instead. 0.10 is provisional until calibrated with
-    // injections.
+    // (which models `coherent_dm`). 0.10 is provisional until calibrated
+    // with injections.
     float dm_max_snr_loss = 0.10F;
     // DM the channels were coherently dedispersed to (pc cm^-3); 0 for
     // ordinary filterbank data. Empty: read it from the input (PSRFITS
@@ -62,7 +60,6 @@ struct DedispConfig {
     // trial the tree computes; a loss in (0, 1) searches only the trials
     // dmt's grid needs at that loss in each sub-band.
     float subband_max_snr_loss = 0.0F;
-    DataType dm_dtype          = DataType::kFloat32;
     // FDMT execution backend. Writes float32; adaptive DM scrunching is
     // not used. `nthreads` is the OpenMP thread count on CPU (default 1,
     // superseding OMP_NUM_THREADS; ignored and fixed to 1 on cuda/hip).
@@ -204,11 +201,11 @@ struct PipelineConfig {
     [[nodiscard]] std::string to_toml_string() const;
 
     /** Throws `std::invalid_argument` for values that would hang, crash or
-     * silently misbehave downstream (non-finite numbers, `dm_tol <= 1`,
-     * `boxcar_max >= nsamps_gulp`, ...). `from_toml` does not call it, so
-     * a loaded file can still be overridden by the CLI first; `frost` and
-     * `Pipeline` both do. Unknown TOML keys and wrong-typed values are
-     * rejected earlier, in `from_toml`. */
+     * silently misbehave downstream (non-finite numbers, invalid
+     * `dm_max_snr_loss`, `boxcar_max >= nsamps_gulp`, ...). `from_toml` does
+     * not call it, so a loaded file can still be overridden by the CLI first;
+     * `frost` and `Pipeline` both do. Unknown TOML keys and wrong-typed values
+     * are rejected earlier, in `from_toml`. */
     void validate() const;
 
     /** The checks of `validate()` for `frost baseband`: the [baseband]
@@ -227,10 +224,6 @@ struct PipelineConfig {
     static constexpr SizeType kMaxKeepBrightestPerDm = 1024;
     bool operator==(const PipelineConfig&) const     = default;
 };
-
-/** Maps a `dm_nbits` value (8, 16 or 32; 32 means float) to the
- * DMT output `DataType`. */
-DataType dm_dtype_from_nbits(int nbits);
 
 /** Parse/format the baseband sideband ("upper", "lower"). */
 Sideband sideband_from_string(std::string_view s);

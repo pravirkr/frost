@@ -2,10 +2,10 @@
 #include <bit>
 #include <cmath>
 #include <stdexcept>
-#include <string>
 
 #include <dmt/common/dm_grids.hpp>
 #include <dmt/common/types.hpp>
+#include <fmt/format.h>
 
 #include <frost/common/numeric.hpp>
 #include <frost/dedisp/dedisp.hpp>
@@ -57,11 +57,10 @@ std::vector<float> generate_dm_list(const DedispPlanConfig& cfg) {
             edges.f_max) /
         cfg.dt;
     if (!(max_delay >= 0.5)) {
-        throw std::invalid_argument(
-            "DM range " + std::to_string(cfg.dm_min) + " to " +
-            std::to_string(cfg.dm_max) + " spans " + std::to_string(max_delay) +
-            " samples of dispersion delay across the band, under one: raise "
-            "dm_max");
+        throw std::invalid_argument(fmt::format(
+            "DM range {:g} to {:g} spans {:.3g} samples of dispersion delay "
+            "across the band, under one: raise dm_max",
+            cfg.dm_min, cfg.dm_max, max_delay));
     }
     const dmt::plans::DMGridConfig grid = {
         .f_min        = edges.f_min,
@@ -94,9 +93,9 @@ dmt::plans::FDMTPlan make_dmt_fdmt_plan(const DedispPlanConfig& cfg) {
     const auto levels = static_cast<SizeType>(std::bit_width(cfg.nchans - 1));
     if (cfg.subband_depth > 0 && cfg.subband_depth >= levels) {
         throw std::invalid_argument(
-            "subband_levels " + std::to_string(cfg.subband_depth) +
-            " is too deep for " + std::to_string(cfg.nchans) +
-            " channels: at most " + std::to_string(levels - 1));
+            fmt::format("subband_levels {} is too deep for {} channels: at "
+                        "most {}",
+                        cfg.subband_depth, cfg.nchans, levels - 1));
     }
     return {/*f_min=*/edges.f_min,
             /*f_max=*/edges.f_max,

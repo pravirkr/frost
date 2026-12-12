@@ -102,12 +102,12 @@ TEST_CASE("PipelineConfig::validate rejects degenerate settings",
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
 
-    auto cfg          = good();
-    cfg.dedisp.dm_tol = 1.0F; // the DM list would never advance
+    auto cfg                   = good();
+    cfg.dedisp.dm_max_snr_loss = 0.0F;
     CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
 
-    cfg               = good();
-    cfg.dedisp.dm_tol = 0.5F;
+    cfg                        = good();
+    cfg.dedisp.dm_max_snr_loss = 1.0F;
     CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
 
     cfg               = good();

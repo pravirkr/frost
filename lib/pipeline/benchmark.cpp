@@ -111,17 +111,14 @@ std::string workload_text(bool async_io) {
 } // namespace
 
 BenchmarkReport run_benchmark(config::PipelineConfig cfg) {
-    cfg.rfi                = {};
-    cfg.rfi.narrow.enabled = false;
-    cfg.rfi.broad.enabled  = false;
-    cfg.dedisp.dm_min      = 0.0F;
-    cfg.dedisp.dm_max      = 1000.0F;
-    cfg.dedisp.dm_tol      = 1.25F;
-    // The fixed workload predates dmt's grid and keep_brightest.
-    cfg.dedisp.dm_max_snr_loss  = 0.0F;
+    cfg.rfi                     = {};
+    cfg.rfi.narrow.enabled      = false;
+    cfg.rfi.broad.enabled       = false;
+    cfg.dedisp.dm_min           = 0.0F;
+    cfg.dedisp.dm_max           = 1000.0F;
+    cfg.dedisp.dm_max_snr_loss  = 0.10F;
     cfg.dedisp.coherent_dm      = 0.0F;
     cfg.dedisp.dm_pulse_width   = 40.0F;
-    cfg.dedisp.dm_dtype         = DataType::kFloat32;
     cfg.search.boxcar_max       = 4096;
     cfg.search.peak_mode        = dmt::PeakFindingMode::kContiguousPeakPerWidth;
     cfg.search.max_candidates   = 131'072;

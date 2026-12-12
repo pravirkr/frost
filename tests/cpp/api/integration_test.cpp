@@ -75,7 +75,6 @@ TEST_CASE("End-to-end: multiple injected pulses at different times/widths/"
 
     cfg.dedisp.dm_min         = 0.0F;
     cfg.dedisp.dm_max         = 20.0F; // small DM range -> small max_delay
-    cfg.dedisp.dm_tol         = 1.25F;
     cfg.dedisp.dm_pulse_width = 1000.0F;
 
     cfg.search.boxcar_max      = 32;

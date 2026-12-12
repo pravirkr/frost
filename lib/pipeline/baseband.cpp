@@ -1,19 +1,15 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <filesystem>
 #include <limits>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -31,6 +27,7 @@
 
 #include "lib/pipeline/baseband_rfi.hpp"
 #include "lib/pipeline/engine_config.hpp"
+#include "lib/pipeline/prefetch.hpp"
 #ifdef FROST_ENABLE_GPU
 #include "lib/pipeline/baseband_device.hpp"
 #include "lib/prepare/device_rfi.hpp" // WaterfallBuffer: the explicit stream
@@ -89,7 +86,9 @@ public:
                      bool async)
         : m_source(&source),
           m_chunk(chunk),
-          m_async(async) {
+          m_driver(chunk, async, [this](std::size_t slot) {
+              return m_source->read_groups(m_chunk, kRecorded, m_spans[slot]);
+          }) {
         const std::size_t nslots = async ? 2 : 1;
         for (std::size_t s = 0; s < nslots; ++s) {
             m_bufs[s].resize(groups.size());
@@ -104,147 +103,29 @@ public:
         }
     }
 
-    BasebandPrefetch(const BasebandPrefetch&)            = delete;
-    BasebandPrefetch& operator=(const BasebandPrefetch&) = delete;
-    ~BasebandPrefetch() { shutdown(); }
-
     struct Chunk {
         std::span<const std::vector<std::byte>> groups;
         SizeType nread = 0;
     };
 
     Chunk next() {
-        if (!m_async) {
-            const auto start = Clock::now();
-            const auto got =
-                m_source->read_groups(m_chunk, kRecorded, m_spans[0]);
-            m_read_s += seconds_since(start);
-            return {m_bufs[0], got};
-        }
-        ensure_thread();
-        if (!m_have_current) {
-            request(0);
-            m_current      = 0;
-            m_have_current = true;
-        }
-        wait_ready(m_current);
-        rethrow();
-        const int done = m_current;
-        const auto got = m_nread[static_cast<std::size_t>(done)];
-        if (got == m_chunk) {
-            const int other = 1 - done;
-            request(other);
-            m_current = other;
-        }
-        return {m_bufs[static_cast<std::size_t>(done)], got};
+        const auto ready = m_driver.next();
+        return {m_bufs[ready.slot], ready.nread};
     }
 
-    void shutdown() {
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            m_stop = true;
-            m_cv.notify_all();
-        }
-        if (m_thread.joinable()) {
-            m_thread.join();
-        }
-    }
-
-    double read_seconds() const {
-        std::lock_guard<std::mutex> lock(m_mu);
-        return m_read_s;
-    }
-
+    void shutdown() { m_driver.shutdown(); }
+    double read_seconds() const { return m_driver.read_seconds(); }
     SizeType bytes() const noexcept { return m_total_bytes; }
 
 private:
-    void ensure_thread() {
-        if (!m_thread.joinable()) {
-            m_thread = std::thread([this] { run(); });
-        }
-    }
-
-    void request(int slot) {
-        std::lock_guard<std::mutex> lock(m_mu);
-        m_ready[static_cast<std::size_t>(slot)] = false;
-        m_requested                             = slot;
-        m_cv.notify_all();
-    }
-
-    void wait_ready(int slot) {
-        std::unique_lock<std::mutex> lock(m_mu);
-        m_cv.wait(lock, [&] {
-            return m_ready[static_cast<std::size_t>(slot)] || m_eptr;
-        });
-    }
-
-    void rethrow() {
-        std::exception_ptr eptr;
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            eptr = m_eptr;
-        }
-        if (eptr) {
-            std::rethrow_exception(eptr);
-        }
-    }
-
-    void run() {
-        while (true) {
-            int slot = -1;
-            {
-                std::unique_lock<std::mutex> lock(m_mu);
-                m_cv.wait(lock, [&] { return m_stop || m_requested >= 0; });
-                if (m_stop) {
-                    return;
-                }
-                slot        = m_requested;
-                m_requested = -1;
-            }
-            SizeType got   = 0;
-            double seconds = 0.0;
-            std::exception_ptr eptr;
-            try {
-                const auto start = Clock::now();
-                got              = m_source->read_groups(
-                    m_chunk, kRecorded,
-                    m_spans[static_cast<std::size_t>(slot)]);
-                seconds = seconds_since(start);
-            } catch (...) {
-                eptr = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lock(m_mu);
-                if (eptr) {
-                    m_eptr = eptr;
-                    m_cv.notify_all();
-                    return;
-                }
-                m_nread[static_cast<std::size_t>(slot)] = got;
-                m_read_s += seconds;
-                m_ready[static_cast<std::size_t>(slot)] = true;
-                m_cv.notify_all();
-            }
-        }
-    }
-
     psrio::BasebandSource* m_source;
     SizeType m_chunk;
-    bool m_async;
     SizeType m_total_bytes = 0;
     std::array<std::vector<std::vector<std::byte>>, 2> m_bufs;
     std::array<std::vector<std::span<std::byte>>, 2> m_spans;
-    std::array<SizeType, 2> m_nread{};
-    std::array<bool, 2> m_ready{};
-    mutable std::mutex m_mu;
-    std::condition_variable m_cv;
-    std::thread m_thread;
-    int m_requested     = -1;
-    int m_current       = 0;
-    bool m_have_current = false;
-    bool m_stop         = false;
-    double m_read_s     = 0.0;
-    std::exception_ptr m_eptr;
+    // Destroyed first so the reader thread joins before m_bufs/m_spans are
+    // freed.
+    DoubleBufferPrefetch m_driver;
 };
 
 } // namespace
@@ -310,7 +191,7 @@ public:
         m_offsets        = plan.get_subband_read_offsets();
         m_block          = m_engine.get_block_nsamps();
         m_stride         = m_engine.get_stride_nsamps();
-        m_max_offset = *std::max_element(m_offsets.begin(), m_offsets.end());
+        m_max_offset     = std::ranges::max(m_offsets);
         allocate_buffers();
         m_rfi.emplace(m_cfg, m_source, plan, m_exec, m_groups, m_stride);
         // The ring keeps every sample a block reads, from the block start to
@@ -349,12 +230,11 @@ public:
         const auto need   = m_position + m_max_offset + m_block;
         clean_to(need);
         if (m_clean_end >= need) {
-            search_block(m_block + m_max_offset);
+            search_and_publish(m_block + m_max_offset, false);
             m_position += m_stride;
         } else {
             // End of the stream: the rest is shorter than a block.
-            const auto valid = m_clean_end - m_position;
-            search_tail(valid);
+            search_and_publish(m_clean_end - m_position, true);
             m_done = true;
             finish();
         }
@@ -445,7 +325,7 @@ private:
             const auto block   = est.plan.get_block_nsamps();
             const auto stride  = est.plan.get_stride_nsamps();
             const auto& offs   = est.plan.get_subband_read_offsets();
-            const auto max_off = *std::max_element(offs.begin(), offs.end());
+            const auto max_off = std::ranges::max(offs);
             const auto nsub    = static_cast<SizeType>(m_source.nchan());
             const auto n_p     = est.plan.get_n_p();
             const auto rfi     = baseband::BasebandRfi::estimate_memory(
@@ -555,9 +435,11 @@ private:
 #endif
         m_staging.resize(ngroups);
         m_staging_spans.resize(ngroups);
+        m_staging_const_spans.resize(ngroups);
         for (std::size_t g = 0; g < ngroups; ++g) {
             m_staging[g].resize(block_bytes[g]);
-            m_staging_spans[g] = m_staging[g];
+            m_staging_spans[g]       = m_staging[g];
+            m_staging_const_spans[g] = m_staging[g];
         }
     }
 
@@ -642,7 +524,7 @@ private:
         const auto t     = Clock::now();
         const auto& view = m_rfi->view();
         for (std::size_t g = 0; g < m_groups.size(); ++g) {
-            auto* base = reinterpret_cast<std::byte*>(m_rfi->staging(g).data());
+            auto* base = std::as_writable_bytes(m_rfi->staging(g)).data();
             for (SizeType c = 0; c < m_groups[g]; ++c) {
                 auto* dst = base + (c * view.block * m_slot);
                 ring_read(g, c, m_rfi_pos, dst, valid);
@@ -704,17 +586,25 @@ private:
                (((c * m_capacity) + (sample % m_capacity)) * m_slot);
     }
 
+    template <class Fn>
+    void for_ring_segments(
+        std::size_t g, SizeType c, SizeType sample, SizeType n, Fn&& fn) {
+        const auto first = std::min(n, m_capacity - (sample % m_capacity));
+        fn(ring_at(g, c, sample), SizeType{0}, first);
+        if (first < n) {
+            fn(ring_at(g, c, sample + first), first, n - first);
+        }
+    }
+
     void ring_write(std::size_t g,
                     SizeType c,
                     SizeType sample,
                     const std::byte* src,
                     SizeType n) {
-        const auto first = std::min(n, m_capacity - (sample % m_capacity));
-        std::memcpy(ring_at(g, c, sample), src, first * m_slot);
-        if (first < n) {
-            std::memcpy(ring_at(g, c, sample + first), src + (first * m_slot),
-                        (n - first) * m_slot);
-        }
+        for_ring_segments(
+            g, c, sample, n, [&](std::byte* dst, SizeType off, SizeType count) {
+                std::memcpy(dst, src + (off * m_slot), count * m_slot);
+            });
     }
 
     void ring_read(std::size_t g,
@@ -722,22 +612,20 @@ private:
                    SizeType sample,
                    std::byte* dst,
                    SizeType n) {
-        const auto first = std::min(n, m_capacity - (sample % m_capacity));
-        std::memcpy(dst, ring_at(g, c, sample), first * m_slot);
-        if (first < n) {
-            std::memcpy(dst + (first * m_slot), ring_at(g, c, sample + first),
-                        (n - first) * m_slot);
-        }
+        for_ring_segments(
+            g, c, sample, n,
+            [&](const std::byte* src, SizeType off, SizeType count) {
+                std::memcpy(dst + (off * m_slot), src, count * m_slot);
+            });
     }
 
     // Noise over `n` samples of recorded subband `s` from stream `sample`.
     void ring_fill(
         std::size_t g, SizeType c, SizeType s, SizeType sample, SizeType n) {
-        const auto first = std::min(n, m_capacity - (sample % m_capacity));
-        m_rfi->fill(s, sample, ring_at(g, c, sample), first);
-        if (first < n)
-            m_rfi->fill(s, sample + first, ring_at(g, c, sample + first),
-                        n - first);
+        for_ring_segments(g, c, sample, n,
+                          [&](std::byte* dst, SizeType off, SizeType count) {
+                              m_rfi->fill(s, sample + off, dst, count);
+                          });
     }
 
     // Fills the block staging: subband s from its own offset, `valid`
@@ -745,12 +633,12 @@ private:
     void extract(std::span<std::span<std::uint8_t>> staging, SizeType valid) {
         for (std::size_t s = 0; s < m_subband.size(); ++s) {
             const auto [g, c] = m_subband[s];
-            auto* dst        = reinterpret_cast<std::byte*>(staging[g].data()) +
-                               (c * m_block * m_slot);
-            const auto start = m_position + m_offsets[s];
-            const auto n     = valid > m_offsets[s]
-                                   ? std::min(valid - m_offsets[s], m_block)
-                                   : SizeType{0};
+            auto* dst         = std::as_writable_bytes(staging[g]).data() +
+                                (c * m_block * m_slot);
+            const auto start  = m_position + m_offsets[s];
+            const auto n      = valid > m_offsets[s]
+                                    ? std::min(valid - m_offsets[s], m_block)
+                                    : SizeType{0};
             if (n > 0) {
                 if (start + m_capacity < m_read_end || start + n > m_clean_end)
                     throw std::logic_error("frost baseband: ring underrun");
@@ -765,8 +653,7 @@ private:
     dmt::CohFDMTMask block_mask() {
         const auto channel = m_rfi->plan_mask(m_position, m_offsets, m_block);
         // dmt rebuilds its noise tables whenever the mask changes.
-        if (!std::equal(channel.begin(), channel.end(), m_last_mask.begin(),
-                        m_last_mask.end())) {
+        if (!std::ranges::equal(channel, m_last_mask)) {
             ++m_mask_changes;
             if (spdlog::should_log(spdlog::level::debug)) {
                 const auto killed = [](std::span<const std::uint8_t> m,
@@ -793,21 +680,12 @@ private:
         return {.channel = channel, .notch = m_notches};
     }
 
-    // A full block: every subband's samples are in the ring.
-    void search_block(SizeType valid) {
-        auto view = run_engine(valid, false);
-        publish(view, false);
-    }
-
-    // The last block, of which the first `valid` raw samples (from the
-    // block start, before subband offsets) are data.
-    void search_tail(SizeType valid) {
-        if (valid == 0) {
+    void search_and_publish(SizeType valid, bool tail) {
+        if (tail && valid == 0) {
             publish(dmt::CandidateResultView{}, true);
             return;
         }
-        auto view = run_engine(valid, true);
-        publish(view, true);
+        publish(run_engine(valid, tail), tail);
     }
 
     dmt::CandidateResultView run_engine(SizeType valid, bool tail) {
@@ -835,10 +713,8 @@ private:
         m_extract_s += seconds_since(t);
         m_profile.read_s = m_prefetch->read_seconds() + m_extract_s;
         t                = Clock::now();
-        std::vector<std::span<const std::uint8_t>> groups(m_groups.size());
-        for (std::size_t g = 0; g < m_groups.size(); ++g)
-            groups[g] = m_staging[g];
-        const std::span<const std::span<const std::uint8_t>> in(groups);
+        const std::span<const std::span<const std::uint8_t>> in(
+            m_staging_const_spans);
         const auto view = tail ? m_engine.execute_tail(in, valid, mask)
                                : m_engine.execute(in, mask);
         m_profile.dedisp_s += seconds_since(t);
@@ -1010,6 +886,7 @@ private:
     std::optional<BasebandPrefetch> m_prefetch;
     std::vector<std::vector<std::uint8_t>> m_staging;
     std::vector<std::span<std::uint8_t>> m_staging_spans;
+    std::vector<std::span<const std::uint8_t>> m_staging_const_spans;
 #ifdef FROST_ENABLE_GPU
     std::optional<device::WaterfallBuffer> m_queue;
     std::optional<device::BasebandUpload> m_upload;
