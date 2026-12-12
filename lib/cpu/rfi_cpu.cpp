@@ -10,7 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
-#include <string>
+#include <type_traits>
 #include <utility>
 
 #include <fmt/format.h>
@@ -97,71 +97,44 @@ void RFICleaner::Impl::execute(std::span<uint8_t> block, bool validated) {
     m_nwin   = std::max<SizeType>(nsamps / m_window_len, 1);
 
     kernels::dispatch(m_layout.dtype, [&](auto codec) {
-        using C = decltype(codec);
-        auto t  = detail::Clock::now();
-        measure_bandpass<C>();
-        m_report.t_bandpass =
-            std::chrono::duration<double>(detail::Clock::now() - t).count();
-
-        t = detail::Clock::now();
-        if (m_need_moments) {
-            measure_moments<C>();
-        }
-        build_channel_mask();
-        m_report.t_moments =
-            std::chrono::duration<double>(detail::Clock::now() - t).count();
-
-        t = detail::Clock::now();
-        scan_rows<C>();
-        m_report.t_scan =
-            std::chrono::duration<double>(detail::Clock::now() - t).count();
-
-        t = detail::Clock::now();
-        build_flags();
-        m_report.t_flags =
-            std::chrono::duration<double>(detail::Clock::now() - t).count();
-
-        t = detail::Clock::now();
-        apply<C>();
-        m_report.t_apply =
-            std::chrono::duration<double>(detail::Clock::now() - t).count();
+        using C         = decltype(codec);
+        const auto time = [](auto&& fn) {
+            const auto t = detail::Clock::now();
+            fn();
+            return std::chrono::duration<double>(detail::Clock::now() - t)
+                .count();
+        };
+        m_report.t_bandpass = time([&] { measure_bandpass<C>(); });
+        m_report.t_moments  = time([&] {
+            if (m_need_moments) {
+                measure_moments<C>();
+            }
+            build_channel_mask();
+        });
+        m_report.t_scan     = time([&] { scan_rows<C>(); });
+        m_report.t_flags    = time([&] { build_flags(); });
+        m_report.t_apply    = time([&] { apply<C>(); });
     });
     ++m_block_index;
 }
 
 SizeType RFICleaner::Impl::memory_usage() const noexcept {
-    return m_static_mask.capacity() * sizeof(uint8_t) +
-           m_mask.capacity() * sizeof(uint8_t) +
-           m_work.capacity() * sizeof(float) +
-           m_normalized.capacity() * sizeof(float) +
-           (m_tail_loc.capacity() + m_tail_scale.capacity() +
-            m_tail_output_loc.capacity() + m_tail_output_scale.capacity()) *
-               sizeof(float) +
-           m_loc.capacity() * sizeof(float) +
-           m_scale.capacity() * sizeof(float) +
-           m_inv_scale.capacity() * sizeof(float) +
-           m_moments.capacity() * sizeof(detail::MomentSums) +
-           m_clip_mean.capacity() * sizeof(float) +
-           m_clip_inv_std.capacity() * sizeof(float) +
-           m_bandpass_rows.capacity() * sizeof(float) +
-           m_unmeasured.capacity() * sizeof(SizeType) +
-           m_s_det.capacity() * sizeof(float) +
-           m_s_keep.capacity() * sizeof(float) +
-           m_row_std.capacity() * sizeof(float) +
-           m_kspec_pos.capacity() * sizeof(detail::Span) +
-           m_kspec_neg.capacity() * sizeof(detail::Span) +
-           m_kspec_whole.capacity() * sizeof(uint8_t) +
-           m_time_flags.capacity() * sizeof(uint8_t) +
-           m_good_prefix.capacity() * sizeof(SizeType) +
-           m_zdot_a.capacity() * sizeof(float) +
-           m_zdot_b.capacity() * sizeof(float) +
-           m_kchan_pos.capacity() * sizeof(detail::Segment) +
-           m_kchan_neg.capacity() * sizeof(detail::Segment) +
-           m_zdot_sums.capacity() * sizeof(detail::ZdotSums) +
-           m_kchan_state_pos.capacity() * sizeof(kernels::KadaneState) +
-           m_kchan_state_neg.capacity() * sizeof(kernels::KadaneState) +
-           m_chunk_min.capacity() * sizeof(float) +
-           m_chunk_max.capacity() * sizeof(float);
+    const auto bytes = [](const auto& v) noexcept {
+        return v.capacity() *
+               sizeof(typename std::remove_cvref_t<decltype(v)>::value_type);
+    };
+    return bytes(m_static_mask) + bytes(m_mask) + bytes(m_work) +
+           bytes(m_normalized) + bytes(m_tail_loc) + bytes(m_tail_scale) +
+           bytes(m_tail_output_loc) + bytes(m_tail_output_scale) +
+           bytes(m_loc) + bytes(m_scale) + bytes(m_inv_scale) +
+           bytes(m_moments) + bytes(m_clip_mean) + bytes(m_clip_inv_std) +
+           bytes(m_bandpass_rows) + bytes(m_unmeasured) + bytes(m_s_det) +
+           bytes(m_s_keep) + bytes(m_row_std) + bytes(m_kspec_pos) +
+           bytes(m_kspec_neg) + bytes(m_kspec_whole) + bytes(m_time_flags) +
+           bytes(m_good_prefix) + bytes(m_zdot_a) + bytes(m_zdot_b) +
+           bytes(m_kchan_pos) + bytes(m_kchan_neg) + bytes(m_zdot_sums) +
+           bytes(m_kchan_state_pos) + bytes(m_kchan_state_neg) +
+           bytes(m_chunk_min) + bytes(m_chunk_max);
 }
 
 std::span<const float>
@@ -199,21 +172,23 @@ RFICleaner::Impl::execute_normalized(std::span<uint8_t> block, SizeType valid) {
     // Reuse the full suite on float samples so fills and transforms are
     // not rounded back into the input's integer representation. Keep the
     // original narrow-band eligibility and equalisation calibration.
-    const auto dtype     = m_layout.dtype;
-    const auto row_bytes = m_row_bytes;
-    m_layout.dtype       = DataType::kFloat32;
-    m_row_bytes          = m_nchans * sizeof(float);
-    try {
+    {
+        struct LayoutGuard {
+            DataType& dtype_ref;
+            SizeType& row_bytes_ref;
+            DataType saved_dtype;
+            SizeType saved_row_bytes;
+            ~LayoutGuard() {
+                dtype_ref     = saved_dtype;
+                row_bytes_ref = saved_row_bytes;
+            }
+        } guard{m_layout.dtype, m_row_bytes, m_layout.dtype, m_row_bytes};
+        m_layout.dtype = DataType::kFloat32;
+        m_row_bytes    = m_nchans * sizeof(float);
         execute({reinterpret_cast<uint8_t*>(m_work.data()),
                  m_work.size() * sizeof(float)},
                 true);
-    } catch (...) {
-        m_layout.dtype = dtype;
-        m_row_bytes    = row_bytes;
-        throw;
     }
-    m_layout.dtype = dtype;
-    m_row_bytes    = row_bytes;
     if (short_block) {
         m_nsamps = valid;
         m_nwin   = 1;
@@ -497,8 +472,8 @@ void RFICleaner::Impl::build_flags() {
             }
         }
     }
-    m_report.samps_flagged = static_cast<SizeType>(
-        std::count(m_time_flags.begin(), m_time_flags.end(), 1U));
+    m_report.samps_flagged =
+        static_cast<SizeType>(std::ranges::count(m_time_flags, 1U));
 
     if (m_cfg.zero_dm == ZeroDMMode::kZdot) {
         m_zdot_a.assign(n, 0.0F);

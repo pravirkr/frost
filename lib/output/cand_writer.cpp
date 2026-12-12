@@ -35,8 +35,8 @@ CandWriter::CandWriter(const std::filesystem::path& path,
                           ? std::ios::out | std::ios::app
                           : std::ios::out | std::ios::trunc);
     if (!m_file) {
-        throw std::runtime_error("Failed to open candidate file: " +
-                                 path.string());
+        throw std::runtime_error(
+            fmt::format("Failed to open candidate file: {}", path.string()));
     }
 }
 

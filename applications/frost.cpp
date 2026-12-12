@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <filesystem>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -17,7 +16,6 @@
 
 #include <frost/common/version.hpp>
 #include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
 #include <frost/output/provenance.hpp>
 #include <frost/pipeline/baseband.hpp>
 #include <frost/pipeline/benchmark.hpp>
@@ -29,6 +27,24 @@
 #include <frost/prepare/rfi.hpp>
 
 namespace {
+
+double mib(frost::SizeType bytes) {
+    return static_cast<double>(bytes) / 1048576.0;
+}
+
+double gib(frost::SizeType bytes) {
+    return static_cast<double>(bytes) / 1073741824.0;
+}
+
+void record_failed_provenance(frost::output::RunProvenancePlan& p,
+                              std::string_view message) {
+    try {
+        p.execute("failed", {}, std::string(message));
+    } catch (const std::exception& metadata_error) {
+        spdlog::warn("Failed to update run provenance: {}",
+                     metadata_error.what());
+    }
+}
 
 void set_log_level(int verbosity) {
     if (verbosity <= 0) {
@@ -86,7 +102,7 @@ void apply_kill_file(frost::config::PipelineConfig& cfg,
 // What a beam reads, for messages: its files or its PSRDADA key.
 std::string input_label(const frost::config::InputConfig& input) {
     return input.files.empty()
-               ? "PSRDADA key " + input.dada_key
+               ? fmt::format("PSRDADA key {}", input.dada_key)
                : fmt::format("{}", fmt::join(input.files, ", "));
 }
 
@@ -110,9 +126,6 @@ int run_multibeam(frost::config::PipelineConfig cfg,
     auto plan = frost::pipeline::plan_multibeam(cfg, ptrs, gulp_is_default);
     for (std::size_t k = 0; k < plan.configs.size(); ++k)
         plan.configs[k].input = inputs[k];
-    const auto mib = [](frost::SizeType bytes) {
-        return static_cast<double>(bytes) / 1048576.0;
-    };
     spdlog::info("{} beams: memory {:.0f} MiB split into {:.0f} MiB per beam; "
                  "nsamps_gulp {}",
                  plan.configs.size(), mib(plan.pool_bytes),
@@ -162,7 +175,7 @@ int run_multibeam(frost::config::PipelineConfig cfg,
         if (!cycles.empty()) {
             const double first = cycles.front();
             std::vector<double> rest(cycles.begin() + 1, cycles.end());
-            std::sort(rest.begin(), rest.end());
+            std::ranges::sort(rest);
             fmt::print("frost: {} gulp cycles of {:.2f} s for {} beams: first "
                        "{:.3f} s; after it median {:.3f} s, max {:.3f} s\n",
                        cycles.size(), gulp_s, pipeline.nbeams(), first,
@@ -180,12 +193,7 @@ int run_multibeam(frost::config::PipelineConfig cfg,
         }
     } catch (const std::exception& e) {
         for (auto& p : provenance) {
-            try {
-                p.execute("failed", {}, e.what());
-            } catch (const std::exception& metadata_error) {
-                spdlog::warn("Failed to update run provenance: {}",
-                             metadata_error.what());
-            }
+            record_failed_provenance(p, e.what());
         }
         throw;
     }
@@ -211,7 +219,8 @@ int run_baseband(frost::config::PipelineConfig cfg,
         while (!pipeline.finished())
             total_read += pipeline.execute();
         if (total_read == 0)
-            throw std::runtime_error("input contained no samples: " + label);
+            throw std::runtime_error(
+                fmt::format("input contained no samples: {}", label));
         fmt::print("frost: read {} raw sample(s) per subband in {} block(s) "
                    "and searched {} output sample(s) from {}\n",
                    total_read, pipeline.profile().gulps,
@@ -224,24 +233,11 @@ int run_baseband(frost::config::PipelineConfig cfg,
         }
     } catch (const std::exception& e) {
         if (provenance) {
-            try {
-                provenance->execute("failed", {}, e.what());
-            } catch (const std::exception& metadata_error) {
-                spdlog::warn("Failed to update run provenance: {}",
-                             metadata_error.what());
-            }
+            record_failed_provenance(*provenance, e.what());
         }
         throw;
     }
     return 0;
-}
-
-// Whether the TOML file at `path` (empty: none) sets the dotted `key`.
-bool config_sets(const std::string& path, std::string_view key) {
-    if (path.empty())
-        return false;
-    const auto doc = toml::parse_file(path);
-    return doc.at_path(key).node() != nullptr;
 }
 
 } // namespace
@@ -691,18 +687,23 @@ int main(int argc, char** argv) {
         verbose_count = bb_verbose_count;
         // Baseband defaults where neither the CLI nor the configuration file
         // sets them.
-        if (bb_boxcar_opt->count() == 0 &&
-            !config_sets(config_path, "search.boxcar_max")) {
+        const std::optional<toml::table> config_doc =
+            config_path.empty() ? std::nullopt
+                                : std::optional{toml::parse_file(config_path)};
+        const auto config_sets = [&](std::string_view key) {
+            return config_doc && config_doc->at_path(key).node() != nullptr;
+        };
+        if (bb_boxcar_opt->count() == 0 && !config_sets("search.boxcar_max")) {
             cfg.search.boxcar_max = frost::config::kBasebandBoxcarMax;
         }
         if (bb_moments_opt->count() > 0) {
             cfg.rfi.moments.enabled = bb_moments;
-        } else if (!config_sets(config_path, "rfi.moments.enabled")) {
+        } else if (!config_sets("rfi.moments.enabled")) {
             cfg.rfi.moments.enabled = true;
         }
         if (bb_iqrm_opt->count() > 0) {
             cfg.rfi.iqrm.enabled = bb_iqrm;
-        } else if (!config_sets(config_path, "rfi.iqrm.enabled")) {
+        } else if (!config_sets("rfi.iqrm.enabled")) {
             cfg.rfi.iqrm.enabled = true;
         }
     }
@@ -879,9 +880,6 @@ int main(int argc, char** argv) {
             // clearly, instead of being OOM-killed with no message.
             memory =
                 frost::pipeline::check_memory(cfg, source, gulp_is_default);
-            const auto gib = [](frost::SizeType bytes) {
-                return static_cast<double>(bytes) / 1073741824.0;
-            };
             if (memory.subband_floor) {
                 spdlog::info("Sub-band search: nsamps_gulp {} instead of {} "
                              "(the default is heavy for this memory pool; at "
@@ -918,29 +916,24 @@ int main(int argc, char** argv) {
             spdlog::info(
                 "Memory components (MiB): input {:.1f}, RFI {:.1f}, "
                 "FDMT/search {:.1f}, postprocess {:.1f}, reserve {:.1f}",
-                memory.estimate.input_bytes / 1048576.0,
-                memory.estimate.rfi_bytes / 1048576.0,
-                memory.estimate.fdmt_bytes / 1048576.0,
-                memory.estimate.postprocess_bytes / 1048576.0,
-                memory.estimate.reserve_bytes / 1048576.0);
+                mib(memory.estimate.input_bytes),
+                mib(memory.estimate.rfi_bytes), mib(memory.estimate.fdmt_bytes),
+                mib(memory.estimate.postprocess_bytes),
+                mib(memory.estimate.reserve_bytes));
             spdlog::info("Estimated {} memory {:.2f} GiB (nsamps_gulp {})",
                          memory.device_memory ? "device" : "host",
-                         static_cast<double>(memory.estimate.total_bytes) /
-                             1073741824.0,
-                         cfg.nsamps_gulp);
+                         gib(memory.estimate.total_bytes), cfg.nsamps_gulp);
             if (memory.device_memory) {
                 spdlog::info(
                     "Estimated host memory {:.2f} GiB of {:.2f} GiB available "
                     "(input {:.1f}, host RFI {:.1f}, plan and candidates "
                     "{:.1f}, postprocess {:.1f} MiB)",
-                    static_cast<double>(memory.host_estimate.total_bytes) /
-                        1073741824.0,
-                    static_cast<double>(memory.host_available_bytes) /
-                        1073741824.0,
-                    memory.host_estimate.input_bytes / 1048576.0,
-                    memory.host_estimate.rfi_bytes / 1048576.0,
-                    memory.host_estimate.fdmt_bytes / 1048576.0,
-                    memory.host_estimate.postprocess_bytes / 1048576.0);
+                    gib(memory.host_estimate.total_bytes),
+                    gib(memory.host_available_bytes),
+                    mib(memory.host_estimate.input_bytes),
+                    mib(memory.host_estimate.rfi_bytes),
+                    mib(memory.host_estimate.fdmt_bytes),
+                    mib(memory.host_estimate.postprocess_bytes));
             }
         }
         if (!memory.search_path.empty()) {
@@ -959,8 +952,7 @@ int main(int argc, char** argv) {
                     "Smallest --memory-mib for nsamps_gulp {}: {} (frost "
                     "{:.1f} MiB, FDMTBoxcar {:.1f} MiB, {} path, chunk {})",
                     cfg.nsamps_gulp, minimum.memory_mib,
-                    static_cast<double>(minimum.owned_bytes) / 1048576.0,
-                    static_cast<double>(minimum.engine_bytes) / 1048576.0,
+                    mib(minimum.owned_bytes), mib(minimum.engine_bytes),
                     minimum.search_path, minimum.search_chunk);
             } catch (const std::exception& e) {
                 spdlog::info("Smallest --memory-mib not available: {}",
@@ -988,8 +980,8 @@ int main(int argc, char** argv) {
         if (total_read == 0) {
             // A header with no complete sample row (truncated file) or a
             // ring that closed at once is a failed run, not an empty search.
-            throw std::runtime_error("input contained no complete samples: " +
-                                     label);
+            throw std::runtime_error(
+                fmt::format("input contained no complete samples: {}", label));
         }
         fmt::print("frost: read {} sample(s) in {} gulp(s) and searched {} "
                    "from {}\n",
@@ -1002,12 +994,7 @@ int main(int argc, char** argv) {
         }
     } catch (const std::exception& e) {
         if (provenance) {
-            try {
-                provenance->execute("failed", {}, e.what());
-            } catch (const std::exception& metadata_error) {
-                spdlog::warn("Failed to update run provenance: {}",
-                             metadata_error.what());
-            }
+            record_failed_provenance(*provenance, e.what());
         }
         fmt::print(stderr, "frost: error: {}\n", e.what());
         return 1;

@@ -187,12 +187,10 @@ public:
                 raw.subband_idx;
             m_incoming.push_back(g);
         }
-        std::sort(
-            m_incoming.begin(), m_incoming.end(),
-            [](const Giant& a, const Giant& b) {
-                return std::tie(a.plane, a.dm_idx, a.filter_idx, a.samp_idx) <
-                       std::tie(b.plane, b.dm_idx, b.filter_idx, b.samp_idx);
-            });
+        std::ranges::sort(m_incoming, [](const Giant& a, const Giant& b) {
+            return std::tie(a.plane, a.dm_idx, a.filter_idx, a.samp_idx) <
+                   std::tie(b.plane, b.dm_idx, b.filter_idx, b.samp_idx);
+        });
         // Every later peak is at or after the engine's candidate frontier,
         // and links only within cand_sep_time * width of a member.
         const auto max_size  = std::numeric_limits<SizeType>::max();
@@ -247,33 +245,26 @@ public:
                 slices.push_back(slice);
             }
         }
+        const auto append_slice = [&](std::vector<Giant>& dst,
+                                      const PlaneSlice& s) {
+            dst.insert(
+                dst.end(),
+                m_incoming.begin() + static_cast<std::ptrdiff_t>(s.in_begin),
+                m_incoming.begin() + static_cast<std::ptrdiff_t>(s.in_end));
+            dst.insert(
+                dst.end(),
+                m_pending.begin() + static_cast<std::ptrdiff_t>(s.pend_begin),
+                m_pending.begin() + static_cast<std::ptrdiff_t>(s.pend_end));
+        };
         const auto limit = pending_limit(m_cfg);
         if (!m_cfg.cluster) {
             for (const auto& s : slices) {
-                m_ready.insert(m_ready.end(),
-                               m_incoming.begin() +
-                                   static_cast<std::ptrdiff_t>(s.in_begin),
-                               m_incoming.begin() +
-                                   static_cast<std::ptrdiff_t>(s.in_end));
-                m_ready.insert(m_ready.end(),
-                               m_pending.begin() +
-                                   static_cast<std::ptrdiff_t>(s.pend_begin),
-                               m_pending.begin() +
-                                   static_cast<std::ptrdiff_t>(s.pend_end));
+                append_slice(m_ready, s);
             }
         } else if (slices.size() <= 1 || omp_get_max_threads() <= 1) {
             for (const auto& s : slices) {
                 m_work.clear();
-                m_work.insert(m_work.end(),
-                              m_incoming.begin() +
-                                  static_cast<std::ptrdiff_t>(s.in_begin),
-                              m_incoming.begin() +
-                                  static_cast<std::ptrdiff_t>(s.in_end));
-                m_work.insert(m_work.end(),
-                              m_pending.begin() +
-                                  static_cast<std::ptrdiff_t>(s.pend_begin),
-                              m_pending.begin() +
-                                  static_cast<std::ptrdiff_t>(s.pend_end));
+                append_slice(m_work, s);
                 const auto start = Clock::now();
                 reduce_plane(m_work, watermark, final, limit, m_ready,
                              m_next_pending);
@@ -300,17 +291,7 @@ public:
                     auto& out     = outputs[static_cast<std::size_t>(idx)];
                     try {
                         work.clear();
-                        work.insert(work.end(),
-                                    m_incoming.begin() +
-                                        static_cast<std::ptrdiff_t>(s.in_begin),
-                                    m_incoming.begin() +
-                                        static_cast<std::ptrdiff_t>(s.in_end));
-                        work.insert(
-                            work.end(),
-                            m_pending.begin() +
-                                static_cast<std::ptrdiff_t>(s.pend_begin),
-                            m_pending.begin() +
-                                static_cast<std::ptrdiff_t>(s.pend_end));
+                        append_slice(work, s);
                         reduce_plane(work, watermark, final, limit, out.ready,
                                      out.pending);
                     } catch (...) {
@@ -444,12 +425,12 @@ private:
         }
         std::vector<SizeType> groups(merged.size());
         std::iota(groups.begin(), groups.end(), SizeType{0});
-        if (tol.dm_smear > 0 && merged.size() > 1) {
+        const bool run_wings = tol.dm_smear > 0 && merged.size() > 1;
+        if (run_wings) {
             groups = m_wings.execute(merged, tolerances());
         }
-        const auto reduced = tol.dm_smear > 0 && merged.size() > 1
-                                 ? m_merge.execute(merged, groups)
-                                 : std::move(merged);
+        const auto reduced =
+            run_wings ? m_merge.execute(merged, groups) : std::move(merged);
         if (final) {
             ready_out.insert(ready_out.end(), reduced.begin(), reduced.end());
             return;

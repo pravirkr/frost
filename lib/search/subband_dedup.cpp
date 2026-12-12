@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -46,8 +47,6 @@ SizeType channel_span(const Giant& g) noexcept {
     }
     return (g.chan_end - g.chan_begin) + 1;
 }
-
-SizeType boxcar_width(const Giant& g) noexcept { return giant_boxcar_width(g); }
 
 bool contains_channels(const Giant& outer, const Giant& inner) noexcept {
     return outer.chan_begin <= inner.chan_begin &&
@@ -101,9 +100,9 @@ bool on_same_curve(const Giant& a,
             abs_diff(a.filter_idx, b.filter_idx) > tol.filter_tol) {
             return false;
         }
-        const double step = subband_dm_step(a.f_low, a.f_high, tsamp);
-        const double widest =
-            static_cast<double>(std::max(boxcar_width(a), boxcar_width(b)));
+        const double step   = subband_dm_step(a.f_low, a.f_high, tsamp);
+        const double widest = static_cast<double>(
+            std::max(giant_boxcar_width(a), giant_boxcar_width(b)));
         return is_positive_finite(step) &&
                dm_within_smear(a, b, tol, widest, step) &&
                static_cast<double>(abs_diff(a.samp_idx, b.samp_idx)) <=
@@ -122,10 +121,9 @@ bool on_same_curve(const Giant& a,
     if (!is_positive_finite(step)) {
         return false;
     }
-    if (!dm_within_smear(wide, narrow, tol,
-                         static_cast<double>(std::max(boxcar_width(wide),
-                                                      boxcar_width(narrow))),
-                         step)) {
+    const double widest = static_cast<double>(
+        std::max(giant_boxcar_width(wide), giant_boxcar_width(narrow)));
+    if (!dm_within_smear(wide, narrow, tol, widest, step)) {
         return false;
     }
     const double wide_step = subband_dm_step(wide.f_low, wide.f_high, tsamp);
@@ -156,8 +154,6 @@ bool on_same_curve(const Giant& a,
     const double delta       = wide_time < lo
                                    ? lo - wide_time
                                    : (wide_time > hi ? wide_time - hi : 0.0);
-    const double widest =
-        static_cast<double>(std::max(boxcar_width(wide), boxcar_width(narrow)));
     const double time_window = static_cast<double>(tol.time_tol) * widest;
     return delta <= time_window;
 }
@@ -227,9 +223,7 @@ SubbandDedupPlan::groups(std::span<const Giant> candidates,
         // band through the half it nests in, and a nested row matching two
         // wide rows joins them (on real data mostly DM wings of one pulse).
         std::vector<SizeType> parent(n);
-        for (SizeType i = 0; i < n; ++i) {
-            parent[i] = i;
-        }
+        std::iota(parent.begin(), parent.end(), SizeType{0});
         for (SizeType i = 0; i < n; ++i) {
             for (SizeType j = i + 1; j < n; ++j) {
                 if (on_same_curve(candidates[i], candidates[j], tol, tsamp)) {
@@ -246,16 +240,9 @@ SubbandDedupPlan::groups(std::span<const Giant> candidates,
         // starts a group. Groups never merge, so a nested row cannot
         // bridge two wide rows that pass 1 kept apart.
         std::vector<SizeType> order(n);
-        for (SizeType i = 0; i < n; ++i) {
-            order[i] = i;
-        }
+        std::iota(order.begin(), order.end(), SizeType{0});
         std::ranges::stable_sort(order, [&](SizeType x, SizeType y) {
-            const SizeType sx = channel_span(candidates[x]);
-            const SizeType sy = channel_span(candidates[y]);
-            if (sx != sy) {
-                return sx > sy;
-            }
-            return candidates[x].snr > candidates[y].snr;
+            return wider_extent(candidates[x], candidates[y]);
         });
         for (SizeType k = 0; k < n; ++k) {
             const SizeType i = order[k];

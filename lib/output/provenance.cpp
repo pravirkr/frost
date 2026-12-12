@@ -225,8 +225,8 @@ public:
             out << m_record << '\n';
             out.close();
             if (!out) {
-                throw std::runtime_error("Cannot write run provenance: " +
-                                         m_path.string());
+                throw std::runtime_error(fmt::format(
+                    "Cannot write run provenance: {}", m_path.string()));
             }
             std::filesystem::rename(tmp, m_path);
         } catch (...) {

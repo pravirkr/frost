@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <deque>
 #include <limits>
 #include <numbers>
@@ -243,8 +242,11 @@ public:
 #endif
         if (exec.backend == dmt::Backend::kCPU) {
             m_staging.resize(groups.size());
-            for (std::size_t g = 0; g < groups.size(); ++g)
+            m_staging_spans.resize(groups.size());
+            for (std::size_t g = 0; g < groups.size(); ++g) {
                 m_staging[g].resize(bytes[g]);
+                m_staging_spans[g] = m_staging[g];
+            }
         }
         m_n_p    = plan.get_n_p();
         m_nchans = plan.get_nchans();
@@ -267,6 +269,7 @@ public:
     std::vector<SizeType> m_group_first;
     std::vector<SizeType> m_group_nchan;
     std::vector<std::vector<std::uint8_t>> m_staging;
+    std::vector<std::span<const std::uint8_t>> m_staging_spans;
 #ifdef FROST_ENABLE_GPU
     std::optional<pipeline::device::BasebandUpload> m_upload;
     std::optional<pipeline::device::DeviceFloats> m_device_view;
@@ -302,8 +305,7 @@ public:
         while (m >= m_group_first[g] + m_group_nchan[g])
             ++g;
         const auto c = m - m_group_first[g];
-        return reinterpret_cast<const std::byte*>(staging(g).data()) +
-               (c * m_geom.block * m_slot);
+        return std::as_bytes(staging(g)).data() + (c * m_geom.block * m_slot);
     }
 
     // Mean and rms of every (subband, element) over a sample of the staged
@@ -372,7 +374,7 @@ public:
     void fill_staging(SizeType start,
                       std::span<const psrio::SampleSpan> spans) {
         for (std::size_t g = 0; g < m_group_first.size(); ++g) {
-            auto* base = reinterpret_cast<std::byte*>(staging(g).data());
+            auto* base = std::as_writable_bytes(staging(g)).data();
             for (SizeType c = 0; c < m_group_nchan[g]; ++c) {
                 auto* chan = base + (c * m_geom.block * m_slot);
                 for (const auto& s : spans) {
@@ -393,11 +395,8 @@ public:
         }
 #endif
         (void)stream;
-        std::vector<std::span<const std::uint8_t>> in(m_staging.size());
-        for (std::size_t g = 0; g < m_staging.size(); ++g)
-            in[g] = m_staging[g];
         m_fb.execute<std::uint8_t>(
-            std::span<const std::span<const std::uint8_t>>(in),
+            std::span<const std::span<const std::uint8_t>>(m_staging_spans),
             std::span<float>(m_view));
     }
 
@@ -473,7 +472,7 @@ public:
 
     std::span<const std::uint8_t>
     plan_mask(SizeType p, std::span<const SizeType> offsets, SizeType block) {
-        const auto min_off = *std::min_element(offsets.begin(), offsets.end());
+        const auto min_off = std::ranges::min(offsets);
         while (!m_flagged.empty() && m_flagged.front().end <= p + min_off)
             m_flagged.pop_front();
         m_plan_mask.assign(m_nchans, 1U);
@@ -505,9 +504,7 @@ public:
         RfiMemory out;
         const auto fb = m_fb.get_memory_usage().total();
         out.host = m_view.size() * sizeof(float) + m_cleaner.memory_usage();
-        SizeType staging = 0;
-        for (std::size_t g = 0; g < m_group_nchan.size(); ++g)
-            staging += m_group_nchan[g] * m_geom.block * m_slot;
+        const SizeType staging = m_nsub * m_geom.block * m_slot;
         out.host += staging;
         if (m_exec.backend == dmt::Backend::kCPU) {
             out.host += fb;

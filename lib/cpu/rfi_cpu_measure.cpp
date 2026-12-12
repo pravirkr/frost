@@ -176,8 +176,8 @@ void flag_channels_from_moments(const RfiConfig& cfg,
     std::vector<uint8_t> dynamic(n, 0U);
     if (cfg.moments.enabled) {
         flag_moment_outliers(cfg, n, nwin, moments, mask, dynamic);
-        report.chans_moments = static_cast<SizeType>(
-            std::count(dynamic.begin(), dynamic.end(), 1U));
+        report.chans_moments =
+            static_cast<SizeType>(std::ranges::count(dynamic, 1U));
     }
     if (cfg.iqrm.enabled) {
         std::vector<float> std_data(n, 0.0F);
