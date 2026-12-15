@@ -18,16 +18,15 @@
 #include <dmt/dmt.hpp>
 #include <fmt/format.h>
 
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/search/candidate.hpp>
 #include <frost/search/postprocess.hpp>
 
-#include "lib/pipeline/engine_config.hpp"
-#include "lib/prepare/channel_stats.hpp"
-#include "lib/prepare/device_rfi.hpp"
-#include "lib/prepare/psrfits_raw.hpp"
-#include "lib/prepare/rfi_decisions.hpp"
+#include "lib/internal/device.hpp"
+#include "lib/internal/engine_config.hpp"
+#include "lib/internal/psrfits_raw.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::pipeline {
 
@@ -582,8 +581,8 @@ public:
         }
         auto trial        = m_cfg;
         trial.nsamps_gulp = gulp;
-        const auto fdmt   = dedisp::make_dmt_fdmt_plan(
-            make_dedisp_plan_config(trial, m_source));
+        const auto fdmt =
+            make_dmt_fdmt_plan(make_dedisp_plan_config(trial, m_source));
         // A build without this GPU backend (CPU-only tests planning a GPU
         // run) sizes the CPU engine instead: same plan, comparable memory.
         const auto exec = engine_exec();
@@ -620,8 +619,8 @@ public:
         MinimumMemory out;
         auto trial        = m_cfg;
         trial.nsamps_gulp = gulp;
-        const auto fdmt   = dedisp::make_dmt_fdmt_plan(
-            make_dedisp_plan_config(trial, m_source));
+        const auto fdmt =
+            make_dmt_fdmt_plan(make_dedisp_plan_config(trial, m_source));
         const auto exec = engine_exec();
         const auto est  = dmt::algorithms::FDMTBoxcar::estimate_minimum_memory(
             fdmt, engine::boxcar_config(m_cfg.search), true, exec, 1,
@@ -722,8 +721,7 @@ private:
 
 SizeType floor_gulp(const config::PipelineConfig& cfg,
                     const psrio::BlockSource& source) {
-    const auto fdmt =
-        dedisp::make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
+    const auto fdmt = make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
     return round_floor_gulp(engine::plan_lag(fdmt), cfg.search.boxcar_max);
 }
 
@@ -819,8 +817,7 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
     }
     // The gulp must exceed max_delay + boxcar_max (the Pipeline constructor
     // refuses anything smaller), so never lower it below that.
-    const auto fdmt =
-        dedisp::make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
+    const auto fdmt = make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
     const SizeType ndm      = fdmt.get_dm_grid_final().size();
     const SizeType delay    = engine::plan_lag(fdmt);
     const SizeType min_gulp = round_floor_gulp(delay, cfg.search.boxcar_max);

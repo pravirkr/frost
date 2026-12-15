@@ -3,8 +3,6 @@
 // channel reversal for --fswap, writing float32 Stokes I directly into
 // DeviceRfi's device input buffer.
 
-#include "lib/prepare/device_psrfits.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -14,6 +12,7 @@
 #include <vector>
 
 #include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/psrfits_raw.hpp"
 
 namespace frost::pipeline::device {
 

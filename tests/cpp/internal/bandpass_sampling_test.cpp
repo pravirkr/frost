@@ -3,7 +3,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "lib/prepare/channel_stats.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 TEST_CASE("bandpass sample counts use bounded integer powers of five",
           "[spectra][contracts]") {

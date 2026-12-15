@@ -14,8 +14,8 @@
 #include <spdlog/spdlog.h>
 #include <toml++/toml.h>
 
+#include <frost/common/config.hpp>
 #include <frost/common/version.hpp>
-#include <frost/config/config.hpp>
 #include <frost/output/provenance.hpp>
 #include <frost/pipeline/baseband.hpp>
 #include <frost/pipeline/benchmark.hpp>

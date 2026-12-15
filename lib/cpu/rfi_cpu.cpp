@@ -17,9 +17,9 @@
 
 #include <frost/common/numeric.hpp>
 
-#include "lib/cpu/rfi_cpu_detail.hpp"
-#include "lib/prepare/device_rfi.hpp"
-#include "lib/prepare/rfi_decisions.hpp"
+#include "lib/internal/device.hpp"
+#include "lib/internal/rfi_cpu_detail.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::prepare::rfi {
 

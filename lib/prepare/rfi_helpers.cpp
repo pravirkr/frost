@@ -3,18 +3,164 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <numeric>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <frost/common/numeric.hpp>
 #include <frost/prepare/rfi.hpp>
-#include <frost/utils/stats.hpp>
 
-#include "lib/cpu/rfi_kernels.hpp"
-#include "lib/prepare/device_rfi.hpp"
-#include "lib/prepare/rfi_decisions.hpp"
+#include "lib/internal/device.hpp"
+#include "lib/internal/rfi_kernels.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::pipeline::device {
+
+namespace {
+
+constexpr float kMadNorm = 0.6744897501960817F;
+
+// Exact zero-centered Gaussian scale from median(|data|) / kMadNorm.
+float mad_scale(std::span<const float> data, std::vector<float>& scratch) {
+    const SizeType n = data.size();
+    if (n == 0) {
+        return 0.0F;
+    }
+    scratch.resize(n);
+    for (SizeType i = 0; i < n; ++i) {
+        scratch[i] = std::abs(data[i]);
+    }
+    auto mid = scratch.begin() + static_cast<IndexType>(n / 2);
+    std::nth_element(scratch.begin(), mid, scratch.end());
+    float med = *mid;
+    if (n % 2 == 0) {
+        const float lower = *std::max_element(scratch.begin(), mid);
+        med               = (0.5F * lower) + (0.5F * med);
+    }
+    return med / kMadNorm;
+}
+
+void linear_stretch(const float* in,
+                    SizeType in_size,
+                    float* out,
+                    SizeType out_size) {
+    if (out_size == 0) {
+        return;
+    }
+    if (in_size == 0) {
+        std::fill(out, out + out_size, 0.0F);
+        return;
+    }
+    if (out_size == 1) {
+        out[0] = in[0];
+        return;
+    }
+    if (in_size == 1) {
+        std::fill(out, out + out_size, in[0]);
+        return;
+    }
+    const double scale =
+        static_cast<double>(in_size - 1) / static_cast<double>(out_size - 1);
+    for (SizeType i = 0; i < out_size; ++i) {
+        const double pos  = static_cast<double>(i) * scale;
+        const auto lo     = static_cast<SizeType>(pos);
+        const double frac = pos - static_cast<double>(lo);
+        const SizeType hi = std::min(lo + 1, in_size - 1);
+        out[i] =
+            static_cast<float>((static_cast<double>(in[lo]) * (1.0 - frac)) +
+                               (static_cast<double>(in[hi]) * frac));
+    }
+}
+
+void median_scrunch5(const float* in, SizeType in_size, float* out) {
+    if (in_size == 0) {
+        return;
+    }
+    if (in_size < 5) {
+        out[0] = in[0];
+        return;
+    }
+    const SizeType out_size = in_size / 5;
+    for (SizeType i = 0; i < out_size; ++i) {
+        const SizeType s = i * 5;
+        out[i] = prepare::rfi::kernels::median5(in[s], in[s + 1], in[s + 2],
+                                                in[s + 3], in[s + 4]);
+    }
+}
+
+// Removes a smooth baseline by median-of-5 scrunching to ~count/smooth_radius
+// knots and linearly stretching back (with edge extrapolation).
+void remove_baseline(std::span<float> data, SizeType smooth_radius) {
+    if (smooth_radius == 0) {
+        throw std::invalid_argument(
+            "broadband_time_flags: smooth_radius must be > 0");
+    }
+    const SizeType count = data.size();
+    if (count == 0) {
+        return;
+    }
+    const auto sample_count =
+        (count / smooth_radius) +
+        static_cast<SizeType>((count % smooth_radius) >=
+                              ((smooth_radius / 2) + (smooth_radius % 2)));
+    if (sample_count <= 1) {
+        return;
+    }
+    if (sample_count > (std::numeric_limits<SizeType>::max() - 2) / 2) {
+        throw std::invalid_argument(
+            "broadband_time_flags: baseline knot count overflows");
+    }
+    // Round down to sample_count * 5^k in integer arithmetic (safe under
+    // -ffast-math).
+    SizeType count_round = sample_count;
+    while (count_round <= count / 5) {
+        count_round *= 5;
+    }
+
+    std::vector<float> buf1(count_round);
+    std::vector<float> buf2(count_round / 5);
+    linear_stretch(data.data(), count, buf1.data(), count_round);
+    for (SizeType size = count_round; size > sample_count; size /= 5) {
+        median_scrunch5(buf1.data(), size, buf2.data());
+        std::swap(buf1, buf2);
+    }
+
+    buf2.resize((sample_count * 2) + 2);
+    linear_stretch(buf1.data(), sample_count, buf2.data() + 1,
+                   sample_count * 2);
+    buf2[0] = (2.0F * buf2[1]) - buf2[2];
+    buf2[(sample_count * 2) + 1] =
+        (2.0F * buf2[sample_count * 2]) - buf2[(sample_count * 2) - 1];
+
+    std::vector<float> baseline(count);
+    linear_stretch(buf2.data(), (sample_count * 2) + 2, baseline.data(), count);
+    for (SizeType i = 0; i < count; ++i) {
+        data[i] -= baseline[i];
+    }
+}
+
+void prefix_sum(std::span<const float> in, std::vector<float>& out) {
+    out.resize(in.size() + 1);
+    out[0] = 0.0F;
+    std::inclusive_scan(in.begin(), in.end(), out.begin() + 1);
+}
+
+void boxcar_sum(const std::vector<float>& prefix,
+                SizeType max_width,
+                SizeType width,
+                std::span<float> out) {
+    const SizeType offset = max_width / 2;
+    const SizeType ahead  = ((width - 1) / 2) + 1;
+    const SizeType behind = width / 2;
+    for (SizeType i = 0; i < out.size(); ++i) {
+        const SizeType idx = offset + i;
+        out[i]             = prefix[idx + ahead] - prefix[idx - behind];
+    }
+}
+
+} // namespace
 
 SizeType broadband_time_flags(std::vector<float> series,
                               SizeType smooth_radius,
@@ -26,9 +172,9 @@ SizeType broadband_time_flags(std::vector<float> series,
         throw std::invalid_argument(
             "broadband flags are shorter than the series");
     }
-    stats::BaselineFilterPlan baseline;
-    baseline.execute(series.data(), n, smooth_radius);
-    const float rms = stats::estimate_scale(series.data(), n, "mad");
+    remove_baseline(series, smooth_radius);
+    std::vector<float> mad_scratch;
+    const float rms = mad_scale(series, mad_scratch);
     if (!(rms > 0.0F)) {
         return 0;
     }
@@ -41,17 +187,17 @@ SizeType broadband_time_flags(std::vector<float> series,
         mask[t] = static_cast<uint8_t>(std::abs(series[t]) > threshold);
     }
     if (n > boxcar_max && boxcar_max > 1) {
-        stats::MatchedFilterPlan series_filter;
-        series_filter.prepare(series.data(), n, boxcar_max);
+        std::vector<float> series_prefix;
+        prefix_sum(series, series_prefix);
         const SizeType filtered_len  = n + 1 - boxcar_max;
         const SizeType filter_offset = boxcar_max / 2;
         std::vector<float> filtered(filtered_len);
         std::vector<float> filtered_mask(n, 0.0F);
+        std::vector<float> mask_prefix;
         std::vector<float> widened(filtered_len);
         for (SizeType width = 1; width <= boxcar_max; width *= 2) {
-            series_filter.execute(filtered.data(), width);
-            const float measured =
-                stats::estimate_scale(filtered.data(), filtered_len, "mad");
+            boxcar_sum(series_prefix, boxcar_max, width, filtered);
+            const float measured = mad_scale(filtered, mad_scratch);
             const float norm =
                 measured > 0.0F ? 1.0F / measured
                                 : 1.0F / std::sqrt(static_cast<float>(width));
@@ -60,9 +206,8 @@ SizeType broadband_time_flags(std::vector<float> series,
                 filtered_mask[filter_offset + i] = static_cast<float>(
                     std::abs(filtered[i] * norm) > threshold);
             }
-            stats::MatchedFilterPlan mask_filter;
-            mask_filter.prepare(filtered_mask.data(), n, boxcar_max);
-            mask_filter.execute(widened.data(), width);
+            prefix_sum(filtered_mask, mask_prefix);
+            boxcar_sum(mask_prefix, boxcar_max, width, widened);
             for (SizeType i = 0; i < filtered_len; ++i) {
                 if (widened[i] > 0.5F) {
                     mask[filter_offset + i] = 1;

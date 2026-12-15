@@ -1,18 +1,83 @@
 #pragma once
 
-// RFI decisions shared by RFICleaner and DeviceRfi. Each backend scans the
-// samples and produces the same reductions (per-chunk zdot sums and Kadane
-// states, per-sample spreads); these host-compiled functions turn them
-// into time flags, zdot coefficients and Kadane segments, so both cleaners
-// decide from identical code. The structs are plain data that device code
-// fills and copies back.
+// Shared RFI representations and host-compiled decisions used by both
+// RFICleaner (CPU) and DeviceRfi (CUDA/HIP). Each backend scans samples and
+// produces identical reductions (per-window moment sums, per-chunk zdot sums
+// and Kadane states, per-sample spreads); the host-compiled functions here
+// turn them into channel/time flags, zdot coefficients, Kadane segments, and
+// the polynomial zero-DM basis so both backends decide identically.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 #include <frost/common/policies.hpp>
 #include <frost/prepare/rfi.hpp>
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define FROST_WATERFALL_CODES_HD __host__ __device__
+#else
+#define FROST_WATERFALL_CODES_HD
+#endif
+
+namespace frost::prepare::codes {
+
+// 8-bit search input (`--waterfall-nbits 8`, docs/decisions.md "Noise model
+// and masks"): the calibrated, unit-noise waterfall is handed to FDMTBoxcar
+// as codes `kMean + kPerSigma * z`, rounded and clipped to [0, 255]. Masked
+// channels and padding sit at kMean, the code dmt also gives channels a
+// per-call mask kills. Shared by the host pipeline and the device kernels.
+
+/** dmt's `input_mean`: a whole number, as per-call masks on packed input
+ * require. */
+inline constexpr float kMean = 128.0F;
+
+/** Codes per noise sigma. A power of two, so `kPerSigma * z` is exact and
+ * contraction cannot change the rounding; 8 keeps -16 to +15.9 sigma per
+ * cell at a rounding noise of 1/12 code^2, 0.13% of the noise variance. */
+inline constexpr float kPerSigma = 8.0F;
+
+/** rms of the codes of unit-variance input: `sqrt(kPerSigma^2 + 1/12)`. */
+FROST_WATERFALL_CODES_HD inline constexpr float
+noise_sigma(float per_sigma = kPerSigma) {
+    // Newton's method on per_sigma^2 + 1/12 from per_sigma (converges to float
+    // precision in three steps).
+    const double v =
+        (static_cast<double>(per_sigma) * per_sigma) + (1.0 / 12.0);
+    double r = per_sigma > 0.0F ? per_sigma : 1.0;
+    for (int i = 0; i < 8; ++i) {
+        r = 0.5 * (r + (v / r));
+    }
+    return static_cast<float>(r);
+}
+
+/** The code of noise-unit value `z`. */
+FROST_WATERFALL_CODES_HD inline uint8_t quantise(float z,
+                                                 float per_sigma = kPerSigma) {
+    const float y = kMean + (per_sigma * z);
+    const float c = y < 0.0F ? 0.0F : (y > 255.0F ? 255.0F : y);
+    return static_cast<uint8_t>(floorf(c + 0.5F));
+}
+
+} // namespace frost::prepare::codes
+
+namespace frost::prepare::detail {
+
+/** Largest power of five not exceeding count; zero has no such power. */
+constexpr SizeType largest_power_of_five_leq(SizeType count) noexcept {
+    if (count == 0) {
+        return 0;
+    }
+    SizeType power = 1;
+    while (power <= count / 5) {
+        power *= 5;
+    }
+    return power;
+}
+
+} // namespace frost::prepare::detail
 
 namespace frost::prepare::rfi::kernels {
 
@@ -45,14 +110,14 @@ struct KadaneState {
         if (empty) {
             empty  = false;
             first  = i;
-            prefix = {0.0, i, i - 1};
-            suffix = {0.0, i, i - 1};
+            prefix = {.sum = 0.0, .start = i, .end = i - 1};
+            suffix = {.sum = 0.0, .start = i, .end = i - 1};
             best   = suffix;
         }
         last = i;
         total += u;
         if (total > prefix.sum) {
-            prefix = {total, first, i};
+            prefix = {.sum = total, .start = first, .end = i};
         }
         if (suffix.sum + u > 0.0) {
             if (suffix.length() <= 0) {
@@ -61,7 +126,7 @@ struct KadaneState {
             suffix.sum += u;
             suffix.end = i;
         } else {
-            suffix = {0.0, i + 1, i};
+            suffix = {.sum = 0.0, .start = i + 1, .end = i};
         }
         if (suffix.sum > best.sum) {
             best = suffix;
@@ -105,6 +170,45 @@ struct KadaneState {
 } // namespace frost::prepare::rfi::kernels
 
 namespace frost::prepare::rfi::detail {
+
+/** Sums of z = (x - loc) / scale over one window of one channel. */
+struct MomentSums {
+    double n   = 0.0;
+    double s1  = 0.0;
+    double s2  = 0.0;
+    double s3  = 0.0;
+    double s4  = 0.0;
+    double lag = 0.0; // sum of z_t * z_{t-1}
+    double nc  = 0.0; // clipped (|z| <= clip) sums
+    double c1  = 0.0;
+    double c2  = 0.0;
+};
+
+/**
+ * Masks channels flagged by the enabled moment tests, IQRM and mask growth
+ * (docs/rfi.md "Moments", "IQRM", "Mask growth"). `moments` and `scale`
+ * are `nwin * nchans`, window-major; `partly_unmeasured[c]` is 1 when some
+ * window of `c` had no rms. Clears `mask[c]` for every flagged channel and
+ * fills `chans_moments`, `chans_iqrm` and `chans_grown` in `report`.
+ */
+void flag_channels_from_moments(const RfiConfig& cfg,
+                                SizeType nchans,
+                                SizeType nwin,
+                                std::span<const MomentSums> moments,
+                                std::span<const float> scale,
+                                std::span<const uint8_t> partly_unmeasured,
+                                std::span<uint8_t> mask,
+                                RfiReport& report);
+
+/**
+ * Basis of `--rfi-zero-dm poly`: Legendre polynomials of the channel
+ * position up to `degree`, orthonormalised over the `active` channels
+ * (modified Gram-Schmidt, twice). Channels are in FDMT order (low
+ * frequency first). Returns `nterms * active.size()` values, term-major;
+ * terms that vanish over the active channels are dropped.
+ */
+std::vector<float> poly_zero_dm_basis(std::span<const uint8_t> active,
+                                      SizeType degree);
 
 // The row scan is split into a fixed number of chunks that depends only
 // on nsamps, so per-chunk partial sums combine identically whatever the

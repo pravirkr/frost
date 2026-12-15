@@ -5,8 +5,8 @@
 
 #include <psrio/block_source.hpp>
 
+#include <frost/common/config.hpp>
 #include <frost/common/policies.hpp>
-#include <frost/config/config.hpp>
 
 namespace frost::pipeline {
 

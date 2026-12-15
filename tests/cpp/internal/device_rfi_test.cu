@@ -1,5 +1,3 @@
-#include "lib/prepare/device_rfi.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -18,7 +16,8 @@
 #include <frost/prepare/rfi.hpp>
 
 #include "lib/cuda/gpu_utils.cuh"
-#include "lib/prepare/waterfall_codes.hpp"
+#include "lib/internal/device.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 using frost::DataType;
 using frost::SizeType;

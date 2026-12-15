@@ -4,7 +4,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 
 TEST_CASE("configuration round trips defaults and every non-default field",
           "[config]") {

@@ -14,7 +14,7 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 

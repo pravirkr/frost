@@ -13,7 +13,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 

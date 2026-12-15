@@ -10,8 +10,7 @@ to the calibration. On a GPU, `DeviceRfi` does the same on the device for
 every strategy and sample type, writing straight into the waterfall the
 search reads; the raw block is uploaded once and never comes back. Only
 reductions are downloaded, for decisions made by the same host code as
-`RFICleaner` (`lib/prepare/channel_stats.hpp`,
-`lib/prepare/rfi_decisions.hpp`).
+`RFICleaner` (`lib/internal/rfi_shared.hpp`).
 
 Float32 input is validated as raw IEEE integer representations before it
 is decoded or any RFI statistics are measured. NaN/Inf throws an error

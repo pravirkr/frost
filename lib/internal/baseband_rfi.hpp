@@ -12,8 +12,8 @@
 #include <dmt/common/plans.hpp>
 #include <psrio/baseband.hpp>
 
+#include <frost/common/config.hpp>
 #include <frost/common/policies.hpp>
-#include <frost/config/config.hpp>
 #include <frost/prepare/rfi.hpp>
 
 namespace frost::pipeline::baseband {

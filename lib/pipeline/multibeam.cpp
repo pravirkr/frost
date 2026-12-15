@@ -12,7 +12,7 @@
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/multibeam.hpp>
 
-#include "lib/pipeline/engine_config.hpp"
+#include "lib/internal/engine_config.hpp"
 
 namespace frost::pipeline {
 

@@ -15,14 +15,13 @@ application (`applications/frost.cpp`, target `frost_app`, installed as
 ```text
 include/frost/<domain>/*.hpp    installed public API, identical on CPU/CUDA/HIP
 lib/
-  common/                       bit-level finiteness validation
-  config/                       configuration parsing and validation
-  dedisp/                       DM trial and FDMT plan construction
+  internal/                     all private C++ headers
+  common/                       finiteness, version, configuration parsing and validation
   output/                       candidate writer, provenance
-  pipeline/                     orchestration, input, memory, profile, benchmark
+  pipeline/                     orchestration, DM/FDMT plans, input, memory, profile, benchmark
   search/                       clustering, merging, rate limiting, sub-band dedup
-  prepare/                      private RFI interface and shared packed codecs
-  cpu/*_cpu.cpp, *.hpp          host numerical plans and CPU kernels
+  prepare/                      shared RFI configuration, kill-file and host decisions
+  cpu/*.cpp                     CPU implementations (RFI, bandpass)
   cuda/*_cuda.cu, *.cuh         CUDA/HIP implementations and toolkit helpers
 applications/frost.cpp          the single CLI
 cmake/
@@ -59,10 +58,11 @@ CITATION.cff                    software citation
 - Public headers are included as `<frost/...>`. They never include private
   headers, CUDA, HIP or Thrust, and never change declarations through
   backend macros. Existing public include paths are preserved.
-- Private headers are included by quoted repository-root paths
-  (`"lib/cpu/rfi_kernels.hpp"`, `"lib/cuda/gpu_utils.cuh"`). Shared private
-  helpers stay in their domain; CPU and GPU code share representations
-  through `lib/prepare/` without including each other's backend headers.
+- Private headers live in `lib/internal/` (with device-only `.cuh` headers in
+  `lib/cuda/`) and are included by quoted repository-root paths
+  (`"lib/internal/rfi_kernels.hpp"`, `"lib/cuda/gpu_utils.cuh"`). CPU and GPU
+  code share representations through `lib/internal/` without including each
+  other's backend headers.
 - The private include root is a `PRIVATE` requirement of the library.
   White-box tests get it through `frost::internal`, which is never installed
   or exported. Downstream users link `frost::frost` only.
@@ -79,7 +79,7 @@ CITATION.cff                    software citation
 depths. Errors are exceptions (`std::runtime_error`,
 `std::invalid_argument`). Public classes carry a short comment on intent.
 
-**Inner kernels** (`lib/cpu/`, `lib/cuda/`, private `lib/<domain>/*.hpp`):
+**Inner kernels** (`lib/cpu/`, `lib/cuda/`, `lib/internal/`):
 as low-level as the hot path needs (raw pointers, `__restrict__`, OpenMP,
 lookup tables). Do not hand-optimise code that is not hot.
 
@@ -147,7 +147,7 @@ Release builds use `-O3 -ffast-math` and, by default, `-march=native`.
 - Active channels have zero mean and unit noise; masked channels are zero;
   dmt's `noise_sigma` is one.
 - With `--waterfall-nbits 8` the same waterfall goes as packed 8-bit codes
-  (`lib/prepare/waterfall_codes.hpp`, one quantiser for host and device):
+  (`lib/internal/rfi_shared.hpp`, one quantiser for host and device):
   `input_mean` 128, `noise_sigma` in code units, masked channels and
   padding at 128. `engine::boxcar_config` sets these for the engine and the
   planner alike. On a device, `DeviceRfi::codes_to_fdmt` cleans the block

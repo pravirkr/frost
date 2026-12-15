@@ -8,9 +8,9 @@
 #include <fmt/format.h>
 
 #include <frost/common/numeric.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/pipeline/dedisp.hpp>
 
-namespace frost::dedisp {
+namespace frost::pipeline {
 
 namespace {
 // A runaway list would exhaust memory long before FDMT sees it.
@@ -109,4 +109,4 @@ dmt::plans::FDMTPlan make_dmt_fdmt_plan(const DedispPlanConfig& cfg) {
             /*subband_max_snr_loss=*/cfg.subband_max_snr_loss};
 }
 
-} // namespace frost::dedisp
+} // namespace frost::pipeline

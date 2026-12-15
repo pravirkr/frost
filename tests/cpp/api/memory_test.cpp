@@ -12,7 +12,7 @@
 #include <dmt/algorithms/fdmt_boxcar.hpp>
 #include <omp.h>
 
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/pipeline.hpp>
@@ -196,7 +196,7 @@ TEST_CASE("check_host_memory never lowers the gulp below max_delay + "
     PipelineConfig cfg; // default gulp 262144
     cfg.dedisp.dm_max     = 2000.0F;
     cfg.search.boxcar_max = 64;
-    const auto engine     = frost::dedisp::make_dmt_fdmt_plan(
+    const auto engine     = frost::pipeline::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
     const SizeType needed = engine.get_dt_max() + cfg.search.boxcar_max;
     REQUIRE(needed > 4096); // multiple 1024-sample rounding steps
@@ -329,7 +329,7 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
                     // gives it: the plan is dmt's exact allocation, which
                     // drain() stays within at end of input.
                     const dmt::algorithms::FDMTBoxcar engine(
-                        frost::dedisp::make_dmt_fdmt_plan(
+                        frost::pipeline::make_dmt_fdmt_plan(
                             frost::pipeline::make_dedisp_plan_config(cfg,
                                                                      source)),
                         search, true, {.nthreads = threads}, 1,

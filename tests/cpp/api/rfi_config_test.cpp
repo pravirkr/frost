@@ -7,7 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/prepare/rfi.hpp>
 
 namespace {

@@ -16,8 +16,8 @@
 #include <toml++/toml.h>
 #include <unistd.h>
 
+#include <frost/common/config.hpp>
 #include <frost/common/policies.hpp>
-#include <frost/config/config.hpp>
 #include <frost/output/provenance.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/pipeline.hpp>

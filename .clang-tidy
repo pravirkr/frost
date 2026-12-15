@@ -43,6 +43,7 @@ Checks: >
   -readability-identifier-length,
   -readability-isolate-declaration,
   -readability-magic-numbers,
+  -readability-avoid-nested-conditional-operator,
   -readability-suspicious-call-argument,
 
 WarningsAsErrors: ""

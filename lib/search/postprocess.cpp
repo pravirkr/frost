@@ -16,9 +16,9 @@
 #include <omp.h>
 #include <spdlog/spdlog.h>
 
+#include <frost/common/config.hpp>
 #include <frost/common/numeric.hpp>
 #include <frost/common/policies.hpp>
-#include <frost/config/config.hpp>
 #include <frost/search/candidate.hpp>
 #include <frost/search/clustering.hpp>
 #include <frost/search/merge.hpp>

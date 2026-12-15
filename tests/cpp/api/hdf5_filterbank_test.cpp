@@ -12,7 +12,7 @@
 #include <highfive/highfive.hpp>
 #include <psrio/formats/fbh5.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/input.hpp>
 
 using Catch::Matchers::ContainsSubstring;

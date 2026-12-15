@@ -1,4 +1,4 @@
-#include "lib/cpu/rfi_kernels.hpp"
+#include "lib/internal/rfi_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,8 +13,6 @@
 #include <psrio/packed.hpp>
 
 #include <frost/common/policies.hpp>
-
-#include "lib/cpu/bandpass_kernels.hpp"
 using frost::DataType;
 using frost::IndexType;
 using frost::SizeType;

@@ -2,7 +2,7 @@
 
 #include <string>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/profile.hpp>
 
 namespace frost::pipeline {

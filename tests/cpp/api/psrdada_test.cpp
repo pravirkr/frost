@@ -23,8 +23,8 @@
 #include <psrio/formats/psrdada.hpp>
 #include <unistd.h>
 
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/multibeam.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
@@ -386,7 +386,7 @@ TEST_CASE("Pipeline reads one PSRDADA observation and writes a candidate",
             RingReader(static_cast<std::uint32_t>(ring.key())));
         CHECK(source.fch1() == 1400.0);
         CHECK(source.foff() == -1.0);
-        auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+        auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, source));
         REQUIRE(kNSamps > dedisperser.get_dt_max() + cfg.search.boxcar_max);
         frost::pipeline::Pipeline pipeline(cfg, source);

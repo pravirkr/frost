@@ -17,7 +17,7 @@
 #include <dmt/algorithms/fdmt.hpp>
 #include <dmt/algorithms/fdmt_boxcar.hpp>
 
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/prepare/rfi.hpp>
 #include <frost/search/postprocess.hpp>
 
@@ -34,7 +34,7 @@ TEST_CASE(
     }
     for (const auto& scenario : scenarios()) {
         INFO(scenario.name);
-        auto fdmt_plan = frost::dedisp::make_dmt_fdmt_plan(observing_setup());
+        auto fdmt_plan = frost::pipeline::make_dmt_fdmt_plan(observing_setup());
         dmt::BoxcarConfig search;
         search.max_boxcar       = 16;
         search.detect_thresh    = 4;

@@ -5,7 +5,7 @@
 
 #include <dmt/common/candidate.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/search/candidate.hpp>
 
 namespace frost::search {

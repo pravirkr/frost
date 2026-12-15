@@ -8,12 +8,12 @@
 #include <dmt/common/backend.hpp>
 #include <sys/wait.h>
 
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/prepare/rfi.hpp>
 
 using Catch::Matchers::ContainsSubstring;
-using frost::dedisp::DedispPlanConfig;
-using frost::dedisp::make_dmt_fdmt_plan;
+using frost::pipeline::DedispPlanConfig;
+using frost::pipeline::make_dmt_fdmt_plan;
 
 namespace {
 

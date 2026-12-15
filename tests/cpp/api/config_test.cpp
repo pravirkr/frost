@@ -5,7 +5,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 
 using frost::config::PipelineConfig;
 

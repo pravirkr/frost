@@ -12,8 +12,8 @@
 #include <psrio/formats/sigproc.hpp>
 #include <psrio/packed.hpp>
 
+#include <frost/common/config.hpp>
 #include <frost/common/policies.hpp>
-#include <frost/config/config.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 

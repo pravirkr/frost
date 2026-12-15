@@ -8,6 +8,7 @@
 // FROST_GPU is CUDA or HIP.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -73,7 +74,7 @@ struct RfiDeviceOutput {
  * does on the host. Only reductions come back to the host, where the
  * decisions shared with `RFICleaner` are made: broad-band flags
  * (`broadband_time_flags` on the device's zero-DM series), channel moments,
- * IQRM and mask growth (lib/prepare/channel_stats.hpp), and the polynomial
+ * IQRM and mask growth (lib/internal/rfi_shared.hpp), and the polynomial
  * zero-DM basis. Masks, flags and counts match `RFICleaner`; the
  * normalized output agrees within `kFloatFillAbsTol`. Neighbour draws use
  * the same counter hash as the host, not cuRAND.
@@ -138,7 +139,7 @@ public:
                                                    bool flip_chans,
                                                    dmt::Stream stream);
 
-    /** The same waterfall as 8-bit codes (lib/prepare/waterfall_codes.hpp,
+    /** The same waterfall as 8-bit codes (lib/internal/rfi_shared.hpp,
      * `--waterfall-nbits 8`): each sample is `codes::quantise` of the
      * value normalize_to_fdmt() gives, masked channels and padding at the
      * mean code. The returned device view is reused. A chunked clean
@@ -183,5 +184,57 @@ SizeType broadband_time_flags(std::vector<float> series,
                               float threshold,
                               SizeType boxcar_max,
                               std::span<uint8_t> flags);
+
+/**
+ * Pinned host staging and device copies of one baseband search block, one
+ * buffer per subband group. The host fills `host(g)`; `upload()` copies
+ * every group to the device on the caller's stream and returns the device
+ * views CohFDMTBoxcar reads. Implemented in lib/cuda/baseband_device_cuda.cu.
+ */
+class BasebandUpload {
+public:
+    BasebandUpload(dmt::Backend backend,
+                   int device_id,
+                   std::span<const SizeType> group_bytes);
+    BasebandUpload(const BasebandUpload&)            = delete;
+    BasebandUpload& operator=(const BasebandUpload&) = delete;
+    BasebandUpload(BasebandUpload&&) noexcept;
+    BasebandUpload& operator=(BasebandUpload&&) noexcept;
+    ~BasebandUpload();
+
+    [[nodiscard]] std::span<std::uint8_t> host(SizeType group);
+    std::span<const dmt::DeviceSpan<const std::uint8_t>>
+    upload(dmt::Stream stream);
+    /** Device bytes (the group copies); the same again is pinned host. */
+    [[nodiscard]] SizeType device_bytes() const noexcept;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+/**
+ * A device float32 buffer the GPU fills (the RFI filterbank view) and the
+ * host reads back: `download()` copies it on the caller's stream and waits.
+ * Implemented in lib/cuda/baseband_device_cuda.cu.
+ */
+class DeviceFloats {
+public:
+    DeviceFloats(dmt::Backend backend, int device_id, SizeType count);
+    DeviceFloats(const DeviceFloats&)            = delete;
+    DeviceFloats& operator=(const DeviceFloats&) = delete;
+    DeviceFloats(DeviceFloats&&) noexcept;
+    DeviceFloats& operator=(DeviceFloats&&) noexcept;
+    ~DeviceFloats();
+
+    [[nodiscard]] dmt::DeviceSpan<float> device();
+    /** Copies the first `host.size()` floats to `host` and synchronises. */
+    void download(std::span<float> host, dmt::Stream stream);
+    [[nodiscard]] SizeType device_bytes() const noexcept;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
+};
 
 } // namespace frost::pipeline::device

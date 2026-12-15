@@ -6,8 +6,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
@@ -94,7 +94,7 @@ TEST_CASE("End-to-end: multiple injected pulses at different times/widths/"
     {
         auto source = frost::pipeline::open_input(cfg.input);
 
-        auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+        auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, source));
         REQUIRE(kNSamps > dedisperser.get_dt_max() + cfg.search.boxcar_max);
 

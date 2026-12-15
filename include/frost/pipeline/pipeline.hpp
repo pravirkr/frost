@@ -4,8 +4,8 @@
 
 #include <psrio/block_source.hpp>
 
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/profile.hpp>
 #include <frost/prepare/rfi.hpp>
 
@@ -60,9 +60,8 @@ double resolve_coherent_dm(const config::DedispConfig& cfg,
 /** Builds the dedispersion plan for `cfg` against `data_source`'s
  * observing setup (nchans, sampling time, frequency axis as in
  * `data_frequency_axis`, coherent DM as in `resolve_coherent_dm`). */
-dedisp::DedispPlanConfig
-make_dedisp_plan_config(const config::PipelineConfig& cfg,
-                        const psrio::BlockSource& data_source);
+DedispPlanConfig make_dedisp_plan_config(const config::PipelineConfig& cfg,
+                                         const psrio::BlockSource& data_source);
 
 /** Planes a sub-band search of depth `levels` covers: every depth k <= levels
  * with 2^k tree bands and 2^k - 1 staggered ones (1, 4, 11, 26, 57, ...). */

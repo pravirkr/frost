@@ -8,8 +8,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
@@ -88,7 +88,7 @@ TEST_CASE("a coherent DM keeps an unsmeared pulse narrow at the same time",
     std::filesystem::create_directories(coherent.output.output_dir);
     {
         auto source     = frost::pipeline::open_input(coherent.input);
-        const auto plan = frost::dedisp::make_dmt_fdmt_plan(
+        const auto plan = frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(coherent, source));
         // Large enough (33 samples here) that leaving it in the times shows.
         REQUIRE(plan.get_level0_causal_delay() > 10);

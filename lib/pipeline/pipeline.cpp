@@ -31,13 +31,12 @@
 #include <frost/search/candidate.hpp>
 #include <frost/search/postprocess.hpp>
 
-#include "lib/output/file_ledger.hpp"
-#include "lib/pipeline/engine_config.hpp"
-#include "lib/pipeline/prefetch.hpp"
-#include "lib/prepare/device_psrfits.hpp"
-#include "lib/prepare/device_rfi.hpp"
-#include "lib/prepare/psrfits_raw.hpp"
-#include "lib/prepare/waterfall_codes.hpp"
+#include "lib/internal/device.hpp"
+#include "lib/internal/engine_config.hpp"
+#include "lib/internal/file_ledger.hpp"
+#include "lib/internal/prefetch.hpp"
+#include "lib/internal/psrfits_raw.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::pipeline {
 
@@ -101,7 +100,7 @@ void log_rfi_report(const prepare::rfi::RfiReport& r) {
                   r.t_bandpass, r.t_moments, r.t_scan, r.t_flags, r.t_apply);
 }
 
-// The calibrated waterfall as 8-bit codes (lib/prepare/waterfall_codes.hpp).
+// The calibrated waterfall as 8-bit codes (lib/internal/rfi_shared.hpp).
 void quantise_waterfall(std::span<const float> waterfall,
                         std::vector<uint8_t>& codes) {
     codes.resize(waterfall.size());
@@ -444,16 +443,16 @@ SizeType resolve_search_capacity(config::PipelineConfig& cfg,
         cfg.search.overflow_policy != dmt::OverflowPolicy::kKeepBrightest)
         return cfg.search.max_candidates;
     const auto plan =
-        dedisp::make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, data_source));
+        make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, data_source));
     cfg.search.max_candidates =
         search_call_capacity(cfg.search, engine::searched_rows(plan));
     return cfg.search.max_candidates;
 }
 
-dedisp::DedispPlanConfig
+DedispPlanConfig
 make_dedisp_plan_config(const config::PipelineConfig& cfg,
                         const psrio::BlockSource& data_source) {
-    dedisp::DedispPlanConfig dd;
+    DedispPlanConfig dd;
     dd.nchans               = static_cast<SizeType>(data_source.nchans());
     dd.dt                   = static_cast<float>(data_source.tsamp());
     const auto axis         = data_frequency_axis(data_source);
@@ -498,8 +497,7 @@ dmt::algorithms::FDMTBoxcar make_search(const config::PipelineConfig& cfg,
                                         const psrio::BlockSource& source,
                                         dmt::Exec exec,
                                         std::span<const uint8_t> kill_mask) {
-    auto plan =
-        dedisp::make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
+    auto plan        = make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
     const auto delay = engine::plan_lag(plan);
     if (cfg.nsamps_gulp <= delay + cfg.search.boxcar_max)
         throw std::invalid_argument(fmt::format(

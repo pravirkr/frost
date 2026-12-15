@@ -24,8 +24,8 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/pipeline.hpp>
@@ -138,7 +138,7 @@ TEST_CASE("Pipeline runs a synthetic filterbank end to end and writes a "
     {
         auto source = frost::pipeline::open_input(cfg.input);
 
-        auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+        auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, source));
         REQUIRE(kNSamps > dedisperser.get_dt_max() + cfg.search.boxcar_max);
 
@@ -249,7 +249,7 @@ TEST_CASE("FDMT pipeline merges peaks that close in different gulps",
     SizeType searched = 0;
     {
         auto source      = frost::pipeline::open_input(cfg.input);
-        auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+        auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, source));
         REQUIRE(dedisperser.get_dt_max() > 0);
         REQUIRE(kGulp > dedisperser.get_dt_max() + cfg.search.boxcar_max);
@@ -347,7 +347,7 @@ std::filesystem::path run_to_dir(frost::config::PipelineConfig cfg,
     frost::config::InputConfig input = cfg.input;
     input.files                      = {fil};
     auto source                      = frost::pipeline::open_input(input);
-    auto dedisperser                 = frost::dedisp::make_dmt_fdmt_plan(
+    auto dedisperser                 = frost::pipeline::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
     frost::pipeline::Pipeline pipeline(cfg, source);
     while (pipeline.execute() != 0) {
@@ -586,7 +586,7 @@ TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
         frost::config::InputConfig input;
         input.files      = {fil};
         auto source      = frost::pipeline::open_input(input);
-        auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+        auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, source));
         REQUIRE(kNSamps > dedisperser.get_dt_max() + cfg.search.boxcar_max);
     }
@@ -841,7 +841,7 @@ ColdPrefixRun run_cold_prefix_band(SizeType nsamps) {
     {
         WarnCapture capture;
         auto source      = frost::pipeline::open_input(cfg.input);
-        auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+        auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, source));
         out.delay = dedisperser.get_dt_max();
         REQUIRE(kGulp > out.delay + cfg.search.boxcar_max);
@@ -1508,7 +1508,7 @@ TEST_CASE("a small memory budget reports the default path's candidates",
         search.overflow_policy  = at.search.overflow_policy;
         search.per_call_masks   = true;
         return dmt::algorithms::FDMTBoxcar(
-            frost::dedisp::make_dmt_fdmt_plan(
+            frost::pipeline::make_dmt_fdmt_plan(
                 frost::pipeline::make_dedisp_plan_config(at, source)),
             search, true, {.nthreads = at.dedisp.nthreads}, 1,
             dmt::algorithms::kFDMTAutoFuse, 0,

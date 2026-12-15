@@ -1,5 +1,5 @@
 // How frost's overflow policy reaches dmt (lib/pipeline/engine_config.hpp).
-#include "lib/pipeline/engine_config.hpp"
+#include "lib/internal/engine_config.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 

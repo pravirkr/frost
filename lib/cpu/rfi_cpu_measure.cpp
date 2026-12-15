@@ -10,9 +10,8 @@
 
 #include <frost/prepare/spectra.hpp>
 
-#include "lib/cpu/bandpass_kernels.hpp"
-#include "lib/cpu/rfi_cpu_detail.hpp"
-#include "lib/prepare/channel_stats.hpp"
+#include "lib/internal/rfi_cpu_detail.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::prepare::rfi {
 

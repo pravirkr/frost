@@ -1,4 +1,4 @@
-#include "lib/pipeline/baseband_rfi.hpp"
+#include "lib/internal/baseband_rfi.hpp"
 
 #include <array>
 #include <cmath>

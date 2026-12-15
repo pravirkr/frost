@@ -23,7 +23,7 @@
 #include <dmt/algorithms/fdmt.hpp>
 #include <dmt/algorithms/fdmt_boxcar.hpp>
 
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/prepare/rfi.hpp>
 #include <frost/search/postprocess.hpp>
 
@@ -38,8 +38,8 @@ inline constexpr double kFirstFrequency = 800.0;
 inline constexpr double kChannelStep    = 8.0;
 inline constexpr uint32_t kSeed         = 0xCA11B;
 
-inline frost::dedisp::DedispPlanConfig observing_setup() {
-    frost::dedisp::DedispPlanConfig cfg;
+inline frost::pipeline::DedispPlanConfig observing_setup() {
+    frost::pipeline::DedispPlanConfig cfg;
     cfg.nchans         = kChannels;
     cfg.dt             = kTsamp;
     cfg.f0             = kFirstFrequency;
@@ -403,7 +403,8 @@ inline RecoveryRun run_recovery(
     const Observation& observation,
     const std::function<void(const frost::search::Giant&)>& record = {},
     float codes_per_sigma                                          = 0.0F) {
-    const auto fdmt_plan = frost::dedisp::make_dmt_fdmt_plan(observing_setup());
+    const auto fdmt_plan =
+        frost::pipeline::make_dmt_fdmt_plan(observing_setup());
     frost::config::SearchConfig cfg;
     cfg.boxcar_max       = 16;
     cfg.detect_thresh    = 6;

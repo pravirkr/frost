@@ -28,10 +28,8 @@
 #include <frost/common/numeric.hpp>
 
 #include "lib/cuda/gpu_utils.cuh"
-#include "lib/prepare/channel_stats.hpp"
-#include "lib/prepare/device_rfi.hpp"
-#include "lib/prepare/rfi_decisions.hpp"
-#include "lib/prepare/sample_codec.hpp"
+#include "lib/internal/device.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::pipeline::device {
 
@@ -154,7 +152,7 @@ __device__ inline float normal_deviate(uint64_t h) {
     return static_cast<float>(sqrt(-2.0 * log(u1)) * cos(kTwoPi * u2));
 }
 
-// kernels::KadaneState::append (lib/prepare/rfi_decisions.hpp) for device
+// kernels::KadaneState::append (lib/internal/rfi_shared.hpp) for device
 // code, on the same plain struct so chunk states combine on the host.
 __device__ inline IndexType run_length(const prepare::rfi::kernels::Run& r) {
     return r.end - r.start + 1;
@@ -278,7 +276,7 @@ refine_bandpass(const float* v, int m, int stride, float& loc, float& scale) {
             }
         }
         // Equal clipped samples: keep the last estimate with spread (see
-        // lib/cpu/bandpass_kernels.hpp).
+        // lib/internal/rfi_kernels.hpp).
         if (count < 2.0 || !(kept_hi > kept_lo)) {
             break;
         }

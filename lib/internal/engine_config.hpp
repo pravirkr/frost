@@ -14,9 +14,9 @@
 #include <dmt/common/plans.hpp>
 #include <omp.h>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 
-#include "lib/prepare/waterfall_codes.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::pipeline::engine {
 
@@ -44,7 +44,7 @@ inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
     out.input_nbits      = 32;
     out.input_mean       = 0.0F;
     if (cfg.waterfall_nbits == 8) {
-        // Codes of the calibrated waterfall (lib/prepare/waterfall_codes.hpp):
+        // Codes of the calibrated waterfall (lib/internal/rfi_shared.hpp):
         // killed channels read the whole-number mean code.
         out.input_nbits = 8;
         out.input_mean  = prepare::codes::kMean;

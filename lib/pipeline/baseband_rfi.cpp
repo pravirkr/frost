@@ -1,4 +1,4 @@
-#include "lib/pipeline/baseband_rfi.hpp"
+#include "lib/internal/baseband_rfi.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -16,7 +16,7 @@
 #include <frost/pipeline/baseband.hpp>
 
 #ifdef FROST_ENABLE_GPU
-#include "lib/pipeline/baseband_device.hpp"
+#include "lib/internal/device.hpp"
 #endif
 
 namespace frost::pipeline::baseband {

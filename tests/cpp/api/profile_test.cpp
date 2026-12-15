@@ -17,8 +17,8 @@
 #include <psrio/block_source.hpp>
 #include <psrio/formats/memory.hpp>
 
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/pipeline/profile.hpp>
 
@@ -156,7 +156,7 @@ std::string run_memory(const std::vector<uint8_t>& bytes,
     std::vector<std::byte> packed(bytes.size());
     std::memcpy(packed.data(), bytes.data(), bytes.size());
     psrio::BlockSource source(psrio::MemoryBlock(info, std::move(packed)));
-    auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+    auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
     REQUIRE(cfg.nsamps_gulp > dedisperser.get_dt_max() + cfg.search.boxcar_max);
     frost::pipeline::Pipeline pipeline(cfg, source);
@@ -199,7 +199,7 @@ TEST_CASE("async reads the next gulp before the first execute returns",
     std::atomic<int> reads{0};
     psrio::BlockSource source(CountingSource(kNSamps, kNChan, reads));
     auto cfg         = tiny_config(dir.string(), /*async_io=*/true, kGulp);
-    auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+    auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
     REQUIRE(kGulp > dedisperser.get_dt_max() + cfg.search.boxcar_max);
     frost::pipeline::Pipeline pipeline(cfg, source);
@@ -229,7 +229,7 @@ TEST_CASE("synchronous reads stay one gulp behind", "[profile]") {
     std::atomic<int> reads{0};
     psrio::BlockSource source(CountingSource(kNSamps, kNChan, reads));
     auto cfg         = tiny_config(dir.string(), /*async_io=*/false, kGulp);
-    auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+    auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
     frost::pipeline::Pipeline pipeline(cfg, source);
     REQUIRE(pipeline.execute() == kGulp);

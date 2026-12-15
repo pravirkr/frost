@@ -11,7 +11,6 @@
 #include <psrio/formats/memory.hpp>
 #include <unistd.h>
 
-#include <frost/dedisp/dedisp.hpp>
 #include <frost/pipeline/benchmark.hpp>
 #include <frost/pipeline/pipeline.hpp>
 

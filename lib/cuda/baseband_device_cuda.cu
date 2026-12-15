@@ -1,10 +1,9 @@
-#include "lib/pipeline/baseband_device.hpp"
-
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/device.hpp"
 
 namespace frost::pipeline::device {
 

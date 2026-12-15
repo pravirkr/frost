@@ -12,8 +12,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
@@ -97,7 +97,7 @@ RunResult run(const frost::config::PipelineConfig& cfg,
     frost::config::InputConfig input;
     input.files = {fil};
     auto source = frost::pipeline::open_input(input);
-    auto engine = frost::dedisp::make_dmt_fdmt_plan(
+    auto engine = frost::pipeline::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
     result.max_delay = engine.get_dt_max();
     {
@@ -177,7 +177,7 @@ TEST_CASE("Pipeline carries the gulp overlap: a pulse straddling a gulp "
         write_fake_filterbank((dir / "probe.fil").string(), spec, {})};
     auto probe = frost::pipeline::open_input(probe_input);
     const SizeType max_delay =
-        frost::dedisp::make_dmt_fdmt_plan(
+        frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, probe))
             .get_dt_max();
     // The pulse crosses the actual FDMT input boundary.

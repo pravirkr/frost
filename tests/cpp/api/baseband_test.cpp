@@ -21,7 +21,7 @@
 #include <psrio/baseband.hpp>
 #include <toml++/toml.h>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/baseband.hpp>
 #include <frost/pipeline/input.hpp>
 

@@ -11,8 +11,8 @@
 
 #include <frost/prepare/spectra.hpp>
 
-#include "lib/cpu/stats_kernels.hpp"
-#include "lib/prepare/channel_stats.hpp"
+#include "lib/internal/rfi_kernels.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::prepare::spectra {
 
@@ -58,7 +58,7 @@ remedian_over_time(std::span<const float> in, SizeType count, SizeType nchans) {
             float* out      = next.get() + (o * nchans);
             for (SizeType c = 0; c < nchans; ++c) {
                 out[c] =
-                    stats::kernels::median5(r0[c], r1[c], r2[c], r3[c], r4[c]);
+                    rfi::kernels::median5(r0[c], r1[c], r2[c], r3[c], r4[c]);
             }
         }
         level = std::move(next);

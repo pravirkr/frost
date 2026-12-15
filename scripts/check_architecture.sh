@@ -61,21 +61,24 @@ while IFS= read -r f; do
     fail "host source outside domain/cpu directory: $f"
 done < <(find lib -name '*.cpp' | sort | grep -vE '^lib/[^/]+/.+\.cpp$' || true)
 while IFS= read -r f; do
-    fail "host source inside lib/cuda/: $f"
-done < <(find lib/cuda -name '*.cpp' 2>/dev/null | sort)
+    fail "private header outside lib/internal/: $f"
+done < <(find lib -name '*.hpp' | sort | grep -vE '^lib/internal/[^/]+\.hpp$' || true)
+while IFS= read -r f; do
+    fail "host source inside lib/internal/ or lib/cuda/: $f"
+done < <(find lib/internal lib/cuda -name '*.cpp' 2>/dev/null | sort)
 while IFS= read -r f; do
     fail "device source must be lib/cuda/*_cuda.cu: $f"
 done < <(find lib -name '*.cu' | sort | grep -vE '^lib/cuda/[^/]+_cuda\.cu$' || true)
 while IFS= read -r line; do fail "$line"; done < <(
-    find lib/cuda -name '*.cu' 2>/dev/null | sort |
-        xargs grep -nE '#[[:space:]]*include[[:space:]]*"lib/cpu/')
+    find lib/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) 2>/dev/null | sort |
+        xargs grep -nE '#[[:space:]]*include[[:space:]]*"lib/(cpu/|internal/(rfi_cpu_detail|rfi_kernels)\.hpp)')
 
 # 4. Backend macros only in dispatch .cpp files, lib/cuda and internal tests.
 section "FROST_ENABLE_* only in dispatch code, lib/cuda and internal tests"
 while IFS= read -r line; do fail "$line"; done < <(
     sources include lib applications tests/cpp |
         grep -vE '^lib/cuda/|^tests/cpp/internal/' |
-        grep -vE '^lib/(common|config|dedisp|output|pipeline|prepare|search)/[a-z0-9_]+\.cpp$' |
+        grep -vE '^lib/(common|output|pipeline|prepare|search)/[a-z0-9_]+\.cpp$' |
         xargs grep -nE 'FROST_ENABLE_(GPU|CUDA|HIP|PSRDADA)')
 
 # 5. fmt::format, never std::format: libstdc++ < 13 has no <format>.
@@ -89,8 +92,7 @@ section "public namespaces follow the directory"
 for h in $(find include/frost -mindepth 2 -name '*.hpp' | sort); do
     d=$(basename "$(dirname "$h")")
     case $d in
-        common) ok='frost|detail' ;;
-        utils) ok='frost::stats' ;;
+        common) ok='frost|frost::config|detail' ;;
         prepare) ok='frost::prepare::(rfi|spectra)' ;;
         *) ok="frost::$d" ;;
     esac

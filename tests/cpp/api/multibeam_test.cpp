@@ -11,7 +11,7 @@
 #include <dmt/common/backend.hpp>
 #include <omp.h>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/multibeam.hpp>
 #include <frost/pipeline/pipeline.hpp>

@@ -1,11 +1,11 @@
-// The 8-bit waterfall codes (lib/prepare/waterfall_codes.hpp).
-#include "lib/prepare/waterfall_codes.hpp"
-
+// The 8-bit waterfall codes (lib/internal/rfi_shared.hpp).
 #include <cmath>
 #include <cstdint>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+#include "lib/internal/rfi_shared.hpp"
 
 namespace codes = frost::prepare::codes;
 

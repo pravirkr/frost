@@ -6,7 +6,7 @@
 
 #include <frost/common/policies.hpp>
 
-namespace frost::dedisp {
+namespace frost::pipeline {
 
 /** Observing setup and physical DM grid for a streaming FDMT plan. */
 struct DedispPlanConfig {
@@ -31,4 +31,4 @@ std::vector<float> generate_dm_list(const DedispPlanConfig& cfg);
 /** Builds a valid-mode FDMT plan with ascending channel-edge frequencies. */
 dmt::plans::FDMTPlan make_dmt_fdmt_plan(const DedispPlanConfig& cfg);
 
-} // namespace frost::dedisp
+} // namespace frost::pipeline

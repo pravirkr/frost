@@ -17,8 +17,8 @@
 #include <fmt/ranges.h>
 #include <toml++/toml.h>
 
+#include <frost/common/config.hpp>
 #include <frost/common/numeric.hpp>
-#include <frost/config/config.hpp>
 
 namespace frost::config {
 

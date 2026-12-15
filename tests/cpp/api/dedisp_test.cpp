@@ -8,10 +8,10 @@
 #include <dmt/algorithms/fdmt_boxcar.hpp>
 #include <dmt/common/dm_grids.hpp>
 
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/pipeline/dedisp.hpp>
 
-using frost::dedisp::DedispPlanConfig;
-using frost::dedisp::generate_dm_list;
+using frost::pipeline::DedispPlanConfig;
+using frost::pipeline::generate_dm_list;
 
 namespace {
 
@@ -37,7 +37,7 @@ TEST_CASE("FDMT search depth includes staggered bands in the plan",
     cfg.block_nsamps = 1024;
     for (const auto depth : {0U, 1U, 2U, 3U, 4U}) {
         cfg.subband_depth = depth;
-        auto plan         = frost::dedisp::make_dmt_fdmt_plan(cfg);
+        auto plan         = frost::pipeline::make_dmt_fdmt_plan(cfg);
         CHECK(plan.get_subband_depth() == depth);
         dmt::BoxcarConfig search;
         search.max_boxcar = 16;
@@ -63,7 +63,7 @@ TEST_CASE("FDMT search depth includes staggered bands in the plan",
     }
     // Sub-bands stop one level short of single channels.
     cfg.subband_depth = 6;
-    CHECK_THROWS_WITH(frost::dedisp::make_dmt_fdmt_plan(cfg),
+    CHECK_THROWS_WITH(frost::pipeline::make_dmt_fdmt_plan(cfg),
                       Catch::Matchers::ContainsSubstring(
                           "too deep for 64 channels: at most 5"));
 }
@@ -85,25 +85,25 @@ TEST_CASE("FDMT plan uses ascending channel edges for either axis",
           "[dedisp]") {
     auto cfg              = make_config();
     cfg.block_nsamps      = 1024;
-    const auto descending = frost::dedisp::make_dmt_fdmt_plan(cfg);
+    const auto descending = frost::pipeline::make_dmt_fdmt_plan(cfg);
     CHECK(descending.get_f_min() == 1384.5F);
     CHECK(descending.get_f_max() == 1400.5F);
     cfg.f0               = 1385.0F;
     cfg.df               = 1.0F;
-    const auto ascending = frost::dedisp::make_dmt_fdmt_plan(cfg);
+    const auto ascending = frost::pipeline::make_dmt_fdmt_plan(cfg);
     CHECK(ascending.get_f_min() == descending.get_f_min());
     CHECK(ascending.get_f_max() == descending.get_f_max());
     CHECK(ascending.get_dm_grid_final() == descending.get_dm_grid_final());
     cfg.df = 0.0F;
-    CHECK_THROWS_AS(frost::dedisp::make_dmt_fdmt_plan(cfg),
+    CHECK_THROWS_AS(frost::pipeline::make_dmt_fdmt_plan(cfg),
                     std::invalid_argument);
     cfg.df     = 1.0F;
     cfg.nchans = 1;
-    CHECK_THROWS_AS(frost::dedisp::make_dmt_fdmt_plan(cfg),
+    CHECK_THROWS_AS(frost::pipeline::make_dmt_fdmt_plan(cfg),
                     std::invalid_argument);
     cfg.nchans = 16;
     cfg.f0     = 0.1F;
-    CHECK_THROWS_AS(frost::dedisp::make_dmt_fdmt_plan(cfg),
+    CHECK_THROWS_AS(frost::pipeline::make_dmt_fdmt_plan(cfg),
                     std::invalid_argument);
 }
 
@@ -147,7 +147,7 @@ TEST_CASE("dm_max_snr_loss uses dmt's S/N-loss grid and chan_dm",
     CHECK(generate_dm_list(cfg).size() > plain);
 
     cfg.block_nsamps = 1024;
-    const auto plan  = frost::dedisp::make_dmt_fdmt_plan(cfg);
+    const auto plan  = frost::pipeline::make_dmt_fdmt_plan(cfg);
     CHECK(plan.get_chan_dm() == 25.0);
 }
 

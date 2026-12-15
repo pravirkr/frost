@@ -11,7 +11,6 @@
 
 #include <frost/common/numeric.hpp>
 #include <frost/common/policies.hpp>
-#include <frost/dedisp/dedisp.hpp>
 #include <frost/prepare/rfi.hpp>
 #include <frost/search/subband_dedup.hpp>
 

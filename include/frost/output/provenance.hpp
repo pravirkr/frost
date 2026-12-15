@@ -9,7 +9,7 @@
 #include <psrio/baseband.hpp>
 #include <psrio/block_source.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/profile.hpp>
 

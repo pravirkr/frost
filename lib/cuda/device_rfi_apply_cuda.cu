@@ -7,7 +7,6 @@
 // raw bytes uploaded by execute() are read only.
 
 #include "lib/cuda/device_rfi_detail.cuh"
-#include "lib/prepare/waterfall_codes.hpp"
 
 namespace frost::pipeline::device {
 

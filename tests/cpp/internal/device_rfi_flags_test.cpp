@@ -1,12 +1,14 @@
+#include <algorithm>
 #include <cstdint>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <frost/prepare/rfi.hpp>
 
-#include "lib/prepare/device_rfi.hpp"
+#include "lib/internal/device.hpp"
 
 TEST_CASE("broadband flags use whole-series noise and retain existing flags",
           "[device][rfi][mad]") {
@@ -51,4 +53,47 @@ TEST_CASE("broadband boxcars use each width's own noise on red series",
     // Scaling the width-1 noise by sqrt(width) flagged most of this series.
     CHECK(count < kCount / 100);
     CHECK(flags[40032] == 1);
+}
+
+TEST_CASE("broadband baseline tracks a slow drift right up to both edges",
+          "[device][rfi][baseline]") {
+    // 31457 / (2 * 1953) gives 16 knots over 5^4 * 16 = 10000 resampled
+    // points: exact power-of-five geometry under -ffast-math.
+    constexpr frost::SizeType kCount  = 31457;
+    constexpr frost::SizeType kRadius = 1953;
+    constexpr float kOffset           = 25000.0F;
+    constexpr float kSigma            = 68.0F;
+
+    std::mt19937 rng(7);
+    std::normal_distribution<float> noise(0.0F, kSigma);
+    std::vector<float> series(kCount);
+    const float slope = 20.0F * kSigma / static_cast<float>(kCount);
+    for (frost::SizeType i = 0; i < kCount; ++i) {
+        series[i] = kOffset + (slope * static_cast<float>(i)) + noise(rng);
+    }
+    series[100] += 12.0F * kSigma;
+    series[kCount - 100] += 12.0F * kSigma;
+
+    std::vector<uint8_t> flags(kCount, 0);
+    const auto count = frost::pipeline::device::broadband_time_flags(
+        series, kRadius, 6.0F, 1, flags);
+    CHECK(flags[100] == 1);
+    CHECK(flags[kCount - 100] == 1);
+    CHECK(count < 20);
+}
+
+TEST_CASE("broadband baseline handles tiny series and rejects zero radius",
+          "[device][rfi][baseline]") {
+    for (const frost::SizeType n : {4U, 5U, 6U, 9U}) {
+        std::vector<float> series(n, 100.0F);
+        std::vector<uint8_t> flags(n, 0);
+        const frost::SizeType radius = std::max<frost::SizeType>(n / 2, 1);
+        CHECK(frost::pipeline::device::broadband_time_flags(
+                  series, radius, 5.0F, 1, flags) == 0);
+    }
+    std::vector<float> series(8, 1.0F);
+    std::vector<uint8_t> flags(8, 0);
+    CHECK_THROWS_AS(frost::pipeline::device::broadband_time_flags(
+                        series, 0, 5.0F, 1, flags),
+                    std::invalid_argument);
 }

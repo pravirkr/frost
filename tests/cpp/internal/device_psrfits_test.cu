@@ -1,5 +1,3 @@
-#include "lib/prepare/device_psrfits.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -16,7 +14,8 @@
 #include <psrio/formats/psrfits/reader.hpp>
 
 #include "lib/cuda/gpu_utils.cuh"
-#include "lib/prepare/device_rfi.hpp"
+#include "lib/internal/device.hpp"
+#include "lib/internal/psrfits_raw.hpp"
 
 using Catch::Matchers::ContainsSubstring;
 using frost::DataType;

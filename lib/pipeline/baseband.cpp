@@ -25,13 +25,10 @@
 #include <frost/search/candidate.hpp>
 #include <frost/search/postprocess.hpp>
 
-#include "lib/pipeline/baseband_rfi.hpp"
-#include "lib/pipeline/engine_config.hpp"
-#include "lib/pipeline/prefetch.hpp"
-#ifdef FROST_ENABLE_GPU
-#include "lib/pipeline/baseband_device.hpp"
-#include "lib/prepare/device_rfi.hpp" // WaterfallBuffer: the explicit stream
-#endif
+#include "lib/internal/baseband_rfi.hpp"
+#include "lib/internal/device.hpp"
+#include "lib/internal/engine_config.hpp"
+#include "lib/internal/prefetch.hpp"
 
 namespace frost::pipeline {
 

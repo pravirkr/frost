@@ -15,12 +15,11 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <dmt/common/boxcar_plans.hpp>
 
+#include <frost/common/config.hpp>
 #include <frost/common/numeric.hpp>
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/search/candidate.hpp>
 #include <frost/search/subband_dedup.hpp>
-#include <frost/utils/stats.hpp>
 
 #include "support/temp_dir.hpp"
 
@@ -39,8 +38,8 @@ PipelineConfig load_toml(const std::string& text) {
     return PipelineConfig::from_toml(path);
 }
 
-frost::dedisp::DedispPlanConfig plan_config() {
-    frost::dedisp::DedispPlanConfig dd;
+frost::pipeline::DedispPlanConfig plan_config() {
+    frost::pipeline::DedispPlanConfig dd;
     dd.nchans          = 64;
     dd.dt              = 1.0e-3F;
     dd.f0              = 1500.0F;
@@ -160,14 +159,17 @@ TEST_CASE(
     "generate_dm_list rejects an invalid dm_max_snr_loss or non-finite input",
     "[dedisp][robust]") {
     auto dd = plan_config();
-    CHECK_NOTHROW(frost::dedisp::generate_dm_list(dd));
+    CHECK_NOTHROW(frost::pipeline::generate_dm_list(dd));
 
     dd.dm_max_snr_loss = 0.0F;
-    CHECK_THROWS_AS(frost::dedisp::generate_dm_list(dd), std::invalid_argument);
+    CHECK_THROWS_AS(frost::pipeline::generate_dm_list(dd),
+                    std::invalid_argument);
     dd.dm_max_snr_loss = 1.0F;
-    CHECK_THROWS_AS(frost::dedisp::generate_dm_list(dd), std::invalid_argument);
+    CHECK_THROWS_AS(frost::pipeline::generate_dm_list(dd),
+                    std::invalid_argument);
     dd.dm_max_snr_loss = std::numeric_limits<float>::quiet_NaN();
-    CHECK_THROWS_AS(frost::dedisp::generate_dm_list(dd), std::invalid_argument);
+    CHECK_THROWS_AS(frost::pipeline::generate_dm_list(dd),
+                    std::invalid_argument);
 
     dd = plan_config();
     // Inject the external representation without first loading infinity
@@ -175,56 +177,8 @@ TEST_CASE(
     const std::uint32_t infinity_bits = 0x7F800000U;
     std::memcpy(&dd.dm_max, &infinity_bits, sizeof(dd.dm_max));
     REQUIRE_FALSE(frost::is_finite(dd.dm_max));
-    CHECK_THROWS_AS(frost::dedisp::generate_dm_list(dd), std::invalid_argument);
-}
-
-TEST_CASE("baseline_smooth_radius works in double and keeps >= 2 knots",
-          "[stats][robust]") {
-    // float(1e-3) is 1.0000000475e-3: a float-only formula gives 999 samples
-    // for a 2 s window.
-    CHECK(frost::stats::baseline_smooth_radius(2.0F, 1.0e-3, 1, 1 << 20) ==
-          1000);
-    CHECK(frost::stats::baseline_smooth_radius(2.0F, 1.0e-3, 4, 1 << 20) ==
-          250);
-    // A short series: radius is capped at count / 2 so there are two knots.
-    CHECK(frost::stats::baseline_smooth_radius(2.0F, 1.0e-3, 1, 1500) == 750);
-    // Never zero, even for a baseline shorter than a sample.
-    CHECK(frost::stats::baseline_smooth_radius(1.0e-6F, 1.0e-3, 1, 1000) == 1);
-    CHECK_THROWS_AS(frost::stats::baseline_smooth_radius(0.0F, 1.0e-3, 1, 10),
+    CHECK_THROWS_AS(frost::pipeline::generate_dm_list(dd),
                     std::invalid_argument);
-    CHECK_THROWS_AS(frost::stats::baseline_smooth_radius(1.0F, 0.0, 1, 10),
-                    std::invalid_argument);
-}
-
-TEST_CASE("BaselineFilterPlan removes a DC offset from a short series",
-          "[stats][robust]") {
-    // 1200 samples with a 1000-sample radius gave one knot, so the plan
-    // returned untouched and the 5000 offset survived into the search.
-    constexpr SizeType kCount = 1200;
-    std::vector<float> row(kCount, 5000.0F);
-    const auto radius =
-        frost::stats::baseline_smooth_radius(2.0F, 1.0e-3, 1, kCount);
-    frost::stats::BaselineFilterPlan plan;
-    plan.execute(row.data(), kCount, radius);
-    for (const float v : row) {
-        REQUIRE(std::abs(v) < 1.0F);
-    }
-    CHECK_THROWS_AS(plan.execute(row.data(), kCount, 0), std::invalid_argument);
-}
-
-TEST_CASE("BaselineFilterPlan survives counts below one median-of-5 group",
-          "[stats][robust]") {
-    // Two knots on 4 or 5 samples makes count / 5 equal 0; the scratch
-    // buffer must still be sized for what is written.
-    for (SizeType count : {4U, 5U, 6U, 9U}) {
-        std::vector<float> row(count, 100.0F);
-        frost::stats::BaselineFilterPlan plan;
-        const SizeType radius = std::max<SizeType>(count / 2, 1);
-        CHECK_NOTHROW(plan.execute(row.data(), count, radius));
-        for (const float v : row) {
-            CHECK(std::abs(v) < 1.0F);
-        }
-    }
 }
 
 TEST_CASE("boxcar width list does not lose a width to float rounding",

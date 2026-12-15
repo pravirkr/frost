@@ -104,7 +104,7 @@ TEST_CASE("noise stress study measures correlation gain drift and replacements",
                         65536; // At most 2*5*4096 points/call.
                     search.max_cands_per_dm = 0;
                     dmt::algorithms::FDMTBoxcar engine(
-                        frost::dedisp::make_dmt_fdmt_plan(cfg), search);
+                        frost::pipeline::make_dmt_fdmt_plan(cfg), search);
                     RFICleaner cleaner(scenario.config, layout(), 2);
                     const auto& plane = engine.get_search_plans().front();
                     REQUIRE(plane.dm_grid.size() >= 2);

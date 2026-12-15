@@ -3,13 +3,13 @@
 // channel per window, the per-sample detection statistic (sdet) and
 // per-channel min/max feeding build_flags() (device_rfi_cuda.cu), and the
 // FDMT-handoff normalization using the bandpass phase's own loc/scale.
-// measure_bandpass mirrors refine_bandpass in lib/cpu/bandpass_kernels.hpp;
+// measure_bandpass mirrors refine_bandpass in lib/internal/rfi_kernels.hpp;
 // same accumulation order so the two paths agree to float precision.
 
 #include <fmt/format.h>
 
 #include "lib/cuda/device_rfi_detail.cuh"
-#include "lib/prepare/channel_stats.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::pipeline::device {
 
