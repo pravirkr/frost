@@ -6,6 +6,8 @@ namespace frost::pipeline {
 
 namespace {
 
+double mib(SizeType bytes) { return static_cast<double>(bytes) / 1048576.0; }
+
 double observed_seconds(const RunProfile& profile) {
     return static_cast<double>(profile.samples_read) *
            static_cast<double>(profile.tsamp);
@@ -67,10 +69,9 @@ std::string format_run_profile(const RunProfile& profile) {
     out += fmt::format(
         "memory capacities (MiB): input {:.2f}, host RFI {:.2f}, engine "
         "reported {:.2f}, postprocess {:.2f}; peak pending {}\n",
-        profile.input_reserved_bytes / 1048576.0,
-        profile.rfi_reserved_bytes / 1048576.0,
-        profile.engine_reported_bytes / 1048576.0,
-        profile.postprocess_reserved_bytes / 1048576.0,
+        mib(profile.input_reserved_bytes), mib(profile.rfi_reserved_bytes),
+        mib(profile.engine_reported_bytes),
+        mib(profile.postprocess_reserved_bytes),
         profile.peak_pending_candidates);
     out += fmt::format("candidate drops: per-DM {}, global {}\n",
                        profile.dropped_per_dm, profile.dropped_global);
@@ -87,11 +88,12 @@ std::string format_run_profile(const RunProfile& profile) {
         }
     }
     if (profile.device_rfi_reserved_bytes ||
-        profile.device_upload_reserved_bytes)
+        profile.device_upload_reserved_bytes) {
         out +=
             fmt::format("device capacities (MiB): RFI {:.2f}, upload {:.2f}\n",
-                        profile.device_rfi_reserved_bytes / 1048576.0,
-                        profile.device_upload_reserved_bytes / 1048576.0);
+                        mib(profile.device_rfi_reserved_bytes),
+                        mib(profile.device_upload_reserved_bytes));
+    }
     return out;
 }
 

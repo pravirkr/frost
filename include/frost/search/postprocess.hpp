@@ -22,6 +22,9 @@ struct CandidatePostprocessLayout {
     // DM of every trial index the engine reports, in double. Empty: each
     // candidate keeps the engine's float DM. A coherent search sets it so
     // that DMs closer than float resolution stay apart.
+    // Optional DM grid (baseband): keep `{}` so 4-field aggregate init avoids
+    // -Wmissing-field-initializers.
+    // NOLINTNEXTLINE(readability-redundant-member-init)
     std::vector<double> trial_dms{};
 };
 

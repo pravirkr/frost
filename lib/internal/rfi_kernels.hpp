@@ -7,7 +7,7 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
-#include <type_traits>
+#include <utility>
 
 #include <frost/common/policies.hpp>
 
@@ -19,8 +19,8 @@ namespace frost::prepare::rfi::kernels {
 // which matches `psrio::DataExtractor`'s LSB-first layout on a
 // little-endian host.
 template <DataType D> struct Codec {
-    static constexpr int kBits     = bits_of(D);
-    static constexpr bool kIsFloat = is_floating(D);
+    static constexpr unsigned kBits = static_cast<unsigned>(bits_of(D));
+    static constexpr bool kIsFloat  = is_floating(D);
 
     static float read(const uint8_t* __restrict__ row, SizeType c) {
         if constexpr (D == DataType::kUInt8) {
@@ -40,7 +40,8 @@ template <DataType D> struct Codec {
         } else {
             const SizeType bit       = c * kBits;
             constexpr unsigned kMask = (1U << kBits) - 1U;
-            return static_cast<float>((row[bit >> 3U] >> (bit & 7U)) & kMask);
+            return static_cast<float>(
+                (static_cast<unsigned>(row[bit >> 3U]) >> (bit & 7U)) & kMask);
         }
     }
 
@@ -96,7 +97,7 @@ template <DataType D> struct Codec {
             return static_cast<float>((1U << kBits) - 1U);
         } else {
             // 2^32 - 1 rounds up to 2^32 in float.
-            constexpr double kMax =
+            constexpr auto kMax =
                 static_cast<double>((uint64_t{1} << kBits) - 1U);
             return std::nextafter(static_cast<float>(kMax + 1.0), 0.0F);
         }
@@ -115,21 +116,21 @@ template <DataType D> struct Codec {
 template <typename F> decltype(auto) dispatch(DataType dtype, F&& f) {
     switch (dtype) {
     case DataType::kUInt1:
-        return f(Codec<DataType::kUInt1>{});
+        return std::forward<F>(f)(Codec<DataType::kUInt1>{});
     case DataType::kUInt2:
-        return f(Codec<DataType::kUInt2>{});
+        return std::forward<F>(f)(Codec<DataType::kUInt2>{});
     case DataType::kUInt4:
-        return f(Codec<DataType::kUInt4>{});
+        return std::forward<F>(f)(Codec<DataType::kUInt4>{});
     case DataType::kUInt8:
-        return f(Codec<DataType::kUInt8>{});
+        return std::forward<F>(f)(Codec<DataType::kUInt8>{});
     case DataType::kUInt16:
-        return f(Codec<DataType::kUInt16>{});
+        return std::forward<F>(f)(Codec<DataType::kUInt16>{});
     case DataType::kUInt32:
-        return f(Codec<DataType::kUInt32>{});
+        return std::forward<F>(f)(Codec<DataType::kUInt32>{});
     case DataType::kFloat32:
         break;
     }
-    return f(Codec<DataType::kFloat32>{});
+    return std::forward<F>(f)(Codec<DataType::kFloat32>{});
 }
 
 constexpr uint64_t splitmix64(uint64_t x) {

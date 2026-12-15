@@ -37,7 +37,7 @@ struct InputConfig {
 };
 
 // Every RFI strategy and its switch; see prepare/rfi.hpp and docs/rfi.md.
-using RfiConfig = prepare::rfi::RfiConfig;
+using prepare::rfi::RfiConfig;
 
 // nchans/dt/f0/df are intentionally absent here: they come from the
 // psrio block source at runtime, from the input file rather than a config
@@ -218,7 +218,7 @@ struct PipelineConfig {
 
     // Sanity ceilings that keep size arithmetic far from SizeType overflow.
     static constexpr SizeType kMaxBoxcar = 4096;
-    static constexpr SizeType kMaxGulp   = SizeType{1} << 31;
+    static constexpr SizeType kMaxGulp   = SizeType{1} << 31U;
     // dmt's per-row store for OverflowPolicy::kKeepBrightest.
     static constexpr SizeType kMaxKeepBrightestPerDm = 1024;
     bool operator==(const PipelineConfig&) const     = default;

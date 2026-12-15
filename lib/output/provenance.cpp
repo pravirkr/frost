@@ -53,8 +53,9 @@ toml::table baseband_input(const config::PipelineConfig& cfg,
                            const psrio::BasebandSource& source,
                            const dmt::plans::CohFDMTPlan& plan) {
     toml::array groups;
-    for (const auto n : plan.get_subband_groups())
+    for (const auto n : plan.get_subband_groups()) {
         groups.push_back(static_cast<int64_t>(n));
+    }
     return toml::table{
         {"mode", "baseband"},
         {"nsub", static_cast<int64_t>(plan.get_nsub())},
@@ -69,7 +70,7 @@ toml::table baseband_input(const config::PipelineConfig& cfg,
         {"utc_start_unix", static_cast<int64_t>(source.utc_start())},
         {"n_p", static_cast<int64_t>(plan.get_n_p())},
         {"nchans", static_cast<int64_t>(plan.get_nchans())},
-        {"tsamp_seconds", static_cast<double>(plan.get_tsamp())},
+        {"tsamp_seconds", plan.get_tsamp()},
         {"ndm_coh", static_cast<int64_t>(plan.get_ndm_coh())},
         {"ndm_fine", static_cast<int64_t>(plan.get_ndm_fine())},
         {"block_nsamps", static_cast<int64_t>(plan.get_block_nsamps())},

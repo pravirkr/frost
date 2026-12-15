@@ -14,7 +14,7 @@ namespace frost::pipeline {
 
 namespace {
 // A runaway list would exhaust memory long before FDMT sees it.
-constexpr SizeType kMaxDmTrials = SizeType{1} << 22;
+constexpr SizeType kMaxDmTrials = SizeType{1} << 22U;
 
 struct BandEdges {
     float f_min;

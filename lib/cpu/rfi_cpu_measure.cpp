@@ -32,8 +32,8 @@ template <typename C> void RFICleaner::Impl::measure_bandpass() {
         for (SizeType i = 0; i < m; ++i) {
             C::unpack(row(b + ((i * len) / m)), 0, n, rows + (i * n));
         }
-        std::span<float> loc(m_loc.data() + (w * n), n);
-        std::span<float> scale(m_scale.data() + (w * n), n);
+        std::span<float> const loc(m_loc.data() + (w * n), n);
+        std::span<float> const scale(m_scale.data() + (w * n), n);
         spectra::measure_bandpass(
             std::span<const float>(m_bandpass_rows.data(), m * n), loc, scale,
             m, n);

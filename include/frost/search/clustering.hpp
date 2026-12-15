@@ -21,9 +21,9 @@ namespace frost::search {
  * in DM). `dm_smear == 0` uses the trial count only.
  */
 struct ClusterTolerances {
-    SizeType time_tol;
-    SizeType filter_tol;
-    SizeType dm_tol;
+    SizeType time_tol{};
+    SizeType filter_tol{};
+    SizeType dm_tol{};
     double dm_smear = 0.0;
     double tsamp    = 0.0; // seconds
     // Detection threshold. A pulse of S/N `s` stays above it out to

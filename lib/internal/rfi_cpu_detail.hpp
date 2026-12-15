@@ -37,14 +37,14 @@ constexpr int kMaxDraws           = 10; // neighbour-fill resample attempts
 constexpr SizeType kChanBlock     = 64;
 
 // Random-stream tags, so draws for different purposes never collide.
-enum Stream : uint64_t {
+enum class Stream : uint8_t {
     kStreamCell   = 1,
     kStreamTime   = 2,
     kStreamNoise  = 3,
     kStreamMasked = 4,
 };
 
-enum CellState : uint8_t {
+enum class CellState : uint8_t {
     kClean,
     kMasked,
     kUnmeasured, // no rms in this window: left as is, never a fill source
@@ -90,7 +90,7 @@ private:
     RfiConfig m_cfg;
     BlockLayout m_layout;
     SizeType m_nchans;
-    SizeType m_row_bytes;
+    SizeType m_row_bytes        = 0;
     SizeType m_window_len       = 0;
     SizeType m_smooth_radius    = 0;
     SizeType m_time_fill_radius = 0;

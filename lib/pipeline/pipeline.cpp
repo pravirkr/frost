@@ -1,27 +1,21 @@
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
 #include <limits>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include <dmt/algorithms/fdmt_boxcar.hpp>
 #include <dmt/common/backend.hpp>
 #include <fmt/format.h>
-#include <omp.h>
 #include <spdlog/spdlog.h>
 
 #include <frost/output/cand_writer.hpp>
@@ -31,7 +25,9 @@
 #include <frost/search/candidate.hpp>
 #include <frost/search/postprocess.hpp>
 
+#ifdef FROST_ENABLE_GPU
 #include "lib/internal/device.hpp"
+#endif
 #include "lib/internal/engine_config.hpp"
 #include "lib/internal/file_ledger.hpp"
 #include "lib/internal/prefetch.hpp"
@@ -58,31 +54,12 @@ void set_log_level(int verbosity) {
     }
 }
 
-SizeType read_block(psrio::BlockSource& source,
-                    std::span<uint8_t> dest,
-                    SizeType nsamps) {
-    return static_cast<SizeType>(
-        source.read_block(nsamps, std::as_writable_bytes(dest)));
-}
-
 SizeType resolve_beam(const config::OutputConfig& out,
                       const psrio::BlockSource& ds) {
     if (out.beam > 0) {
         return out.beam;
     }
     return ds.beam() > 0 ? static_cast<SizeType>(ds.beam()) : 1;
-}
-
-// open_input checks this for files and rings. Memory sources skip that path.
-void require_searchable(const psrio::BlockSource& source) {
-    if (source.nifs() != 1) {
-        throw std::invalid_argument(fmt::format(
-            "frost: search reads one IF; this input has {}", source.nifs()));
-    }
-    if (source.nchans() == 0 || source.bytes_per_sample() == 0) {
-        throw std::invalid_argument("frost: input has no frequency channels");
-    }
-    (void)to_data_type(source.sample_type());
 }
 
 void log_rfi_report(const prepare::rfi::RfiReport& r) {
@@ -112,303 +89,26 @@ void quantise_waterfall(std::span<const float> waterfall,
     }
 }
 
-// One beam, one raw buffer (two with prefetch). The reader thread fills the
-// idle buffer while the caller searches the other. FDMT history stays on the
-// caller.
-class GulpPrefetch {
-public:
-    GulpPrefetch(psrio::BlockSource& source,
-                 SizeType block,
-                 SizeType stride,
-                 bool async,
-                 int threads)
-        : m_source(&source),
-          m_block(block),
-          m_bufs{std::vector<uint8_t>(block * stride),
-                 std::vector<uint8_t>(async ? block * stride : 0)},
-          m_driver(
-              block,
-              async,
-              [this](std::size_t slot) {
-                  return read_block(*m_source, m_bufs[slot], m_block);
-              },
-              std::max(threads, 1)) {}
-
-    struct Gulp {
-        uint8_t* data  = nullptr;
-        SizeType nread = 0;
-    };
-
-    Gulp next() {
-        const auto ready = m_driver.next();
-        return {m_bufs[ready.slot].data(), ready.nread};
-    }
-
-    double read_seconds() const { return m_driver.read_seconds(); }
-
-private:
-    psrio::BlockSource* m_source = nullptr;
-    SizeType m_block             = 0;
-    std::array<std::vector<uint8_t>, 2> m_bufs;
-    // Destroyed first so the reader thread joins before m_bufs is freed.
-    DoubleBufferPrefetch m_driver;
-};
-
-#ifdef FROST_ENABLE_GPU
-// Streams raw 8- or 16-bit search-mode PSRFITS chunks through a small pinned
-// host ring straight into DeviceRfi's float32 device input buffer. With
-// `async == true`, a single reader thread overlaps disk reads, H2D transfers
-// and GPU decode of gulp N+1 with FDMTBoxcar and host clustering of gulp N.
-class RawPsrfitsPrefetch {
-public:
-    RawPsrfitsPrefetch(psrio::BlockSource& source,
-                       dmt::Backend backend,
-                       int device_id,
-                       const psrio::formats::psrfits::RawLayout& layout,
-                       bool fswap,
-                       SizeType block,
-                       dmt::DeviceSpan<float> dest,
-                       bool async)
-        : m_source(&source),
-          m_block(block),
-          m_chunk_samples(detail::psrfits_raw_chunk_samples(layout, block)),
-          m_dest(dest),
-          m_async(async),
-          m_decoder(backend, device_id, layout, fswap, m_chunk_samples, async) {
-    }
-
-    RawPsrfitsPrefetch(const RawPsrfitsPrefetch&)            = delete;
-    RawPsrfitsPrefetch& operator=(const RawPsrfitsPrefetch&) = delete;
-
-    ~RawPsrfitsPrefetch() { shutdown(); }
-
-    SizeType take(dmt::Stream compute_stream) {
-        if (!m_async) {
-            return read_sync(compute_stream);
-        }
-        ensure_thread();
-        if (!m_started) {
-            trigger(false);
-            m_started = true;
-        }
-        wait_ready();
-        rethrow();
-        SizeType nread = 0;
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            nread   = m_nread;
-            m_ready = false;
-        }
-        if (nread > 0) {
-            m_decoder.wait_decode_on_stream(compute_stream);
-        }
-        return nread;
-    }
-
-    void prefetch_next(dmt::Stream compute_stream) {
-        if (!m_async) {
-            return;
-        }
-        ensure_thread();
-        m_decoder.record_rfi_done(compute_stream);
-        trigger(true);
-    }
-
-    [[nodiscard]] double read_seconds() const {
-        std::lock_guard<std::mutex> lock(m_mu);
-        return m_read_s;
-    }
-
-    [[nodiscard]] SizeType device_bytes() const noexcept {
-        return m_decoder.device_bytes();
-    }
-
-    [[nodiscard]] SizeType host_pinned_bytes() const noexcept {
-        return m_decoder.host_pinned_bytes();
-    }
-
-private:
-    void ensure_thread() {
-        if (!m_thread.joinable()) {
-            m_thread = std::thread([this] { run(); });
-        }
-    }
-
-    void shutdown() {
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            m_stop = true;
-            m_cv.notify_all();
-        }
-        if (m_thread.joinable()) {
-            m_thread.join();
-        }
-        // Called from the destructor, possibly while an exception unwinds:
-        // a device error here must not reach std::terminate.
-        try {
-            m_decoder.synchronize_decode_stream();
-        } catch (...) {
-        }
-    }
-
-    void trigger(bool wait_rfi) {
-        std::lock_guard<std::mutex> lock(m_mu);
-        m_ready     = false;
-        m_wait_rfi  = wait_rfi;
-        m_requested = true;
-        m_cv.notify_all();
-    }
-
-    void wait_ready() {
-        std::unique_lock<std::mutex> lock(m_mu);
-        m_cv.wait(lock, [&] { return m_ready || m_eptr; });
-    }
-
-    void rethrow() {
-        std::exception_ptr eptr;
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            eptr = m_eptr;
-        }
-        if (eptr) {
-            std::rethrow_exception(eptr);
-        }
-    }
-
-    SizeType
-    decode_block(std::span<psrio::formats::psrfits::RawCalibration> cals,
-                 dmt::Stream stream,
-                 double& read_s) {
-        SizeType total   = 0;
-        int slot         = 0;
-        const int nslots = static_cast<int>(cals.size());
-        while (total < m_block) {
-            const SizeType want = std::min(m_chunk_samples, m_block - total);
-            m_decoder.wait_slot(slot);
-            const auto t0      = Clock::now();
-            const auto slot_i  = static_cast<std::size_t>(slot);
-            const SizeType got = detail::read_psrfits_raw(
-                *m_source, want, m_decoder.pinned_host(slot), cals[slot_i]);
-            read_s += seconds_since(t0);
-            if (got == 0) {
-                break;
-            }
-            m_decoder.decode_chunk(slot, got, cals[slot_i], m_dest, total,
-                                   stream);
-            total += got;
-            slot = (slot + 1) % nslots;
-            if (got < want) {
-                break;
-            }
-        }
-        return total;
-    }
-
-    SizeType read_sync(dmt::Stream compute_stream) {
-        double read_s = 0.0;
-        const SizeType total =
-            decode_block(std::span(&m_sync_cal, 1), compute_stream, read_s);
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            m_read_s += read_s;
-        }
-        return total;
-    }
-
-    void run() {
-        // Keep PSRFITS disk reads on 1 OpenMP thread (docs/decisions.md,
-        // "RFI and calibration").
-        omp_set_num_threads(1);
-        try {
-            m_decoder.bind_device();
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(m_mu);
-            m_eptr = std::current_exception();
-            m_cv.notify_all();
-            return;
-        }
-        psrio::formats::psrfits::RawCalibration cals[2];
-        while (true) {
-            bool wait_rfi = false;
-            {
-                std::unique_lock<std::mutex> lock(m_mu);
-                m_cv.wait(lock, [&] { return m_stop || m_requested; });
-                if (m_stop) {
-                    return;
-                }
-                wait_rfi    = m_wait_rfi;
-                m_requested = false;
-            }
-            SizeType total = 0;
-            double read_s  = 0.0;
-            std::exception_ptr eptr;
-            try {
-                if (wait_rfi) {
-                    m_decoder.wait_rfi_on_decode_stream();
-                }
-                total = decode_block(std::span(cals), {}, read_s);
-                if (total > 0) {
-                    m_decoder.record_decode_done();
-                }
-            } catch (...) {
-                eptr = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lock(m_mu);
-                if (eptr) {
-                    m_eptr = eptr;
-                    m_cv.notify_all();
-                    return;
-                }
-                m_nread = total;
-                m_read_s += read_s;
-                m_ready = true;
-                m_cv.notify_all();
-            }
-        }
-    }
-
-    psrio::BlockSource* m_source = nullptr;
-    SizeType m_block             = 0;
-    SizeType m_chunk_samples     = 0;
-    dmt::DeviceSpan<float> m_dest;
-    bool m_async   = false;
-    bool m_started = false;
-    device::DevicePsrfitsDecoder m_decoder;
-    psrio::formats::psrfits::RawCalibration m_sync_cal;
-    SizeType m_nread = 0;
-    bool m_ready     = false;
-    bool m_requested = false;
-    bool m_wait_rfi  = false;
-    bool m_stop      = false;
-    double m_read_s  = 0.0;
-    std::exception_ptr m_eptr;
-    mutable std::mutex m_mu;
-    std::condition_variable m_cv;
-    std::thread m_thread;
-};
-#endif
-
 } // namespace
 
-FrequencyAxis data_frequency_axis(const psrio::BlockSource& ds) {
-    FrequencyAxis axis{.f0 = ds.fch1(), .df = ds.foff()};
-    const auto nchans = static_cast<SizeType>(ds.nchans());
-    if (ds.fswap_enabled() && nchans > 0) {
+FrequencyAxis data_frequency_axis(const psrio::BlockSource& data_source) {
+    FrequencyAxis axis{.f0 = data_source.fch1(), .df = data_source.foff()};
+    const auto nchans = static_cast<SizeType>(data_source.nchans());
+    if (data_source.fswap_enabled() && nchans > 0) {
         axis.f0 += static_cast<double>(nchans - 1) * axis.df;
         axis.df = -axis.df;
     }
     return axis;
 }
 
-prepare::rfi::BlockLayout rfi_block_layout(const psrio::BlockSource& ds,
-                                           SizeType capacity) {
+prepare::rfi::BlockLayout
+rfi_block_layout(const psrio::BlockSource& data_source, SizeType capacity) {
     prepare::rfi::BlockLayout layout;
-    layout.nchans     = static_cast<SizeType>(ds.nchans());
+    layout.nchans     = static_cast<SizeType>(data_source.nchans());
     layout.max_nsamps = capacity;
-    layout.dtype      = to_data_type(ds.sample_type());
-    layout.tsamp      = ds.tsamp();
-    const auto axis   = data_frequency_axis(ds);
+    layout.dtype      = to_data_type(data_source.sample_type());
+    layout.tsamp      = data_source.tsamp();
+    const auto axis   = data_frequency_axis(data_source);
     layout.f0         = axis.f0;
     layout.df         = axis.df;
     return layout;
@@ -416,8 +116,9 @@ prepare::rfi::BlockLayout rfi_block_layout(const psrio::BlockSource& ds,
 
 double resolve_coherent_dm(const config::DedispConfig& cfg,
                            const psrio::BlockSource& data_source) {
-    if (cfg.coherent_dm)
+    if (cfg.coherent_dm) {
         return *cfg.coherent_dm;
+    }
     return data_source.refdm().value_or(0.0);
 }
 
@@ -440,8 +141,9 @@ SizeType search_call_capacity(const config::SearchConfig& cfg, SizeType rows) {
 SizeType resolve_search_capacity(config::PipelineConfig& cfg,
                                  const psrio::BlockSource& data_source) {
     if (cfg.search.subband_levels == 0 ||
-        cfg.search.overflow_policy != dmt::OverflowPolicy::kKeepBrightest)
+        cfg.search.overflow_policy != dmt::OverflowPolicy::kKeepBrightest) {
         return cfg.search.max_candidates;
+    }
     const auto plan =
         make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, data_source));
     cfg.search.max_candidates =
@@ -488,8 +190,9 @@ config::PipelineConfig validated(config::PipelineConfig cfg,
     cfg.validate();
     require_searchable(source);
     (void)resolve_search_capacity(cfg, source);
-    if (cfg.memory_limit_mib)
+    if (cfg.memory_limit_mib) {
         (void)check_memory(cfg, source, false);
+    }
     return cfg;
 }
 
@@ -499,11 +202,12 @@ dmt::algorithms::FDMTBoxcar make_search(const config::PipelineConfig& cfg,
                                         std::span<const uint8_t> kill_mask) {
     auto plan        = make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, source));
     const auto delay = engine::plan_lag(plan);
-    if (cfg.nsamps_gulp <= delay + cfg.search.boxcar_max)
+    if (cfg.nsamps_gulp <= delay + cfg.search.boxcar_max) {
         throw std::invalid_argument(fmt::format(
             "nsamps_gulp must exceed the dedispersion max_delay ({}) plus "
             "boxcar_max ({})",
             delay, cfg.search.boxcar_max));
+    }
     // The selected pool less frost's own buffers in it; dmt takes its
     // fastest path inside that.
     const SizeType budget = engine_memory_budget(cfg, source);
@@ -716,8 +420,9 @@ private:
         // Carried peaks belong to the gulp containing the peak, including
         // when the engine closes them during a later call or EOF flush.
         std::map<SizeType, std::vector<search::Giant>> gulps;
-        for (const auto& giant : candidates)
+        for (const auto& giant : candidates) {
             gulps[(giant.samp_idx / m_block) * m_block].push_back(giant);
+        }
         for (const auto& [origin, rows] : gulps) {
             const auto offset = static_cast<std::time_t>(
                 std::floor(static_cast<double>(origin) * m_dt));
@@ -725,8 +430,9 @@ private:
                 std::filesystem::path(m_cfg.output.output_dir) /
                 output::cand_filename(m_source.utc_start() + offset,
                                       resolve_beam(m_cfg.output, m_source));
-            if (!m_file_ledger)
+            if (!m_file_ledger) {
                 m_file_ledger.emplace();
+            }
             const bool seen = m_file_ledger->seen_before(path);
             output::CandWriter writer(
                 path, m_dt,
@@ -786,19 +492,22 @@ private:
         m_profile.write_s += seconds_since(t);
         m_profile.candidates += all.size();
         for (const auto& giant : all) {
-            if (search::giant_boxcar_width(giant) >= kWideBoxcarSamples)
+            if (search::giant_boxcar_width(giant) >= kWideBoxcarSamples) {
                 ++m_profile.wide_boxcars;
+            }
         }
     }
 
     // Planes that lost detections to the capacity, so a starved sub-band
     // plane shows in -v output.
     void log_plane_drops() const {
-        if (m_profile.planes.size() < 2)
+        if (m_profile.planes.size() < 2) {
             return;
+        }
         for (const auto& p : m_profile.planes) {
-            if (p.dropped_global == 0 && p.dropped_per_dm == 0)
+            if (p.dropped_global == 0 && p.dropped_per_dm == 0) {
                 continue;
+            }
             spdlog::info("Plane {}.{}{} ({:.2f}-{:.2f} MHz): {} of {} "
                          "detections dropped ({} per DM, {} globally)",
                          p.subband_level, p.subband_idx,
@@ -809,8 +518,9 @@ private:
     }
 
     void flush() {
-        if (m_flushed)
+        if (m_flushed) {
             return;
+        }
         const auto t = Clock::now();
         // drain() also searches the samples still behind the skewed-window
         // search latency; flush() would leave them unsearched. It is a host
@@ -903,8 +613,9 @@ private:
                 {gulp.data, m_block * m_stride}, nread);
             report = m_rfi.report();
             mask   = m_rfi.channel_mask();
-            if (codes)
+            if (codes) {
                 quantise_waterfall(waterfall, m_codes);
+            }
         }
         m_profile.rfi_reserved_bytes =
             std::max(m_profile.rfi_reserved_bytes, m_rfi.memory_usage());
@@ -958,11 +669,12 @@ private:
         } else
 #endif
         {
-            if (codes)
+            if (codes) {
                 result = m_engine.execute(std::span<const uint8_t>(m_codes),
                                           kill_mask);
-            else
+            } else {
                 result = m_engine.execute(waterfall, kill_mask);
+            }
         }
         m_profile.dedisp_s += seconds_since(t);
         const SizeType previous = m_profile.samples_read - nread;
@@ -971,8 +683,9 @@ private:
                 ? m_profile.samples_read - std::max(previous, m_max_delay)
                 : 0;
         publish(result, nread);
-        if (m_eof)
+        if (m_eof) {
             flush();
+        }
         return nread;
     }
 

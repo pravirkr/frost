@@ -144,11 +144,17 @@ BenchmarkReport run_benchmark(config::PipelineConfig cfg) {
     std::filesystem::create_directories(scratch);
     struct ScratchCleanup {
         std::filesystem::path path;
+        explicit ScratchCleanup(std::filesystem::path p) : path(std::move(p)) {}
+        ScratchCleanup(const ScratchCleanup&)            = delete;
+        ScratchCleanup& operator=(const ScratchCleanup&) = delete;
+        ScratchCleanup(ScratchCleanup&&)                 = delete;
+        ScratchCleanup& operator=(ScratchCleanup&&)      = delete;
         ~ScratchCleanup() {
             std::error_code ec;
             std::filesystem::remove_all(path, ec);
         }
-    } cleanup{scratch};
+    };
+    const ScratchCleanup cleanup(scratch);
     cfg.output.output_dir     = scratch.string();
     cfg.output.per_gulp_files = false;
 

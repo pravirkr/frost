@@ -147,10 +147,10 @@ bool on_same_curve(const Giant& a,
         subband_time_shift_samples(wide.dm, wide.f_low, narrow.f_low, tsamp);
     const double shift_narrow =
         subband_time_shift_samples(narrow.dm, wide.f_low, narrow.f_low, tsamp);
-    const double narrow_time = static_cast<double>(narrow.samp_idx);
+    const auto narrow_time   = static_cast<double>(narrow.samp_idx);
     const double lo          = narrow_time + std::min(shift_wide, shift_narrow);
     const double hi          = narrow_time + std::max(shift_wide, shift_narrow);
-    const double wide_time   = static_cast<double>(wide.samp_idx);
+    const auto wide_time     = static_cast<double>(wide.samp_idx);
     const double delta       = wide_time < lo
                                    ? lo - wide_time
                                    : (wide_time > hi ? wide_time - hi : 0.0);
@@ -177,8 +177,8 @@ double subband_time_shift_samples(double dm,
         !is_positive_finite(f_narrow)) {
         return 0.0;
     }
-    const double wide   = static_cast<double>(f_wide);
-    const double narrow = static_cast<double>(f_narrow);
+    const auto wide     = static_cast<double>(f_wide);
+    const auto narrow   = static_cast<double>(f_narrow);
     const double inv_f2 = (1.0 / (wide * wide)) - (1.0 / (narrow * narrow));
     return (dm * static_cast<double>(dmt::kDispConst) * inv_f2) /
            static_cast<double>(tsamp);
@@ -189,8 +189,8 @@ double subband_dm_step(float f_low, float f_high, float tsamp) noexcept {
         !is_finite(f_high) || !(f_high > f_low)) {
         return 0.0;
     }
-    const double lo    = static_cast<double>(f_low);
-    const double hi    = static_cast<double>(f_high);
+    const auto lo      = static_cast<double>(f_low);
+    const auto hi      = static_cast<double>(f_high);
     const double denom = (1.0 / (lo * lo)) - (1.0 / (hi * hi));
     if (!is_positive_finite(denom)) {
         return 0.0;

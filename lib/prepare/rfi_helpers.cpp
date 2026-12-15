@@ -32,7 +32,7 @@ float mad_scale(std::span<const float> data, std::vector<float>& scratch) {
     for (SizeType i = 0; i < n; ++i) {
         scratch[i] = std::abs(data[i]);
     }
-    auto mid = scratch.begin() + static_cast<IndexType>(n / 2);
+    auto const mid = scratch.begin() + static_cast<IndexType>(n / 2);
     std::nth_element(scratch.begin(), mid, scratch.end());
     float med = *mid;
     if (n % 2 == 0) {
@@ -408,8 +408,9 @@ std::vector<uint8_t> iqrm_mask(std::span<const float> x,
                 }
             }
         }
-        if (lag >= n - 1)
+        if (lag >= n - 1) {
             break;
+        }
     }
     for (auto& v : cast) {
         std::ranges::sort(v);

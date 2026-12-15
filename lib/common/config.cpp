@@ -29,26 +29,32 @@ namespace {
 // lose their representation under finite-only compiler assumptions.
 void validate_toml_literals(const toml::node& node, std::string_view text) {
     if (const auto* table = node.as_table()) {
-        for (const auto& [key, value] : *table)
+        for (const auto& [key, value] : *table) {
             validate_toml_literals(value, text);
+        }
     } else if (const auto* array = node.as_array()) {
-        for (const auto& value : *array)
+        for (const auto& value : *array) {
             validate_toml_literals(value, text);
+        }
     } else if (node.is_floating_point()) {
         const auto position = node.source().begin;
         std::size_t offset  = 0;
-        for (std::size_t line = 1; line < position.line; ++line)
+        for (std::size_t line = 1; line < position.line; ++line) {
             offset = text.find('\n', offset) + 1;
+        }
         // TOML source columns count Unicode code points, not UTF-8 bytes.
         for (std::size_t column = 1; column < position.column; ++column) {
             ++offset;
             while (offset < text.size() &&
-                   (static_cast<unsigned char>(text[offset]) & 0xC0U) == 0x80U)
+                   (static_cast<unsigned char>(text[offset]) & 0xC0U) ==
+                       0x80U) {
                 ++offset;
+            }
         }
         auto token = text.substr(offset);
-        if (token.starts_with('+') || token.starts_with('-'))
+        if (token.starts_with('+') || token.starts_with('-')) {
             token.remove_prefix(1);
+        }
         if (token.starts_with("nan") || token.starts_with("inf")) {
             throw std::invalid_argument(
                 fmt::format("Non-finite TOML value at line {}, column {}",
@@ -569,9 +575,10 @@ PipelineConfig parse_config(const toml::table& tbl) {
 } // namespace
 PipelineConfig PipelineConfig::from_toml(const std::string& path) {
     std::ifstream input(path);
-    if (!input)
+    if (!input) {
         throw std::runtime_error(
             fmt::format("Cannot open config file '{}'", path));
+    }
     const std::string text(std::istreambuf_iterator<char>{input}, {});
     const auto table = toml::parse(text, path);
     validate_toml_literals(table, text);
@@ -585,9 +592,10 @@ PipelineConfig PipelineConfig::from_toml_string(std::string_view text) {
 
 std::string PipelineConfig::to_toml_string() const {
     const auto integer = [](SizeType n) {
-        if (n > static_cast<SizeType>(std::numeric_limits<int64_t>::max()))
+        if (n > static_cast<SizeType>(std::numeric_limits<int64_t>::max())) {
             throw std::invalid_argument(
                 "Config size exceeds TOML signed integer range");
+        }
         return static_cast<int64_t>(n);
     };
     toml::table root_table;
@@ -599,8 +607,9 @@ std::string PipelineConfig::to_toml_string() const {
     root_table.insert("profile", profile);
     toml::table input_table;
     toml::array files;
-    for (const auto& file : input.files)
+    for (const auto& file : input.files) {
         files.push_back(file);
+    }
     input_table.insert("files", std::move(files));
     input_table.insert("dada_key", input.dada_key);
     input_table.insert("fswap", input.fswap);
@@ -697,11 +706,13 @@ std::string PipelineConfig::to_toml_string() const {
     rfi_kadane_spectrum_table.insert("whole_band_fraction",
                                      rfi.kadane_spectrum.whole_band_fraction);
     toml::array channels, frequencies;
-    for (const auto& range : rfi.zap_chans)
+    for (const auto& range : rfi.zap_chans) {
         channels.push_back(
             toml::array{integer(range.start), integer(range.end)});
-    for (const auto& range : rfi.zap_freqs)
+    }
+    for (const auto& range : rfi.zap_freqs) {
         frequencies.push_back(toml::array{range.lo, range.hi});
+    }
     rfi_table.insert("zap_chans", std::move(channels));
     rfi_table.insert("zap_freqs", std::move(frequencies));
     rfi_table.insert("narrow", std::move(rfi_narrow_table));
@@ -719,12 +730,14 @@ std::string PipelineConfig::to_toml_string() const {
     // Unset optional baseband settings are left out: an absent key reads
     // back as unset.
     toml::table baseband_table;
-    if (baseband.sideband != Sideband::kUnset)
+    if (baseband.sideband != Sideband::kUnset) {
         baseband_table.insert("sideband", to_string(baseband.sideband));
-    if (baseband.freq_range)
+    }
+    if (baseband.freq_range) {
         baseband_table.insert(
             "freq_range",
             toml::array{baseband.freq_range->lo, baseband.freq_range->hi});
+    }
     baseband_table.insert("tsamp", baseband.tsamp);
     root_table.insert("baseband", std::move(baseband_table));
     std::ostringstream out;
@@ -741,8 +754,9 @@ std::vector<std::string> intensity_settings_in_use(const PipelineConfig& cfg) {
     const PipelineConfig def;
     std::vector<std::string> used;
     const auto check = [&](bool differs, const char* name) {
-        if (differs)
+        if (differs) {
             used.emplace_back(name);
+        }
     };
     check(!cfg.input.dada_key.empty(), "dada_key");
     check(cfg.input.fswap != def.input.fswap, "fswap");
@@ -839,8 +853,9 @@ void validate_shared(const PipelineConfig& cfg) {
         }
     }
     if (cfg.memory_limit_mib >
-        std::numeric_limits<SizeType>::max() / (SizeType{1} << 20U))
+        std::numeric_limits<SizeType>::max() / (SizeType{1} << 20U)) {
         throw std::invalid_argument("memory_limit_mib overflows byte count");
+    }
     positive(dedisp.dm_pulse_width, "dm_pulse_width");
     if (dedisp.nthreads < 1) {
         throw std::invalid_argument("nthreads must be >= 1");
@@ -910,10 +925,12 @@ void validate_shared(const PipelineConfig& cfg) {
 } // namespace
 
 Sideband sideband_from_string(std::string_view s) {
-    if (s == "upper")
+    if (s == "upper") {
         return Sideband::kUpper;
-    if (s == "lower")
+    }
+    if (s == "lower") {
         return Sideband::kLower;
+    }
     throw std::invalid_argument(
         fmt::format("sideband must be 'upper' or 'lower', not '{}'", s));
 }
@@ -931,20 +948,25 @@ std::string to_string(Sideband sideband) {
 }
 
 dmt::PeakFindingMode peak_mode_from_string(std::string_view s) {
-    if (s == "per_width")
+    if (s == "per_width") {
         return dmt::PeakFindingMode::kContiguousPeakPerWidth;
-    if (s == "across_widths")
+    }
+    if (s == "across_widths") {
         return dmt::PeakFindingMode::kContiguousPeakAcrossWidths;
-    if (s == "all")
+    }
+    if (s == "all") {
         return dmt::PeakFindingMode::kAllAboveThreshold;
+    }
     throw std::invalid_argument(fmt::format("Unknown peak_mode: {}", s));
 }
 
 dmt::OverflowPolicy overflow_policy_from_string(std::string_view s) {
-    if (s == "drop_new")
+    if (s == "drop_new") {
         return dmt::OverflowPolicy::kDropNew;
-    if (s == "keep_brightest")
+    }
+    if (s == "keep_brightest") {
         return dmt::OverflowPolicy::kKeepBrightest;
+    }
     throw std::invalid_argument(fmt::format("Unknown overflow_policy: {}", s));
 }
 

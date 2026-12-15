@@ -78,6 +78,8 @@ public:
     ~ThreadScope() { omp_set_num_threads(m_saved); }
     ThreadScope(const ThreadScope&)            = delete;
     ThreadScope& operator=(const ThreadScope&) = delete;
+    ThreadScope(ThreadScope&&)                 = delete;
+    ThreadScope& operator=(ThreadScope&&)      = delete;
 
 private:
     int m_saved;
@@ -98,9 +100,10 @@ inline SizeType searched_rows(const dmt::plans::FDMTPlan& plan) {
     const SizeType depth = plan.get_subband_depth();
     SizeType rows        = 0;
     for (SizeType l = root - depth; l <= root; ++l) {
-        for (const auto& grid : pc.grids[l])
+        for (const auto& grid : pc.grids[l]) {
             rows +=
                 grid.search_rows.empty() ? grid.ndt : grid.search_rows.size();
+        }
     }
     return rows;
 }
@@ -111,11 +114,13 @@ inline std::span<const uint8_t> fdmt_kill_mask(std::span<const uint8_t> mask,
                                                std::span<const uint8_t> same,
                                                bool descending,
                                                std::vector<uint8_t>& out) {
-    if (std::ranges::equal(mask, same))
+    if (std::ranges::equal(mask, same)) {
         return {};
+    }
     out.assign(mask.begin(), mask.end());
-    if (descending)
+    if (descending) {
         std::ranges::reverse(out);
+    }
     return out;
 }
 

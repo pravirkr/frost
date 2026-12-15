@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <frost/common/policies.hpp>
@@ -40,7 +41,7 @@ inline constexpr float kMean = 128.0F;
 inline constexpr float kPerSigma = 8.0F;
 
 /** rms of the codes of unit-variance input: `sqrt(kPerSigma^2 + 1/12)`. */
-FROST_WATERFALL_CODES_HD inline constexpr float
+FROST_WATERFALL_CODES_HD constexpr float
 noise_sigma(float per_sigma = kPerSigma) {
     // Newton's method on per_sigma^2 + 1/12 from per_sigma (converges to float
     // precision in three steps).
@@ -242,8 +243,8 @@ struct Span {
     int32_t hi = -1;
 
     bool contains(SizeType c) const {
-        return lo >= 0 && static_cast<int32_t>(c) >= lo &&
-               static_cast<int32_t>(c) <= hi;
+        return lo >= 0 && std::cmp_greater_equal(c, lo) &&
+               std::cmp_less_equal(c, hi);
     }
 };
 

@@ -23,28 +23,34 @@ public:
                                              static_cast<long>(::getpid()),
                                              next.fetch_add(1));
             std::error_code ec;
-            if (std::filesystem::create_directory(m_directory, ec))
+            if (std::filesystem::create_directory(m_directory, ec)) {
                 break;
-            if (ec)
+            }
+            if (ec) {
                 throw std::runtime_error("Cannot create output ledger: " +
                                          ec.message());
+            }
         }
     }
     FileLedger(const FileLedger&)            = delete;
     FileLedger& operator=(const FileLedger&) = delete;
+    FileLedger(FileLedger&&)                 = delete;
+    FileLedger& operator=(FileLedger&&)      = delete;
     ~FileLedger() {
         std::error_code ec;
         std::filesystem::remove_all(m_directory, ec);
     }
     bool seen_before(const std::filesystem::path& output) {
         const auto marker = m_directory / output.filename();
-        if (std::filesystem::exists(marker))
+        if (std::filesystem::exists(marker)) {
             return true;
+        }
         std::ofstream file(marker);
         file.close();
-        if (!file)
+        if (!file) {
             throw std::runtime_error("Cannot record candidate output file: " +
                                      output.string());
+        }
         return false;
     }
     const std::filesystem::path& directory() const { return m_directory; }

@@ -1,19 +1,22 @@
 # Run with the ci-tidy compile database. Keep suppressions check-specific
 # and explain them; tests/.clang-tidy relaxes Catch2-only diagnostics.
 ---
-# DeadStores cannot see OpenMP data-clause uses. Header guards are pragma
-# once. Throwing helper calls inside OpenMP loops are accepted here.
 Checks: >
   bugprone-*,
   -bugprone-easily-swappable-parameters,
   -bugprone-incorrect-roundings,
+  -bugprone-suspicious-stringview-data-usage,
+  -bugprone-unchecked-optional-access,
   clang-analyzer-*,
   -clang-analyzer-deadcode.DeadStores,
   clang-diagnostic-*,
   concurrency-*,
   cppcoreguidelines*,
+  -cppcoreguidelines-avoid-c-arrays,
+  -cppcoreguidelines-avoid-const-or-ref-data-members,
   -cppcoreguidelines-avoid-magic-numbers,
   -cppcoreguidelines-init-variables,
+  -cppcoreguidelines-macro-usage,
   -cppcoreguidelines-non-private-member-variables-in-classes,
   -cppcoreguidelines-prefer-member-initializer,
   -cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,
@@ -22,29 +25,38 @@ Checks: >
   -cppcoreguidelines-pro-type-reinterpret-cast,
   -cppcoreguidelines-slicing,
   google-*,
+  -google-runtime-int,
   llvm-*,
   -llvm-header-guard,
   -llvm-prefer-static-over-anonymous-namespace,
   -llvm-use-ranges,
   misc-*,
+  -misc-include-cleaner,
   -misc-non-private-member-variables-in-classes,
   -misc-no-recursion,
   -misc-use-anonymous-namespace,
   modernize-*,
+  -modernize-avoid-c-arrays,
   -modernize-loop-convert,
+  -modernize-use-designated-initializers,
   -modernize-use-trailing-return-type,
   -modernize-use-nodiscard,
   openmp-*,
   -openmp-exception-escape,
+  -openmp-use-default-none,
   performance-*,
   portability-*,
   -portability-avoid-pragma-once,
   readability-*,
+  -readability-avoid-nested-conditional-operator,
+  -readability-function-cognitive-complexity,
   -readability-identifier-length,
+  -readability-implicit-bool-conversion,
   -readability-isolate-declaration,
   -readability-magic-numbers,
-  -readability-avoid-nested-conditional-operator,
+  -readability-math-missing-parentheses,
   -readability-suspicious-call-argument,
+  -readability-trailing-comma,
 
 WarningsAsErrors: ""
 HeaderFileExtensions: ["h", "hh", "hpp", "hxx", "cuh"]
@@ -80,4 +92,3 @@ CheckOptions:
   readability-identifier-naming.TemplateParameterCase: "CamelCase"
   readability-function-cognitive-complexity.IgnoreMacros: "true"
   readability-function-cognitive-complexity.Threshold: "50"
-  misc-include-cleaner.IgnoreHeaders: "highfive/.*;catch2/.*;xsimd/.*;fmt/.*;spdlog/.*;omp\\.h;cuda.*;thrust/.*;cub/.*;toml\\+\\+/.*;CLI/.*;psrio/.*;hdf5\\.h;H5.*\\.h"

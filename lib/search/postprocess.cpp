@@ -47,9 +47,10 @@ double float_dm(float dm) {
     std::array<char, 32> text{};
     const auto [end, ec] =
         std::to_chars(text.data(), text.data() + text.size(), dm);
-    double value = static_cast<double>(dm);
-    if (ec == std::errc{})
+    auto value = static_cast<double>(dm);
+    if (ec == std::errc{}) {
         std::from_chars(text.data(), end, value);
+    }
     return value;
 }
 // Default ceiling for carried-over pending candidates when
@@ -65,7 +66,7 @@ constexpr SizeType kDefaultPendingCap = 1'048'576;
 constexpr SizeType kMinActiveDenominator = 4;
 
 SizeType pending_limit(const config::SearchConfig& cfg) {
-    return (cfg.max_pending_candidates != 0u)
+    return (cfg.max_pending_candidates != 0U)
                ? cfg.max_pending_candidates
                : std::min<SizeType>(cfg.max_candidates, kDefaultPendingCap);
 }
@@ -88,16 +89,16 @@ class CandidatePostprocessPlan::Impl {
 public:
     Impl(const config::SearchConfig& cfg, CandidatePostprocessLayout layout)
         : m_cfg(cfg),
-          m_layout(layout),
+          m_layout(std::move(layout)),
           m_cluster(cfg.cluster_mode),
           m_dedup(cfg.subband_dedup) {
-        if (layout.nchans < 2 || !is_positive_finite(layout.tsamp) ||
-            !is_finite(layout.frequency_step) || layout.frequency_step == 0 ||
-            cfg.boxcar_max == 0) {
+        if (m_layout.nchans < 2 || !is_positive_finite(m_layout.tsamp) ||
+            !is_finite(m_layout.frequency_step) ||
+            m_layout.frequency_step == 0 || cfg.boxcar_max == 0) {
             throw std::invalid_argument(
                 "Invalid candidate post-processing layout");
         }
-        if (holds_for_dedup() && !is_positive_finite(layout.f_bottom_mhz)) {
+        if (holds_for_dedup() && !is_positive_finite(m_layout.f_bottom_mhz)) {
             throw std::invalid_argument(
                 "Sub-band post-processing needs the band's bottom edge");
         }
@@ -107,8 +108,9 @@ public:
         m_ready.reserve(total);
         m_pending.reserve(pending_limit(cfg));
         m_next_pending.reserve(pending_limit(cfg));
-        if (holds_for_dedup())
+        if (holds_for_dedup()) {
             m_held.reserve(pending_limit(cfg));
+        }
     }
     CandidatePostprocessResult execute(dmt::CandidateResultView result,
                                        SizeType samples_read,
@@ -281,12 +283,12 @@ public:
             const auto start = Clock::now();
             std::vector<PlaneOutput> outputs(slices.size());
             std::exception_ptr first_error;
+            const auto nslices = static_cast<std::ptrdiff_t>(slices.size());
 #pragma omp parallel
             {
                 std::vector<Giant> work;
 #pragma omp for schedule(dynamic, 1)
-                for (std::ptrdiff_t idx = 0;
-                     idx < static_cast<std::ptrdiff_t>(slices.size()); ++idx) {
+                for (std::ptrdiff_t idx = 0; idx < nslices; ++idx) {
                     const auto& s = slices[static_cast<std::size_t>(idx)];
                     auto& out     = outputs[static_cast<std::size_t>(idx)];
                     try {
@@ -348,7 +350,7 @@ private:
         const auto tsamp = static_cast<float>(m_layout.tsamp);
         const double smear =
             m_cfg.cand_sep_dm_smear > 0.0 ? m_cfg.cand_sep_dm_smear : 1.0;
-        const double widest = static_cast<double>(m_cfg.boxcar_max);
+        const auto widest   = static_cast<double>(m_cfg.boxcar_max);
         const double dm_max = static_cast<double>(g.dm) +
                               (smear * std::max(2.0, widest) *
                                subband_dm_step(g.f_low, g.f_high, tsamp));
@@ -378,13 +380,15 @@ private:
         // Later rows peak at or after the frontier; rows of groups pass 1
         // still holds can be reported earlier, at their members' peaks.
         auto bound = static_cast<double>(candidate_frontier);
-        for (const auto& g : m_pending)
+        for (const auto& g : m_pending) {
             bound = std::min(bound, static_cast<double>(g.samp_idx));
+        }
         const auto labels = m_dedup.groups(m_ready, tol, tsamp);
         std::vector<uint8_t> open(m_ready.size(), 0);
         for (SizeType i = 0; i < m_ready.size(); ++i) {
-            if (dedup_horizon(m_ready[i]) >= bound)
+            if (dedup_horizon(m_ready[i]) >= bound) {
                 open[labels[i]] = 1;
+            }
         }
         // Compact released rows to the front of m_ready, in order.
         std::vector<SizeType> released_labels;
@@ -420,8 +424,9 @@ private:
         std::vector<SizeType> merged_index(work.size());
         SizeType rank = 0;
         for (SizeType i = 0; i < labels.size(); ++i) {
-            if (labels[i] == i)
+            if (labels[i] == i) {
                 merged_index[i] = rank++;
+            }
         }
         std::vector<SizeType> groups(merged.size());
         std::iota(groups.begin(), groups.end(), SizeType{0});
@@ -446,8 +451,9 @@ private:
             }
         }
         for (SizeType i = 0; i < work.size(); ++i) {
-            if (recent[groups[merged_index[labels[i]]]] == 0)
+            if (recent[groups[merged_index[labels[i]]]] == 0) {
                 continue;
+            }
             if (pending_out.size() == limit) {
                 throw std::runtime_error(kPendingOverflow);
             }
@@ -455,10 +461,12 @@ private:
         }
         rank = 0;
         for (SizeType group = 0; group < groups.size(); ++group) {
-            if (groups[group] != group)
+            if (groups[group] != group) {
                 continue;
-            if (recent[group] == 0)
+            }
+            if (recent[group] == 0) {
                 ready_out.push_back(reduced[rank]);
+            }
             ++rank;
         }
     }
@@ -484,7 +492,7 @@ private:
 };
 CandidatePostprocessPlan::CandidatePostprocessPlan(
     const config::SearchConfig& cfg, CandidatePostprocessLayout layout)
-    : m_impl(std::make_unique<Impl>(cfg, layout)) {}
+    : m_impl(std::make_unique<Impl>(cfg, std::move(layout))) {}
 CandidatePostprocessPlan::~CandidatePostprocessPlan() = default;
 CandidatePostprocessPlan::CandidatePostprocessPlan(
     CandidatePostprocessPlan&&) noexcept = default;
@@ -538,9 +546,10 @@ void RateLimiter::reset() {
     m_total_seconds = 0.0;
 }
 
-std::vector<Giant>
-MergeCandidatesPlan::execute(std::span<const Giant> candidates,
-                             std::span<const SizeType> labels) const {
+std::vector<Giant> MergeCandidatesPlan::
+    execute( // NOLINT(readability-convert-member-functions-to-static)
+        std::span<const Giant> candidates,
+        std::span<const SizeType> labels) const {
     if (candidates.size() != labels.size()) {
         throw std::invalid_argument("candidates/labels size mismatch");
     }
@@ -549,7 +558,7 @@ MergeCandidatesPlan::execute(std::span<const Giant> candidates,
     std::map<SizeType, Giant> best;
     for (SizeType i = 0; i < candidates.size(); ++i) {
         const SizeType label = labels[i];
-        auto it              = best.find(label);
+        auto const it        = best.find(label);
         if (it == best.end()) {
             best.emplace(label, candidates[i]);
             continue;

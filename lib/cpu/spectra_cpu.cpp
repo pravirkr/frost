@@ -112,7 +112,7 @@ void measure_bandpass(std::span<const float> h_in,
         remedian_over_time(sample_spectra, spectrum_count, nchans);
     std::ranges::copy(bandpass, h_bandpass.begin());
 
-    auto abs_diff =
+    auto const abs_diff =
         std::make_unique_for_overwrite<float[]>(spectrum_count * nchans);
 #pragma omp parallel for schedule(static)
     for (SizeType i = 0; i < spectrum_count; ++i) {
@@ -145,8 +145,9 @@ void measure_bandpass(std::span<const uint8_t> h_in,
             "Packed bandpass geometry overflows its bit count");
     }
     const auto bytes_needed = (count * width + 7) / 8;
-    if (h_in.size() < bytes_needed)
+    if (h_in.size() < bytes_needed) {
         throw std::invalid_argument("Packed bandpass input is too short");
+    }
     const psrio::DataExtractor extractor(
         std::span<const std::byte>(
             reinterpret_cast<const std::byte*>(h_in.data()), h_in.size()),

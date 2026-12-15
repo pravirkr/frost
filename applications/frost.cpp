@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -39,7 +40,7 @@ double gib(frost::SizeType bytes) {
 void record_failed_provenance(frost::output::RunProvenancePlan& p,
                               std::string_view message) {
     try {
-        p.execute("failed", {}, std::string(message));
+        p.execute("failed", {}, message);
     } catch (const std::exception& metadata_error) {
         spdlog::warn("Failed to update run provenance: {}",
                      metadata_error.what());
@@ -83,8 +84,9 @@ std::string version_text() {
 void apply_kill_file(frost::config::PipelineConfig& cfg,
                      const std::string& kill_file,
                      frost::SizeType nchans) {
-    if (kill_file.empty())
+    if (kill_file.empty()) {
         return;
+    }
     const auto killed = frost::prepare::rfi::read_kill_file(kill_file, nchans);
     frost::SizeType count = 0;
     for (const auto& range : killed) {
@@ -115,17 +117,21 @@ int run_multibeam(frost::config::PipelineConfig cfg,
                   const std::vector<std::string>& command_line) {
     std::vector<psrio::BlockSource> sources;
     sources.reserve(inputs.size());
-    for (const auto& input : inputs)
+    for (const auto& input : inputs) {
         sources.push_back(frost::pipeline::open_input(input));
+    }
     std::vector<psrio::BlockSource*> ptrs;
-    for (auto& source : sources)
+    ptrs.reserve(sources.size());
+    for (auto& source : sources) {
         ptrs.push_back(&source);
+    }
     apply_kill_file(cfg, kill_file,
                     static_cast<frost::SizeType>(sources.front().nchans()));
     (void)frost::pipeline::resolve_search_capacity(cfg, sources.front());
     auto plan = frost::pipeline::plan_multibeam(cfg, ptrs, gulp_is_default);
-    for (std::size_t k = 0; k < plan.configs.size(); ++k)
+    for (std::size_t k = 0; k < plan.configs.size(); ++k) {
         plan.configs[k].input = inputs[k];
+    }
     spdlog::info("{} beams: memory {:.0f} MiB split into {:.0f} MiB per beam; "
                  "nsamps_gulp {}",
                  plan.configs.size(), mib(plan.pool_bytes),
@@ -158,10 +164,12 @@ int run_multibeam(frost::config::PipelineConfig cfg,
     try {
         frost::pipeline::MultiBeamPipeline pipeline(plan.configs, ptrs);
         frost::SizeType total_read = 0;
-        while (const auto nsamps_read = pipeline.execute())
+        while (const auto nsamps_read = pipeline.execute()) {
             total_read += nsamps_read;
-        if (total_read == 0)
+        }
+        if (total_read == 0) {
             throw std::runtime_error("input contained no complete samples");
+        }
         for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
             fmt::print("frost: beam {}: searched {} samples from {}\n", k + 1,
                        pipeline.beam(k).nsamps_processed(),
@@ -183,8 +191,9 @@ int run_multibeam(frost::config::PipelineConfig cfg,
                        rest.empty() ? 0.0 : rest.back());
         }
         for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
-            if (!provenance.empty())
+            if (!provenance.empty()) {
                 provenance[k].execute("complete", pipeline.beam(k).profile());
+            }
             if (cfg.profile) {
                 fmt::print("beam {}:\n{}", k + 1,
                            frost::pipeline::format_run_profile(
@@ -201,7 +210,7 @@ int run_multibeam(frost::config::PipelineConfig cfg,
 }
 
 // `frost baseband`: one coherent search of one baseband stream.
-int run_baseband(frost::config::PipelineConfig cfg,
+int run_baseband(const frost::config::PipelineConfig& cfg,
                  const std::vector<std::string>& command_line) {
     cfg.validate_baseband();
     auto source = frost::pipeline::open_baseband_input(cfg.input, cfg.baseband);
@@ -216,17 +225,20 @@ int run_baseband(frost::config::PipelineConfig cfg,
             provenance->execute("started", {});
         }
         frost::SizeType total_read = 0;
-        while (!pipeline.finished())
+        while (!pipeline.finished()) {
             total_read += pipeline.execute();
-        if (total_read == 0)
+        }
+        if (total_read == 0) {
             throw std::runtime_error(
                 fmt::format("input contained no samples: {}", label));
+        }
         fmt::print("frost: read {} raw sample(s) per subband in {} block(s) "
                    "and searched {} output sample(s) from {}\n",
                    total_read, pipeline.profile().gulps,
                    pipeline.nsamps_processed(), label);
-        if (provenance)
+        if (provenance) {
             provenance->execute("complete", pipeline.profile());
+        }
         if (cfg.profile) {
             fmt::print("{}",
                        frost::pipeline::format_run_profile(pipeline.profile()));
@@ -240,9 +252,7 @@ int run_baseband(frost::config::PipelineConfig cfg,
     return 0;
 }
 
-} // namespace
-
-int main(int argc, char** argv) {
+int run_cli(int argc, char** argv) {
     // Pass 1: pick up --config alone (if given), so its values become
     // the defaults that pass 2's CLI flags can then override.
     CLI::App config_pass{"frost"};
@@ -252,7 +262,7 @@ int main(int argc, char** argv) {
                            "Path to a TOML pipeline config file");
     try {
         config_pass.parse(argc, argv);
-    } catch (const CLI::ParseError&) {
+    } catch (const CLI::ParseError&) { // NOLINT(bugprone-empty-catch)
         // Ignore: pass 2 below will report real parse errors properly.
     }
 
@@ -298,7 +308,7 @@ int main(int argc, char** argv) {
         app.add_option("-k,--dada-key", cfg.input.dada_key,
                        "PSRDADA ring-buffer key (hex, optional 0x prefix)");
     std::vector<std::string> beam_dada_keys;
-    auto* beam_dada_opt =
+    auto const* beam_dada_opt =
         app.add_option("--beam-dada-keys", beam_dada_keys,
                        "PSRDADA keys, one per beam, to search several beams "
                        "of one observation in one process (output in "
@@ -331,8 +341,9 @@ int main(int argc, char** argv) {
                    "Override the 1-based beam number used in output naming");
     app.add_flag("--per-gulp-files,!--single-file", cfg.output.per_gulp_files,
                  "Write <utc>_<beam>.cand files, one per gulp");
-    auto* gulp_opt = app.add_option("--nsamps-gulp", cfg.nsamps_gulp,
-                                    "Number of samples to process per gulp");
+    auto const* gulp_opt =
+        app.add_option("--nsamps-gulp", cfg.nsamps_gulp,
+                       "Number of samples to process per gulp");
     app.add_option("--baseline-length", cfg.baseline_length,
                    "Baseline-smoothing window length (seconds)");
     // CLI11 resets a bound integer flag to 0 when it is absent, which would
@@ -347,8 +358,8 @@ int main(int argc, char** argv) {
                  "Broad-band (zero-DM time-sample) RFI excision");
     app.add_flag("--clean-narrow,!--no-clean-narrow", rfi.narrow.enabled,
                  "Narrow-band (per-cell) RFI excision");
-    float rfi_tol     = rfi.narrow.threshold;
-    auto* rfi_tol_opt = app.add_option(
+    float rfi_tol           = rfi.narrow.threshold;
+    auto const* rfi_tol_opt = app.add_option(
         "--rfi-tol", rfi_tol, "Narrow- and broad-band RFI threshold (sigma)");
     app.add_option("--rfi-broad-boxcar-max", rfi.broad.boxcar_max,
                    "Widest zero-DM boxcar the broad-band cleaner zaps");
@@ -414,7 +425,7 @@ int main(int argc, char** argv) {
                    "fractional S/N loss between two trials, in (0, 1) "
                    "(default 0.1)");
     std::string coherent_dm;
-    auto* coherent_opt = app.add_option(
+    auto const* coherent_opt = app.add_option(
         "--coherent-dm", coherent_dm,
         "DM the channels were coherently dedispersed to, or 'auto' to read "
         "it from the input (PSRFITS CHAN_DM, sigproc refdm). Default 0");
@@ -465,7 +476,7 @@ int main(int argc, char** argv) {
         cfg.search.subband_dedup == frost::search::SubbandDedupMode::kSeeded
             ? "seeded"
             : "transitive";
-    auto* subband_dedup_opt =
+    auto const* subband_dedup_opt =
         app.add_option(
                "--subband-dedup", subband_dedup_str,
                "How sub-band dedup groups matches: transitive (a nested "
@@ -509,7 +520,7 @@ int main(int argc, char** argv) {
         "Coherent search of raw baseband voltages (GUPPI RAW) with CohFDMT");
     bb->add_option("--config", config_path,
                    "Path to a TOML pipeline config file ([baseband] table)");
-    auto* bb_file_opt =
+    auto const* bb_file_opt =
         bb->add_option("--file", cfg.input.files,
                        "GUPPI RAW files of one scan: every bank's files, in "
                        "any order (banks are joined in frequency and time)")
@@ -536,34 +547,34 @@ int main(int argc, char** argv) {
         ->allow_extra_args(false);
     bb->add_option("--baseline-length", cfg.baseline_length,
                    "RFI view bandpass baseline window in seconds");
-    bool bb_clean_broad      = rfi.broad.enabled;
-    auto* bb_clean_broad_opt = bb->add_flag(
+    bool bb_clean_broad            = rfi.broad.enabled;
+    auto const* bb_clean_broad_opt = bb->add_flag(
         "--clean-broad,!--no-clean-broad", bb_clean_broad,
         "Broad-band (zero-DM time-sample) RFI excision on the view");
     float bb_rfi_tol = rfi.broad.threshold;
-    auto* bb_rfi_tol_opt =
+    auto const* bb_rfi_tol_opt =
         bb->add_option("--rfi-tol", bb_rfi_tol,
                        "Broad-band RFI threshold on the view (sigma)");
     bb->add_option("--rfi-broad-boxcar-max", rfi.broad.boxcar_max,
                    "Widest zero-DM boxcar the broad-band cleaner flags");
     bool bb_dropout = rfi.dropout.enabled;
-    auto* bb_dropout_opt =
+    auto const* bb_dropout_opt =
         bb->add_flag("--rfi-dropout,!--no-rfi-dropout", bb_dropout,
                      "Flag dropped/blanked time samples");
     bool bb_moments = true;
-    auto* bb_moments_opt =
+    auto const* bb_moments_opt =
         bb->add_flag("--rfi-moments,!--no-rfi-moments", bb_moments,
                      "Mask channels with outlying mean/std/skewness/kurtosis/"
                      "autocorrelation (on by default in baseband)");
-    bool bb_iqrm      = true;
-    auto* bb_iqrm_opt = bb->add_flag(
+    bool bb_iqrm            = true;
+    auto const* bb_iqrm_opt = bb->add_flag(
         "--rfi-iqrm,!--no-rfi-iqrm", bb_iqrm,
         "Mask channels flagged by IQRM on their standard deviation "
         "(on by default in baseband)");
     bb->add_option("--rfi-mask-grow", rfi.mask_grow,
                    "Widen moments/IQRM channel masks by N channels each side");
-    bool bb_kadane_spectrum      = rfi.kadane_spectrum.enabled;
-    auto* bb_kadane_spectrum_opt = bb->add_flag(
+    bool bb_kadane_spectrum            = rfi.kadane_spectrum.enabled;
+    auto const* bb_kadane_spectrum_opt = bb->add_flag(
         "--rfi-kadane-spectrum,!--no-rfi-kadane-spectrum", bb_kadane_spectrum,
         "Flag whole-band runs across frequency in each view spectrum (Kadane)");
     bb->add_option("--device", device_name, "Execution backend (cpu|cuda|hip)");
@@ -576,7 +587,7 @@ int main(int argc, char** argv) {
     bb->add_option("--memory-mib", cfg.memory_limit_mib,
                    "Memory limit in MiB for the selected backend (RAM on CPU, "
                    "device memory on GPU); 0 automatic");
-    auto* bb_boxcar_opt =
+    auto const* bb_boxcar_opt =
         bb->add_option("--boxcar-max", cfg.search.boxcar_max,
                        fmt::format("Maximum boxcar width (output samples); "
                                    "default {}",
@@ -623,22 +634,22 @@ int main(int argc, char** argv) {
     // Flags bound to a variable the main app also binds would be reset by
     // CLI11 when absent here: count into locals, applied below if given.
     bool bb_cluster = cfg.search.cluster;
-    auto* bb_cluster_opt =
+    auto const* bb_cluster_opt =
         bb->add_flag("--cluster,!--no-cluster", bb_cluster,
                      "Cluster before writing (friends-of-friends); "
                      "--no-cluster writes every detection");
     bb->add_option("--output-dir", cfg.output.output_dir,
                    "Directory for the .cand output file");
-    bool bb_provenance      = cfg.output.provenance;
-    auto* bb_provenance_opt = bb->add_flag(
+    bool bb_provenance            = cfg.output.provenance;
+    auto const* bb_provenance_opt = bb->add_flag(
         "--provenance,!--no-provenance", bb_provenance,
         "Write effective configuration and run metadata to run.toml");
-    bool bb_profile      = cfg.profile;
-    auto* bb_profile_opt = bb->add_flag(
+    bool bb_profile            = cfg.profile;
+    auto const* bb_profile_opt = bb->add_flag(
         "--profile,!--no-profile", bb_profile,
         "Print the accumulated stage profile at the end of the run");
-    bool bb_async_io      = cfg.async_io;
-    auto* bb_async_io_opt = bb->add_flag(
+    bool bb_async_io            = cfg.async_io;
+    auto const* bb_async_io_opt = bb->add_flag(
         "--async-io,!--no-async-io", bb_async_io,
         "Read the next baseband chunk in a background thread while searching");
     int bb_verbose_count = 0;
@@ -666,24 +677,33 @@ int main(int argc, char** argv) {
             cfg.baseband.freq_range = frost::prepare::rfi::FrequencyRange{
                 freq_range[0], freq_range[1]};
         }
-        if (bb_file_opt->count() > 0)
+        if (bb_file_opt->count() > 0) {
             cfg.input.dada_key.clear();
-        if (bb_cluster_opt->count() > 0)
+        }
+        if (bb_cluster_opt->count() > 0) {
             cfg.search.cluster = bb_cluster;
-        if (bb_provenance_opt->count() > 0)
+        }
+        if (bb_provenance_opt->count() > 0) {
             cfg.output.provenance = bb_provenance;
-        if (bb_profile_opt->count() > 0)
+        }
+        if (bb_profile_opt->count() > 0) {
             cfg.profile = bb_profile;
-        if (bb_async_io_opt->count() > 0)
+        }
+        if (bb_async_io_opt->count() > 0) {
             cfg.async_io = bb_async_io;
-        if (bb_clean_broad_opt->count() > 0)
+        }
+        if (bb_clean_broad_opt->count() > 0) {
             cfg.rfi.broad.enabled = bb_clean_broad;
-        if (bb_rfi_tol_opt->count() > 0)
+        }
+        if (bb_rfi_tol_opt->count() > 0) {
             cfg.rfi.broad.threshold = bb_rfi_tol;
-        if (bb_dropout_opt->count() > 0)
+        }
+        if (bb_dropout_opt->count() > 0) {
             cfg.rfi.dropout.enabled = bb_dropout;
-        if (bb_kadane_spectrum_opt->count() > 0)
+        }
+        if (bb_kadane_spectrum_opt->count() > 0) {
             cfg.rfi.kadane_spectrum.enabled = bb_kadane_spectrum;
+        }
         verbose_count = bb_verbose_count;
         // Baseband defaults where neither the CLI nor the configuration file
         // sets them.
@@ -714,8 +734,9 @@ int main(int argc, char** argv) {
         // Beam 1's input stands for the input in validation and logs; each
         // beam opens its own.
         cfg.input.files = beam_files.front();
-        if (dada_opt->count() == 0)
+        if (dada_opt->count() == 0) {
             cfg.input.dada_key.clear();
+        }
     } else if (beam_dada_opt->count() > 0) {
         cfg.input.dada_key = beam_dada_keys.front();
         cfg.input.files.clear();
@@ -767,8 +788,9 @@ int main(int argc, char** argv) {
             try {
                 std::size_t used       = 0;
                 cfg.dedisp.coherent_dm = std::stof(coherent_dm, &used);
-                if (used != coherent_dm.size())
+                if (used != coherent_dm.size()) {
                     throw std::invalid_argument(coherent_dm);
+                }
             } catch (const std::exception&) {
                 fmt::print(stderr,
                            "frost: error: --coherent-dm must be a number or "
@@ -814,8 +836,10 @@ int main(int argc, char** argv) {
 
     std::optional<frost::output::RunProvenancePlan> provenance;
     std::vector<std::string> command_line;
-    for (int i = 0; i < argc; ++i)
+    command_line.reserve(static_cast<std::size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
         command_line.emplace_back(argv[i]);
+    }
     try {
         set_log_level(cfg.verbosity);
         if (cfg.dedisp.device != dmt::Backend::kCPU &&
@@ -826,8 +850,9 @@ int main(int argc, char** argv) {
                          cfg.dedisp.nthreads);
             cfg.dedisp.nthreads = 1;
         }
-        if (baseband_mode)
+        if (baseband_mode) {
             return run_baseband(cfg, command_line);
+        }
         if (benchmark) {
             fmt::print(stderr, "frost: running the frozen benchmark\n");
             const auto report = frost::pipeline::run_benchmark(cfg);
@@ -986,8 +1011,9 @@ int main(int argc, char** argv) {
         fmt::print("frost: read {} sample(s) in {} gulp(s) and searched {} "
                    "from {}\n",
                    total_read, gulp_count, pipeline.nsamps_processed(), label);
-        if (provenance)
+        if (provenance) {
             provenance->execute("complete", pipeline.profile());
+        }
         if (cfg.profile) {
             fmt::print("{}",
                        frost::pipeline::format_run_profile(pipeline.profile()));
@@ -1000,4 +1026,20 @@ int main(int argc, char** argv) {
         return 1;
     }
     return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run_cli(argc, argv);
+    } catch (const std::exception& e) {
+        std::fputs("frost: error: ", stderr);
+        std::fputs(e.what(), stderr);
+        std::fputc('\n', stderr);
+        return 1;
+    } catch (...) {
+        std::fputs("frost: error: unknown exception\n", stderr);
+        return 1;
+    }
 }

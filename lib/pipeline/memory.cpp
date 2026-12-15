@@ -37,7 +37,7 @@ constexpr SizeType kGiB = SizeType{1} << 30U;
 
 // Runtime, plan tables and bounded RFI statistics, with 10% headroom below.
 constexpr SizeType kFixedBase    = 64 * kMiB;
-constexpr SizeType kFixedPerChan = 40 * 1024;
+constexpr SizeType kFixedPerChan = SizeType{40} * 1024;
 constexpr SizeType kGulpRounding = 1024;
 
 SizeType saturating_mul(SizeType a, SizeType b) {
@@ -173,7 +173,7 @@ SizeType cgroup_room(const fs::path& base, const std::string& rel, bool v2) {
     SizeType room          = kNoLimit;
     while (true) {
         const SizeType limit = read_number(dir / limit_file, kNoLimit);
-        if (limit != kNoLimit && limit < kV1Unlimited) {
+        if (limit < kV1Unlimited) {
             const SizeType used  = read_number(dir / usage_file, 0);
             const SizeType cache = read_stat(dir / "memory.stat", cache_key);
             const SizeType held  = saturating_sub(used, cache);
@@ -303,7 +303,7 @@ DeviceOwned device_owned(const config::PipelineConfig& cfg,
         (moments ? sizeof(prepare::rfi::detail::MomentSums) : 0);
     SizeType rfi_tables = saturating_add(
         saturating_add(
-            saturating_mul(nchans, 3 * 3125 * sizeof(float) + 64),
+            saturating_mul(nchans, (SizeType{3} * 3125 * sizeof(float)) + 64),
             saturating_mul(saturating_mul(windows, nchans), per_cell)),
         saturating_add(device_rfi_chunk_bytes(cfg, nchans, gulp), poly_fixed));
     if (const auto raw = detail::psrfits_raw_layout(source)) {
@@ -424,9 +424,10 @@ MemoryEstimate estimate_host_memory(const config::PipelineConfig& cfg,
     est.rfi_bytes        = owned.rfi_bytes;
     const auto rfi_extra = owned.rfi_extra;
     est.fdmt_bytes       = 0;
-    for (const auto bytes :
-         {fdmt_state_bytes, fdmt_hist_bytes, carry, peaks, candidates, scratch})
+    for (const auto bytes : {fdmt_state_bytes, fdmt_hist_bytes, carry, peaks,
+                             candidates, scratch}) {
         est.fdmt_bytes = saturating_add(est.fdmt_bytes, bytes);
+    }
     est.postprocess_bytes = owned.postprocess_bytes;
     SizeType fixed        = saturating_add(kFixedBase, rfi_extra);
     fixed                 = saturating_add(fixed, est.fdmt_bytes);
@@ -476,8 +477,9 @@ SizeType available_host_memory() {
     const auto vm_status         = host_statistics64(
         host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
     mach_port_deallocate(mach_task_self(), host);
-    if (page_status != KERN_SUCCESS || vm_status != KERN_SUCCESS)
+    if (page_status != KERN_SUCCESS || vm_status != KERN_SUCCESS) {
         return 0;
+    }
     return saturating_mul(saturating_add(vm.free_count, vm.inactive_count),
                           page_size);
 #else
@@ -495,8 +497,9 @@ SizeType pool_bytes(const config::PipelineConfig& cfg, SizeType available) {
                                             .device  = cfg.dedisp.device_id})
                  : available_host_memory();
     const SizeType limit = saturating_mul(cfg.memory_limit_mib, kMiB);
-    if (limit != 0)
+    if (limit != 0) {
         pool = pool != 0 ? std::min(pool, limit) : limit;
+    }
     return pool;
 }
 
@@ -539,8 +542,9 @@ public:
         const auto picked = engine::fdmt_kill_mask(
             static_mask, std::vector<uint8_t>(m_nchans, 1U),
             data_frequency_axis(source).df < 0.0, m_kill_mask);
-        if (picked.empty())
+        if (picked.empty()) {
             m_kill_mask.clear();
+        }
     }
 
     [[nodiscard]] SizeType room() const noexcept { return m_room; }
@@ -559,14 +563,15 @@ public:
     // max_memory_bytes for FDMTBoxcar at `gulp`; 0 when frost's own
     // buffers leave nothing.
     [[nodiscard]] SizeType dmt_budget(SizeType gulp) const {
-        if (m_pool == 0)
+        if (m_pool == 0) {
             return dmt::algorithms::kFDMTDefaultMaxMemory; // unknown
+        }
         return saturating_sub(m_room, owned(gulp));
     }
 
     [[nodiscard]] GulpPlan plan(SizeType gulp) const {
         GulpPlan out;
-        auto own        = own_estimate(gulp);
+        auto const own  = own_estimate(gulp);
         out.estimate    = own;
         const auto room = dmt_budget(gulp);
         if (room == 0) {
@@ -632,10 +637,12 @@ public:
         const SizeType need = saturating_add(out.owned_bytes, out.engine_bytes);
         // Smallest pool with pool - pool / 10 >= need.
         SizeType pool = need / 9 * 10;
-        while (pool - (pool / 10) < need)
+        while (pool - (pool / 10) < need) {
             ++pool;
-        while (pool > 0 && (pool - 1) - ((pool - 1) / 10) >= need)
+        }
+        while (pool > 0 && (pool - 1) - ((pool - 1) / 10) >= need) {
             --pool;
+        }
         out.memory_mib = (pool + kMiB - 1) / kMiB;
         return out;
     }
@@ -644,8 +651,9 @@ private:
     // The engine's execution, as plan() sizes it.
     [[nodiscard]] dmt::Exec engine_exec() const {
         auto exec = engine::execution(m_cfg.dedisp);
-        if (!dmt::is_available(exec.backend))
+        if (!dmt::is_available(exec.backend)) {
             exec.backend = dmt::Backend::kCPU;
+        }
         return exec;
     }
 
@@ -848,13 +856,15 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
             smallest(gulp_is_default ? min_gulp : cfg.nsamps_gulp)));
     }
     SizeType guess = cfg.nsamps_gulp;
-    if (out.available_bytes != 0)
+    if (out.available_bytes != 0) {
         guess =
             std::min(guess, max_gulp_within(at_floor.estimate, planner.room()));
+    }
     const bool host_limited =
         out.device_memory && out.host_available_bytes != 0 && gulp_is_default;
-    if (host_limited)
+    if (host_limited) {
         guess = std::min(guess, max_gulp_within(at_floor.host, host_room));
+    }
     guess = std::max(min_gulp, (guess / kGulpRounding) * kGulpRounding);
 
     if (!gulp_is_default) {

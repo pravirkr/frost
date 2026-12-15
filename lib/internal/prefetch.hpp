@@ -1,184 +1,127 @@
 #pragma once
 
-#include <array>
-#include <chrono>
-#include <condition_variable>
-#include <cstddef>
-#include <exception>
-#include <functional>
-#include <mutex>
-#include <thread>
-#include <utility>
+// Input validation and synchronous / double-buffered background prefetch
+// readers for intensity gulps, raw GPU PSRFITS, and baseband chunks.
+// Implemented in lib/pipeline/input.cpp.
 
-#include <omp.h>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include <dmt/common/backend.hpp>
+#include <psrio/baseband.hpp>
+#include <psrio/block_source.hpp>
 
 #include <frost/common/policies.hpp>
 
+namespace psrio::formats::psrfits {
+struct RawLayout;
+} // namespace psrio::formats::psrfits
+
 namespace frost::pipeline {
 
-// Two-slot synchronous or background-thread reader. `read_fn(slot)` fills slot
-// 0 or 1 and returns the number of samples read; when `async` is true and a
-// full chunk of `chunk_size` samples is read, the other slot is prefetched in
-// the background.
-class DoubleBufferPrefetch {
-public:
-    using ReadFn = std::function<SizeType(std::size_t)>;
+// Validates that an intensity BlockSource has one IF, nonzero channels, and a
+// supported sample type. Called by open_input() and Pipeline (for sources that
+// bypass open_input, such as MemoryBlock).
+void require_searchable(const psrio::BlockSource& source);
 
-    struct Ready {
-        std::size_t slot = 0;
-        SizeType nread   = 0;
+// Recorded channel and band order for baseband reads: dmt reads descending
+// subbands directly, so nothing is reversed on the host.
+inline constexpr psrio::VoltageRead kRecorded{
+    .order               = psrio::VoltageOrder::kFreqMajor,
+    .frequency_ascending = false,
+};
+
+// One beam, one raw buffer (two with async prefetch). The reader thread fills
+// the idle buffer while the caller searches the other.
+class GulpPrefetch {
+public:
+    struct Gulp {
+        uint8_t* data  = nullptr;
+        SizeType nread = 0;
     };
 
-    DoubleBufferPrefetch(SizeType chunk_size,
-                         bool async,
-                         ReadFn read_fn,
-                         int omp_threads = 0)
-        : m_chunk(chunk_size),
-          m_async(async),
-          m_omp_threads(omp_threads),
-          m_read(std::move(read_fn)) {}
+    GulpPrefetch(psrio::BlockSource& source,
+                 SizeType block,
+                 SizeType stride,
+                 bool async,
+                 int threads);
+    GulpPrefetch(const GulpPrefetch&)            = delete;
+    GulpPrefetch& operator=(const GulpPrefetch&) = delete;
+    GulpPrefetch(GulpPrefetch&&) noexcept;
+    GulpPrefetch& operator=(GulpPrefetch&&) noexcept;
+    ~GulpPrefetch();
 
-    DoubleBufferPrefetch(const DoubleBufferPrefetch&)            = delete;
-    DoubleBufferPrefetch& operator=(const DoubleBufferPrefetch&) = delete;
-    ~DoubleBufferPrefetch() { shutdown(); }
-
-    Ready next() {
-        if (!m_async) {
-            const auto start     = Clock::now();
-            const SizeType nread = m_read(0);
-            {
-                std::lock_guard<std::mutex> lock(m_mu);
-                m_read_s += seconds_since(start);
-            }
-            return {0, nread};
-        }
-        ensure_thread();
-        if (!m_have_current) {
-            request(0);
-            m_current      = 0;
-            m_have_current = true;
-        }
-        wait_ready(m_current);
-        rethrow();
-        const int done       = m_current;
-        const SizeType nread = m_nread[static_cast<std::size_t>(done)];
-        if (nread == m_chunk) {
-            const int other = 1 - done;
-            request(other);
-            m_current = other;
-        }
-        return {static_cast<std::size_t>(done), nread};
-    }
-
-    void shutdown() {
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            m_stop = true;
-            m_cv.notify_all();
-        }
-        if (m_thread.joinable()) {
-            m_thread.join();
-        }
-    }
-
-    [[nodiscard]] double read_seconds() const {
-        std::lock_guard<std::mutex> lock(m_mu);
-        return m_read_s;
-    }
+    Gulp next();
+    [[nodiscard]] double read_seconds() const;
 
 private:
-    using Clock = std::chrono::steady_clock;
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
+};
 
-    static double seconds_since(Clock::time_point start) {
-        return std::chrono::duration<double>(Clock::now() - start).count();
-    }
+// Double-buffered baseband chunk reader: when `async` is true, one reader
+// thread fills the idle buffer while the caller analyses RFI and searches.
+class BasebandPrefetch {
+public:
+    struct Chunk {
+        std::span<const std::vector<std::byte>> groups;
+        SizeType nread = 0;
+    };
 
-    void ensure_thread() {
-        if (!m_thread.joinable()) {
-            m_thread = std::thread([this] { run(); });
-        }
-    }
+    BasebandPrefetch(psrio::BasebandSource& source,
+                     std::span<const std::uint64_t> groups,
+                     SizeType chunk,
+                     SizeType slot_bytes,
+                     bool async);
+    BasebandPrefetch(const BasebandPrefetch&)            = delete;
+    BasebandPrefetch& operator=(const BasebandPrefetch&) = delete;
+    BasebandPrefetch(BasebandPrefetch&&) noexcept;
+    BasebandPrefetch& operator=(BasebandPrefetch&&) noexcept;
+    ~BasebandPrefetch();
 
-    void request(int slot) {
-        std::lock_guard<std::mutex> lock(m_mu);
-        m_ready[static_cast<std::size_t>(slot)] = false;
-        m_requested                             = slot;
-        m_cv.notify_all();
-    }
+    Chunk next();
+    void shutdown();
+    [[nodiscard]] double read_seconds() const;
+    [[nodiscard]] SizeType bytes() const noexcept;
 
-    void wait_ready(int slot) {
-        std::unique_lock<std::mutex> lock(m_mu);
-        m_cv.wait(lock, [&] {
-            return m_ready[static_cast<std::size_t>(slot)] || m_eptr;
-        });
-    }
+private:
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
+};
 
-    void rethrow() {
-        std::exception_ptr eptr;
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            eptr = m_eptr;
-        }
-        if (eptr) {
-            std::rethrow_exception(eptr);
-        }
-    }
+// Streams raw 8- or 16-bit search-mode PSRFITS chunks through a small pinned
+// host ring straight into DeviceRfi's float32 device input buffer. With
+// `async == true`, a single reader thread overlaps disk reads, H2D transfers
+// and GPU decode of gulp N+1 with FDMTBoxcar and host clustering of gulp N.
+// Defined only in GPU builds.
+class RawPsrfitsPrefetch {
+public:
+    RawPsrfitsPrefetch(psrio::BlockSource& source,
+                       dmt::Backend backend,
+                       int device_id,
+                       const psrio::formats::psrfits::RawLayout& layout,
+                       bool fswap,
+                       SizeType block,
+                       dmt::DeviceSpan<float> dest,
+                       bool async);
+    RawPsrfitsPrefetch(const RawPsrfitsPrefetch&)            = delete;
+    RawPsrfitsPrefetch& operator=(const RawPsrfitsPrefetch&) = delete;
+    RawPsrfitsPrefetch(RawPsrfitsPrefetch&&) noexcept;
+    RawPsrfitsPrefetch& operator=(RawPsrfitsPrefetch&&) noexcept;
+    ~RawPsrfitsPrefetch();
 
-    void run() {
-        if (m_omp_threads > 0) {
-            omp_set_num_threads(m_omp_threads);
-        }
-        while (true) {
-            int slot = -1;
-            {
-                std::unique_lock<std::mutex> lock(m_mu);
-                m_cv.wait(lock, [&] { return m_stop || m_requested >= 0; });
-                if (m_stop) {
-                    return;
-                }
-                slot        = m_requested;
-                m_requested = -1;
-            }
-            SizeType nread = 0;
-            double seconds = 0.0;
-            std::exception_ptr eptr;
-            try {
-                const auto start = Clock::now();
-                nread            = m_read(static_cast<std::size_t>(slot));
-                seconds          = seconds_since(start);
-            } catch (...) {
-                eptr = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lock(m_mu);
-                if (eptr) {
-                    m_eptr = eptr;
-                    m_cv.notify_all();
-                    return;
-                }
-                m_nread[static_cast<std::size_t>(slot)] = nread;
-                m_read_s += seconds;
-                m_ready[static_cast<std::size_t>(slot)] = true;
-                m_cv.notify_all();
-            }
-        }
-    }
+    SizeType take(dmt::Stream compute_stream);
+    void prefetch_next(dmt::Stream compute_stream);
+    [[nodiscard]] double read_seconds() const;
+    [[nodiscard]] SizeType device_bytes() const noexcept;
+    [[nodiscard]] SizeType host_pinned_bytes() const noexcept;
 
-    SizeType m_chunk;
-    bool m_async;
-    int m_omp_threads;
-    ReadFn m_read;
-    std::array<SizeType, 2> m_nread{};
-    std::array<bool, 2> m_ready{};
-    mutable std::mutex m_mu;
-    std::condition_variable m_cv;
-    std::thread m_thread;
-    int m_requested     = -1;
-    int m_current       = 0;
-    bool m_have_current = false;
-    bool m_stop         = false;
-    double m_read_s     = 0.0;
-    std::exception_ptr m_eptr;
+private:
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
 };
 
 } // namespace frost::pipeline

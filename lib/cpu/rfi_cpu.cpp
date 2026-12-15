@@ -3,7 +3,7 @@
 // scan's statistics into final flags, and the fill/transform pass that
 // writes cleaned samples back. Measurement (bandpass, moments, scan) lives
 // in lib/cpu/rfi_cpu_measure.cpp; see docs/rfi.md for the strategy
-// taxonomy and lib/cpu/rfi_cpu_detail.hpp for the shared
+// taxonomy and lib/internal/rfi_cpu_detail.hpp for the shared
 // RFICleaner::Impl declaration.
 
 #include <algorithm>
@@ -28,8 +28,7 @@ RFICleaner::Impl::Impl(RfiConfig cfg,
                        float baseline_length)
     : m_cfg(std::move(cfg)),
       m_layout(layout),
-      m_nchans(layout.nchans),
-      m_row_bytes(0) {
+      m_nchans(layout.nchans) {
     validate(baseline_length);
     m_row_bytes =
         layout.nchans * static_cast<SizeType>(bits_of(layout.dtype)) / 8;
@@ -54,9 +53,9 @@ RFICleaner::Impl::Impl(RfiConfig cfg,
         m_eq_loc   = 0.0F;
         m_eq_scale = 1.0F;
     } else {
-        const int nbits = bits_of(layout.dtype);
-        m_eq_loc        = static_cast<float>(uint64_t{1} << (nbits - 1));
-        m_eq_scale      = static_cast<float>(uint64_t{1} << nbits) / 16.0F;
+        const auto nbits = static_cast<unsigned>(bits_of(layout.dtype));
+        m_eq_loc         = static_cast<float>(uint64_t{1} << (nbits - 1U));
+        m_eq_scale       = static_cast<float>(uint64_t{1} << nbits) / 16.0F;
     }
     build_static_mask();
     m_mask                = m_static_mask;
@@ -78,8 +77,9 @@ void RFICleaner::Impl::execute(std::span<uint8_t> block, bool validated) {
             "RFICleaner: block exceeds the layout's max_nsamps ({})",
             m_layout.max_nsamps));
     }
-    if (!validated && is_floating(m_layout.dtype))
+    if (!validated && is_floating(m_layout.dtype)) {
         detail::validate_float_samples(block, m_nchans);
+    }
     m_report        = RfiReport{};
     m_report.nsamps = nsamps;
     m_time_flags.clear();
@@ -145,13 +145,16 @@ RFICleaner::Impl::execute_normalized(std::span<uint8_t> block, SizeType valid) {
             "RFICleaner: invalid normalized block size");
     }
     const SizeType capacity = block.size() / m_row_bytes;
-    if (valid == 0)
+    if (valid == 0) {
         valid = capacity;
-    if (valid > capacity)
+    }
+    if (valid > capacity) {
         throw std::invalid_argument("RFICleaner: nsamps exceeds block");
-    if (is_floating(m_layout.dtype))
+    }
+    if (is_floating(m_layout.dtype)) {
         detail::validate_float_samples(block.first(valid * m_row_bytes),
                                        m_nchans);
+    }
     m_work.resize(valid * m_nchans);
     kernels::dispatch(m_layout.dtype, [&](auto codec) {
         using C = decltype(codec);
@@ -178,11 +181,21 @@ RFICleaner::Impl::execute_normalized(std::span<uint8_t> block, SizeType valid) {
             SizeType& row_bytes_ref;
             DataType saved_dtype;
             SizeType saved_row_bytes;
+            LayoutGuard(DataType& d, SizeType& r) noexcept
+                : dtype_ref(d),
+                  row_bytes_ref(r),
+                  saved_dtype(d),
+                  saved_row_bytes(r) {}
+            LayoutGuard(const LayoutGuard&)            = delete;
+            LayoutGuard& operator=(const LayoutGuard&) = delete;
+            LayoutGuard(LayoutGuard&&)                 = delete;
+            LayoutGuard& operator=(LayoutGuard&&)      = delete;
             ~LayoutGuard() {
                 dtype_ref     = saved_dtype;
                 row_bytes_ref = saved_row_bytes;
             }
-        } guard{m_layout.dtype, m_row_bytes, m_layout.dtype, m_row_bytes};
+        };
+        const LayoutGuard guard(m_layout.dtype, m_row_bytes);
         m_layout.dtype = DataType::kFloat32;
         m_row_bytes    = m_nchans * sizeof(float);
         execute({reinterpret_cast<uint8_t*>(m_work.data()),
@@ -195,7 +208,7 @@ RFICleaner::Impl::execute_normalized(std::span<uint8_t> block, SizeType valid) {
         m_loc.assign(m_nchans, 0.0F);
         m_scale.assign(m_nchans, 0.0F);
     } else {
-        const auto last = (m_nwin - 1) * m_nchans;
+        const auto last = static_cast<std::ptrdiff_t>((m_nwin - 1) * m_nchans);
         m_tail_loc.assign(m_loc.begin() + last, m_loc.end());
         m_tail_scale.assign(m_scale.begin() + last, m_scale.end());
     }
@@ -221,15 +234,16 @@ RFICleaner::Impl::execute_normalized(std::span<uint8_t> block, SizeType valid) {
         }
     }
     if (!short_block) {
-        const auto last = (m_nwin - 1) * m_nchans;
+        const auto last = static_cast<std::ptrdiff_t>((m_nwin - 1) * m_nchans);
         m_tail_output_loc.assign(m_loc.begin() + last, m_loc.end());
         m_tail_output_scale.assign(m_scale.begin() + last, m_scale.end());
     }
     m_normalized.assign(capacity * m_nchans, 0.0F);
 #pragma omp parallel for schedule(static)
     for (SizeType c = 0; c < m_nchans; ++c) {
-        if (m_mask[c] == 0)
+        if (m_mask[c] == 0) {
             continue;
+        }
         const SizeType dst = m_layout.df < 0.0 ? m_nchans - 1 - c : c;
         for (SizeType t = 0; t < valid; ++t) {
             const SizeType i  = window_of(t) * m_nchans + c;
@@ -247,7 +261,10 @@ namespace detail {
 
 std::vector<float> poly_zero_dm_basis(std::span<const uint8_t> active,
                                       SizeType degree) {
-    const SizeType n    = active.size();
+    const SizeType n = active.size();
+    if (n == 0) {
+        return {};
+    }
     const SizeType ndeg = degree + 1;
     std::vector<double> basis;
     basis.reserve(ndeg * n);
@@ -272,20 +289,25 @@ std::vector<float> poly_zero_dm_basis(std::span<const uint8_t> active,
             for (SizeType k = 0; k < have; ++k) {
                 const double* u = basis.data() + (k * n);
                 double dot      = 0.0;
-                for (SizeType c = 0; c < n; ++c)
+                for (SizeType c = 0; c < n; ++c) {
                     dot += u[c] * v[c];
-                for (SizeType c = 0; c < n; ++c)
+                }
+                for (SizeType c = 0; c < n; ++c) {
                     v[c] -= dot * u[c];
+                }
             }
         }
         double norm = 0.0;
-        for (SizeType c = 0; c < n; ++c)
+        for (SizeType c = 0; c < n; ++c) {
             norm += v[c] * v[c];
-        if (!(norm > 1e-9))
+        }
+        if (!(norm > 1e-9)) {
             continue; // fewer active channels than polynomial terms
+        }
         norm = 1.0 / std::sqrt(norm);
-        for (SizeType c = 0; c < n; ++c)
+        for (SizeType c = 0; c < n; ++c) {
             basis.push_back(v[c] * norm);
+        }
     }
     return {basis.begin(), basis.end()};
 }
@@ -293,8 +315,9 @@ std::vector<float> poly_zero_dm_basis(std::span<const uint8_t> active,
 } // namespace detail
 
 void RFICleaner::Impl::remove_polynomial(SizeType capacity, SizeType valid) {
-    if (m_cfg.zero_dm != ZeroDMMode::kPoly || valid == 0)
+    if (m_cfg.zero_dm != ZeroDMMode::kPoly || valid == 0 || m_nchans == 0) {
         return;
+    }
     const SizeType n = m_nchans;
     // Active channels in FDMT order (low frequency first).
     std::vector<uint8_t> active(n, 0);
@@ -319,25 +342,29 @@ void RFICleaner::Impl::remove_polynomial(SizeType capacity, SizeType valid) {
             const SizeType len = std::min(kChunk, valid - t0);
             std::ranges::fill(coef, 0.0);
             for (SizeType c = 0; c < n; ++c) {
-                if (active[c] == 0)
+                if (active[c] == 0) {
                     continue;
+                }
                 const float* x = m_normalized.data() + (c * capacity) + t0;
                 for (SizeType j = 0; j < nb; ++j) {
                     const double u = fbasis[(j * n) + c];
                     double* a      = coef.data() + (j * kChunk);
-                    for (SizeType t = 0; t < len; ++t)
+                    for (SizeType t = 0; t < len; ++t) {
                         a[t] += u * std::clamp(x[t], -clip, clip);
+                    }
                 }
             }
             for (SizeType c = 0; c < n; ++c) {
-                if (active[c] == 0)
+                if (active[c] == 0) {
                     continue;
+                }
                 float* x = m_normalized.data() + (c * capacity) + t0;
                 for (SizeType j = 0; j < nb; ++j) {
                     const auto u    = static_cast<double>(fbasis[(j * n) + c]);
                     const double* a = coef.data() + (j * kChunk);
-                    for (SizeType t = 0; t < len; ++t)
+                    for (SizeType t = 0; t < len; ++t) {
                         x[t] -= static_cast<float>(u * a[t]);
+                    }
                 }
             }
         }
@@ -370,7 +397,9 @@ void RFICleaner::Impl::normalize_short(SizeType capacity, SizeType valid) {
                     ++count;
                 }
             }
-            const float band_mean = count ? static_cast<float>(sum / count) : 0;
+            const float band_mean =
+                count ? static_cast<float>(sum / static_cast<double>(count))
+                      : 0.0F;
             for (SizeType c = 0; c < m_nchans; ++c) {
                 if (!m_mask[c]) {
                     continue;
@@ -564,7 +593,7 @@ template <typename C> void RFICleaner::Impl::apply() {
         std::vector<float> x(n);
         std::vector<float> z(n);
         std::vector<float> v(n);
-        std::vector<uint8_t> state(n);
+        std::vector<detail::CellState> state(n);
 #pragma omp for schedule(static)
         for (IndexType ti = 0; ti < ns; ++ti) {
             const auto t = static_cast<SizeType>(ti);
@@ -578,44 +607,45 @@ template <typename C> void RFICleaner::Impl::apply() {
             C::unpack(out, 0, n, x.data());
             for (SizeType c = 0; c < n; ++c) {
                 if (m_mask[c] == 0) {
-                    state[c] = detail::kMasked;
+                    state[c] = detail::CellState::kMasked;
                     continue;
                 }
                 if (inv[c] == 0.0F) {
-                    state[c] = detail::kUnmeasured;
+                    state[c] = detail::CellState::kUnmeasured;
                     continue;
                 }
                 z[c] = (x[c] - loc[c]) * inv[c];
                 if (m_narrow_active && std::abs(z[c]) > m_clip) {
-                    state[c] = detail::kNarrow;
+                    state[c] = detail::CellState::kNarrow;
                 } else if (kspec && (m_kspec_pos[t].contains(c) ||
                                      m_kspec_neg[t].contains(c))) {
-                    state[c] = detail::kKadaneSpectrum;
+                    state[c] = detail::CellState::kKadaneSpectrum;
                 } else if (kchan && (m_kchan_pos[c].contains(t) ||
                                      m_kchan_neg[c].contains(t))) {
-                    state[c] = detail::kKadaneChannel;
+                    state[c] = detail::CellState::kKadaneChannel;
                 } else {
-                    state[c] = detail::kClean;
+                    state[c] = detail::CellState::kClean;
                     v[c]     = z[c] - zero_dm_term(c, t);
                 }
             }
             for (SizeType c = 0; c < n; ++c) {
                 switch (state[c]) {
-                case detail::kClean:
+                case detail::CellState::kClean:
                     if (m_transform) {
                         C::write(out, c, denormalise<C>(w, c, v[c]));
                     }
                     continue;
-                case detail::kUnmeasured:
+                case detail::CellState::kUnmeasured:
                     continue;
-                case detail::kMasked:
-                    C::write(out, c,
-                             fill_value<C>(detail::kStreamMasked, w, t, c));
+                case detail::CellState::kMasked:
+                    C::write(
+                        out, c,
+                        fill_value<C>(detail::Stream::kStreamMasked, w, t, c));
                     continue;
-                case detail::kNarrow:
+                case detail::CellState::kNarrow:
                     ++cells_narrow;
                     break;
-                case detail::kKadaneSpectrum:
+                case detail::CellState::kKadaneSpectrum:
                     ++cells_kspec;
                     break;
                 default:
@@ -623,8 +653,9 @@ template <typename C> void RFICleaner::Impl::apply() {
                     break;
                 }
                 if (!nbr) {
-                    C::write(out, c,
-                             fill_value<C>(detail::kStreamNoise, w, t, c));
+                    C::write(
+                        out, c,
+                        fill_value<C>(detail::Stream::kStreamNoise, w, t, c));
                     continue;
                 }
                 const SizeType r  = m_chan_fill_radius;
@@ -634,8 +665,8 @@ template <typename C> void RFICleaner::Impl::apply() {
                 bool found        = false;
                 for (int a = 0; a < detail::kMaxDraws && !found; ++a) {
                     const SizeType src = kernels::uniform_index(
-                        draw(detail::kStreamCell, t, c, a), lo, hi);
-                    if (state[src] == detail::kClean) {
+                        draw(detail::Stream::kStreamCell, t, c, a), lo, hi);
+                    if (state[src] == detail::CellState::kClean) {
                         value = v[src];
                         found = true;
                     }
@@ -675,21 +706,22 @@ template <typename C> void RFICleaner::Impl::apply() {
             double count      = 0.0;
             for (SizeType c = 0; c < n; ++c) {
                 if (m_mask[c] == 0) {
-                    C::write(out, c,
-                             fill_value<C>(detail::kStreamMasked, w, t, c));
+                    C::write(
+                        out, c,
+                        fill_value<C>(detail::Stream::kStreamMasked, w, t, c));
                     continue;
                 }
                 v[c] = 0.0F;
                 if (!nbr) {
                     v[c] = m_cfg.fill == FillMode::kNoise
-                               ? kernels::normal(
-                                     draw(detail::kStreamNoise, t, c, 0))
+                               ? kernels::normal(draw(
+                                     detail::Stream::kStreamNoise, t, c, 0))
                                : 0.0F;
                 } else {
                     bool found = false;
                     for (int a = 0; a < detail::kMaxDraws && !found; ++a) {
                         const SizeType src = kernels::uniform_index(
-                            draw(detail::kStreamTime, t, c, a), lo, hi);
+                            draw(detail::Stream::kStreamTime, t, c, a), lo, hi);
                         if (m_time_flags[src] != 0) {
                             continue;
                         }
@@ -811,13 +843,15 @@ SizeType RFICleaner::estimate_memory(const RfiConfig& cfg,
     cfg.validate();
     detail::validate_layout(layout, baseline_length);
     const auto mul = [](SizeType x, SizeType y) {
-        if (x && y > std::numeric_limits<SizeType>::max() / x)
+        if (x && y > std::numeric_limits<SizeType>::max() / x) {
             throw std::overflow_error("RFI memory estimate overflows");
+        }
         return x * y;
     };
     const auto add = [](SizeType x, SizeType y) {
-        if (y > std::numeric_limits<SizeType>::max() - x)
+        if (y > std::numeric_limits<SizeType>::max() - x) {
             throw std::overflow_error("RFI memory estimate overflows");
+        }
         return x + y;
     };
     const auto window = std::max<SizeType>(
@@ -839,7 +873,7 @@ SizeType RFICleaner::estimate_memory(const RfiConfig& cfg,
     bytes = add(bytes, stats);
     bytes = add(bytes, mul(layout.nchans, 4 * sizeof(float)));
     bytes = add(bytes, mul(layout.max_nsamps, 128));
-    bytes = add(bytes, mul(layout.nchans, 40 * 1024));
+    bytes = add(bytes, mul(layout.nchans, SizeType{40} * 1024));
     bytes = add(bytes, mul(std::max<SizeType>(threads, 1),
                            add(4 * detail::kMaxBandpassRows * sizeof(double),
                                mul(layout.nchans, 4 * sizeof(float)))));
