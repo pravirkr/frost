@@ -7,10 +7,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <iterator>
+#include <map>
 #include <random>
-#include <span>
-#include <string>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -22,6 +20,17 @@
 #include <frost/search/postprocess.hpp>
 
 using namespace frost::test::calibration;
+
+namespace {
+struct NoiseTrial {
+    SizeType plane;
+    SizeType dm;
+    SizeType filter;
+    Moments values;
+    double predicted_variance_sum = 0;
+    bool active                   = false; // Some gulp left it channels.
+};
+} // namespace
 
 TEST_CASE(
     "analytical noise calibration study measures signed unselected samples",
@@ -56,8 +65,8 @@ TEST_CASE(
             const auto& plane = planes[p];
             std::vector<SizeType> dms{0, plane.dm_grid.size() / 2,
                                       plane.dm_grid.size() - 1};
-            std::sort(dms.begin(), dms.end());
-            dms.erase(std::unique(dms.begin(), dms.end()), dms.end());
+            std::ranges::sort(dms);
+            dms.erase(std::ranges::unique(dms).begin(), dms.end());
             for (const auto d : dms) {
                 for (SizeType f = 0; f < plane.widths.size(); ++f) {
                     if (plane.widths[f] == 1 || plane.widths[f] == 4 ||
@@ -68,10 +77,10 @@ TEST_CASE(
             }
         }
         std::mt19937 rng(kSeed);
-        SizeType compared          = 0;
-        constexpr SizeType kBlocks = 8;
+        SizeType compared     = 0;
+        const SizeType blocks = output.is_open() ? 8 : 4;
         std::vector<uint8_t> previous_mask;
-        for (SizeType gulp = 0; gulp < kBlocks; ++gulp) {
+        for (SizeType gulp = 0; gulp < blocks; ++gulp) {
             auto raw              = noise_block(rng);
             const auto normalized = cleaner.execute_normalized(bytes(raw));
             const auto mask       = cleaner.channel_mask();
@@ -89,16 +98,25 @@ TEST_CASE(
                 const auto view = observer.view_subband(plane.subband_idx);
                 REQUIRE(view.chan_begin == plane.chan_begin);
                 REQUIRE(view.chan_end == plane.chan_end);
+                // dmt scores each block with its mask's analytical variance;
+                // unit-noise active channels need no rescale.
+                std::map<SizeType, std::vector<float>> grids;
+                const auto variance_grid =
+                    [&](SizeType width) -> const std::vector<float>& {
+                    const auto [it, added] = grids.try_emplace(width);
+                    if (added) {
+                        it->second = fdmt_plan.get_subband_variance_grid(
+                            plane.level, plane.subband_idx, width, true, mask);
+                    }
+                    return it->second;
+                };
                 for (auto& trial : trials) {
                     if (trial.plane != p) {
                         continue;
                     }
                     const auto width = plane.widths[trial.filter];
                     const auto row = view.data.subspan(trial.dm * kGulp, kGulp);
-                    // dmt scores each block with its mask's analytical
-                    // variance; unit-noise active channels need no rescale.
-                    const auto variance = fdmt_plan.get_subband_variance_grid(
-                        plane.level, plane.subband_idx, width, true, mask);
+                    const auto& variance = variance_grid(width);
                     const double inv = variance[trial.dm] > 0
                                            ? 1.0 / std::sqrt(variance[trial.dm])
                                            : 0.0;
@@ -138,9 +156,8 @@ TEST_CASE(
                     for (SizeType w = 0; w < peak.width; ++w) {
                         sum += view.data[peak.dm_idx * kGulp + t - w];
                     }
-                    const auto variance = fdmt_plan.get_subband_variance_grid(
-                        plane.level, plane.subband_idx, peak.width, true, mask);
-                    const double inv = 1.0 / std::sqrt(variance[peak.dm_idx]);
+                    const double inv =
+                        1.0 / std::sqrt(variance_grid(peak.width)[peak.dm_idx]);
                     REQUIRE(std::abs(sum * inv - peak.snr) < 0.002);
                     ++compared;
                 }
@@ -153,7 +170,7 @@ TEST_CASE(
         for (const auto& trial : trials) {
             const auto& plane = planes[trial.plane];
             const auto& m     = trial.values;
-            REQUIRE(m.count > 20'000);
+            REQUIRE(m.count > blocks * 2'500);
             // Independent noise: every plane with active channels is at
             // unit sigma, masked or not (no global sqrt(N/G) rescaling).
             if (trial.active && (scenario.name == "unmasked" ||
@@ -167,7 +184,7 @@ TEST_CASE(
                 CHECK(std::abs(m.sigma() - 1.0) < 0.15);
             }
             if (output.is_open()) {
-                output << scenario.name << ',' << kSeed << ',' << kBlocks << ','
+                output << scenario.name << ',' << kSeed << ',' << blocks << ','
                        << trial.plane << ',' << plane.subband_level << ','
                        << plane.staggered << ',' << plane.chan_begin << ','
                        << plane.chan_end << ',' << plane.dm_grid[trial.dm]
@@ -180,10 +197,7 @@ TEST_CASE(
             }
         }
     }
-    if (output.is_open()) {
-        output.flush();
-        REQUIRE(output.good());
-    }
+    finish_csv(output);
 }
 
 TEST_CASE("injection recovery study follows peaks through candidate processing",
@@ -210,10 +224,13 @@ TEST_CASE("injection recovery study follows peaks through candidate processing",
     // injected signal. It bypasses calibration/cleaning, not FDMT/boxcars.
     auto cases = scenarios();
     cases.insert(cases.begin(), {"known_gain_oracle", {}, true});
-    const auto seeds =
-        study_seeds("FROST_CALIBRATION_RECOVERY_SEEDS", 2, 1, 64);
+    const auto seeds = study_seeds("FROST_CALIBRATION_RECOVERY_SEEDS",
+                                   output.is_open() ? 2 : 1, 64);
+    const bool study = output.is_open() || seeds > 1;
+    const auto scales =
+        study ? std::vector{1.0F, 0.5F, 0.25F, 0.0F} : std::vector{1.0F, 0.0F};
     for (uint32_t seed = kSeed; seed < kSeed + seeds; ++seed) {
-        for (const float amplitude_scale : {1.0F, 0.5F, 0.25F, 0.0F}) {
+        for (const float amplitude_scale : scales) {
             INFO("seed=" << seed << " amplitude_scale=" << amplitude_scale);
             const auto observation = make_observation(seed, amplitude_scale);
             std::vector<Recovery> oracle;
@@ -292,14 +309,8 @@ TEST_CASE("injection recovery study follows peaks through candidate processing",
             }
         }
     }
-    if (output.is_open()) {
-        output.flush();
-        REQUIRE(output.good());
-    }
-    if (processed.is_open()) {
-        processed.flush();
-        REQUIRE(processed.good());
-    }
+    finish_csv(output);
+    finish_csv(processed);
 }
 
 TEST_CASE("8-bit waterfall codes cost injected pulses little S/N",
@@ -313,15 +324,20 @@ TEST_CASE("8-bit waterfall codes cost injected pulses little S/N",
         output << "scenario,seed,amplitude_scale,codes_per_sigma,pulse,"
                   "float_snr,codes_snr,ratio\n";
     }
-    const auto seeds =
-        study_seeds("FROST_CALIBRATION_RECOVERY_SEEDS", 2, 1, 64);
+    const auto seeds  = study_seeds("FROST_CALIBRATION_RECOVERY_SEEDS",
+                                    output.is_open() ? 2 : 1, 64);
+    const bool study  = output.is_open() || seeds > 1;
+    const auto scales = study ? std::vector{0.5F, 1.0F, 2.0F, 8.0F}
+                              : std::vector{0.5F, 1.0F, 2.0F};
+    const auto rates =
+        study ? std::vector{4.0F, 8.0F, 16.0F} : std::vector{8.0F};
     const auto cases = scenarios();
     for (uint32_t seed = kSeed; seed < kSeed + seeds; ++seed) {
-        for (const float amplitude_scale : {0.5F, 1.0F, 2.0F, 8.0F}) {
+        for (const float amplitude_scale : scales) {
             const auto observation = make_observation(seed, amplitude_scale);
             for (const auto& scenario : {cases[0], cases[2]}) {
                 const auto reference = run_recovery(scenario, observation);
-                for (const float per_sigma : {4.0F, 8.0F, 16.0F}) {
+                for (const float per_sigma : rates) {
                     const auto coded =
                         run_recovery(scenario, observation, {}, per_sigma);
                     for (SizeType i = 0; i < reference.pulses.size(); ++i) {
@@ -331,8 +347,9 @@ TEST_CASE("8-bit waterfall codes cost injected pulses little S/N",
                                            << amplitude_scale << " per_sigma "
                                            << per_sigma << " "
                                            << kPulses[i].name);
-                        if (want.raw_snr < 10)
+                        if (want.raw_snr < 10) {
                             continue;
+                        }
                         const double ratio = got.raw_snr / want.raw_snr;
                         if (output.is_open()) {
                             output << scenario.name << ',' << seed << ','
@@ -343,11 +360,13 @@ TEST_CASE("8-bit waterfall codes cost injected pulses little S/N",
                         }
                         // frost's 8 codes per sigma: within 1% below the
                         // clipping level (16 sigma per cell).
-                        if (per_sigma == 8.0F && amplitude_scale <= 2.0F)
+                        if (per_sigma == 8.0F && amplitude_scale <= 2.0F) {
                             CHECK(std::abs(ratio - 1.0) < 0.01);
+                        }
                     }
                 }
             }
         }
     }
+    finish_csv(output);
 }

@@ -2,28 +2,32 @@
 
 Before searching, frost cleans each gulp and calibrates every channel to
 zero mean and unit noise. Two strategies are on by default; the others are
-opt-in, each with its own switch.
+opt-in, each with its own switch: an option, or a key of the
+[configuration file](configuration.md).
 
 | Strategy | Finds | Default | Switch |
 |---|---|---|---|
-| Narrow-band excision | single bright samples in one channel | on | `--clean-narrow` / `--no-clean-narrow` |
-| Broad-band excision | bright time samples across the band at DM 0 | on | `--clean-broad` / `--no-clean-broad` |
+| Narrow-band excision | single bright samples in one channel | on | `--rfi-narrow` / `--no-rfi-narrow` |
+| Broad-band excision | bright time samples across the band at DM 0 | on | `--rfi-broad` / `--no-rfi-broad` |
 | Dead channels | channels that never change | always | — |
 | Static masks | channels you name | none | `--zap-chans`, `--zap-freqs`, `--kill-file` |
-| Dropouts | blanked or dropped spectra | off | `--rfi-dropout` |
+| Dropouts | blanked or dropped spectra | off | `rfi.dropout.enabled` |
 | Channel moments | channels with outlying statistics | off | `--rfi-moments` |
 | IQRM | channels with outlying noise (Morello et al. 2022) | off | `--rfi-iqrm` |
-| Kadane along time | weak, long-lived narrow-band RFI (Men & Barr 2024) | off | `--rfi-kadane-channel` |
-| Kadane across frequency | wide-band bursts of RFI in one spectrum (Men & Barr 2024) | off | `--rfi-kadane-spectrum` |
+| Kadane along time | weak, long-lived narrow-band RFI (Men & Barr 2024) | off | `rfi.kadane_channel.enabled` |
+| Kadane across frequency | wide-band bursts of RFI in one spectrum (Men & Barr 2024) | off | `rfi.kadane_spectrum.enabled` |
 | Zero-DM subtraction | common-mode RFI (Eatough et al. 2009) | off | `--rfi-zero-dm subtract` |
 | zdot | common-mode RFI with per-channel gain (Men et al. 2019) | off | `--rfi-zero-dm zdot` |
 | Polynomial zero-DM | broadband fluctuations of changing spectral shape | off | `--rfi-zero-dm poly` |
-| Equalisation | uneven channel levels | off | `--rfi-equalize` |
+
+Each gulp is cleaned in three steps: measure every channel's level and noise
+and mask bad channels; find and replace bad samples and time samples; then
+apply the zero-DM transform and calibrate.
 
 For dirty data a good first step beyond the default is channel masking:
 
 ```bash
-frost --file obs.fil --dm-max 1000 --rfi-moments --rfi-iqrm --rfi-mask-grow 1
+frost --file obs.fil --dm-max 1000 --rfi-moments --rfi-iqrm
 ```
 
 ## Calibration
@@ -37,14 +41,16 @@ remaining band.
 
 ## Default strategies
 
-**Narrow-band excision** flags single samples more than `--rfi-tol`
+**Narrow-band excision** flags single samples more than `--rfi-thresh`
 standard deviations (default 5) from their channel's level. It is skipped
 for data with 4 or fewer bits, where a few quantisation levels make it
-meaningless.
+meaningless. A very bright burst with narrow scintles can reach the
+threshold in single samples; on a clean band, `--rfi-thresh 6` to `7` avoids
+clipping it.
 
 **Broad-band excision** averages the cleaned band at DM 0, removes a
 running baseline, and flags time samples whose band average is more than
-`--rfi-tol` standard deviations out. `--rfi-broad-boxcar-max N` also
+`--rfi-thresh` standard deviations out. `--rfi-broad-boxcar-max N` also
 searches that series with boxcars up to `N` samples wide, to catch wider
 broad-band RFI (default 1, single samples only). Each width is compared with
 its own measured noise, so slow gain fluctuations shared across the band do
@@ -52,18 +58,19 @@ not trip the wider boxcars.
 
 Every flagged time sample is replaced in every channel, so a pulse that
 crosses it loses that part of its signal. frost warns when a gulp has more
-than 5% of its time samples replaced; `-vv` logs the counts of every gulp. At
-high frequencies or low DMs, a real burst's dispersion sweep across the band
-can be only a few milliseconds, so a wide `--rfi-broad-boxcar-max` can mistake
-a bright burst for zero-DM RFI and erase it; frost warns at startup when
-`boxcar_max > 1` exceeds 25% of the minimum-DM dispersion sweep across the
-active band. Keep `--rfi-broad-boxcar-max 1` on narrow or high-frequency bands.
+than 5% of its time samples replaced; `-vv` logs the counts of every gulp.
 
-`--rfi-tol` sets the threshold of both.
+A wide `--rfi-broad-boxcar-max` can mistake a bright burst for zero-DM RFI and
+erase it when the burst sweeps the band in only a few milliseconds, as it does
+at high frequencies, in narrow bands and at low DMs. Keep the default there.
+When `--dm-min` is above 0, frost warns at startup if the widest boxcar
+exceeds 25% of the dispersion sweep at `--dm-min`.
+
+`--rfi-thresh` sets the threshold of both.
 
 ## Replacing flagged data
 
-`--rfi-fill` chooses what replaces flagged samples:
+The key `rfi.fill` chooses what replaces flagged samples:
 
 - `neighbour` (default): a flagged sample takes the value of a random clean
   sample in a nearby channel at the same time; a flagged time sample takes,
@@ -71,7 +78,7 @@ active band. Keep `--rfi-broad-boxcar-max 1` on narrow or high-frequency bands.
 - `mean`: the channel's level.
 - `noise`: Gaussian noise at the channel's level and noise.
 
-Random choices depend only on `--rfi-seed`, so a run is reproducible and
+Random choices depend only on `rfi.seed`, so a run is reproducible and
 does not depend on the number of threads.
 
 ## Static masks
@@ -93,43 +100,41 @@ To mask channels you already know are bad:
 frost --file obs.fil --zap-chans 0 15 --zap-chans 1000 1023 --zap-freqs 1420 1421
 ```
 
-Channel numbers count channels as frost reads them, which `--fswap`
-reverses. A kill file is mirrored to match, so one file serves both.
+Channel numbers count channels in the order the file stores them.
 
 ## Opt-in strategies
 
 Their thresholds are set in a [configuration file](configuration.md) under
 `[rfi.<strategy>]`.
 
-**Dropouts** (`--rfi-dropout`) flags spectra whose spread across channels
-is below `min_std_fraction` of the gulp's typical spread, plus one sample
+**Dropouts** (`rfi.dropout`) flags spectra whose spread across channels
+is below `min_std_fraction` (0.1) of the gulp's typical spread, plus one sample
 either side: blanked or dropped packets.
 
 **Channel moments** (`--rfi-moments`) computes each channel's mean,
 standard deviation, skewness, excess kurtosis and lag-1 autocorrelation
 over the gulp, and masks a channel when any of them lies more than
-`threshold` inter-quartile ranges outside the middle half of all channels.
-Each statistic can be switched off; `kurtosis_max` adds an absolute limit
-on kurtosis. Masks hold for the whole gulp.
+`threshold` (4) inter-quartile ranges outside the middle half of all channels.
+`kurtosis_max` adds an absolute limit on kurtosis (0, the default: none). Masks hold for the whole gulp.
 
 **IQRM** (`--rfi-iqrm`, Morello et al. 2022) compares each channel's noise
-with its neighbours' up to `radius` channels away and masks high-noise
-outliers. It also masks out-of-band receiver rolloff channels whose robust
+with its neighbours' up to a tenth of the band away and masks high-noise
+outliers (`threshold`, default 3). It also masks out-of-band receiver rolloff channels whose robust
 noise drops below 5% of the passband's 90th-percentile noise.
 
-`--rfi-mask-grow N` widens every channel masked by moments or IQRM by `N`
+`rfi.mask_grow = N` widens every channel masked by moments or IQRM by `N`
 channels on each side. Static masks are not grown.
 
-**Kadane along time** (`--rfi-kadane-channel`, Men & Barr 2024) finds, in
+**Kadane along time** (`rfi.kadane_channel`, Men & Barr 2024) finds, in
 each channel, the run of samples with the largest summed deviation, and
-flags it if it is significant above `threshold` and lasts at least
-`min_duration` seconds. It catches weak, slow narrow-band RFI that a
+flags it if it is significant above `threshold` (7) and lasts at least
+`min_duration` (0.05) seconds. It catches weak, slow narrow-band RFI that a
 per-sample threshold misses.
 
-**Kadane across frequency** (`--rfi-kadane-spectrum`) finds, in each
+**Kadane across frequency** (`rfi.kadane_spectrum`) finds, in each
 spectrum, the most significant run of adjacent channels, and flags it if it
-spans at least `min_bandwidth` MHz. When the run covers more than
-`whole_band_fraction` of the band, the whole spectrum is flagged.
+spans at least `min_bandwidth` (10) MHz, at the same `threshold`. When the run
+covers more than `whole_band_fraction` (0.8) of the band, the whole spectrum is flagged.
 
 ## Transforms
 
@@ -143,18 +148,18 @@ subtracts, at each time, a smooth polynomial fit across the band (degree
 fluctuations whose spectral shape changes with time, which zdot cannot. On
 wide bands such as Parkes UWL (several GHz) these otherwise add up along
 dispersion sweeps and make wide-width S/N too high; higher degrees remove more
-of them, and more of low-DM or band-limited pulses. On narrower sub-bands
-(<= 1 GHz), a lower `--rfi-zero-dm-degree` (2–4) or `--rfi-zero-dm zdot`
-avoids fitting out band-limited bursts.
+of them, and more of low-DM or band-limited pulses.
+
+As a rule, use `zdot` for bands up to about 1 GHz and `poly` for 2-3 GHz or
+more. Degree 8 follows structure about an eighth of the band wide, so on a
+narrow band it can fit and remove much of a band-limited burst; `zdot`, or a
+degree of 2 to 4, does not.
 
 ```{warning}
 All of them remove all signal at DM 0, so candidates near DM 0 become
 meaningless. They also cost S/N for low-DM, wide pulses that sweep the band
 in less than their own width.
 ```
-
-**Equalisation** (`--rfi-equalize`) rewrites every channel to a common
-level and noise.
 
 Transforms need data with at least 8 bits per sample.
 

@@ -43,35 +43,14 @@ double seconds_since(Clock::time_point start) {
 double mib(SizeType bytes) { return static_cast<double>(bytes) / 1048576.0; }
 double gib(SizeType bytes) { return static_cast<double>(bytes) / 1073741824.0; }
 
-// Bytes of one time sample of one subband: two polarisations, complex.
-SizeType subband_sample_bytes(const psrio::BasebandSource& source) {
-    const auto bits = static_cast<SizeType>(source.npol()) *
-                      static_cast<SizeType>(source.ndim()) *
-                      static_cast<SizeType>(source.nbit());
-    if (bits % 8 != 0) {
-        throw std::invalid_argument(
-            "frost baseband: a subband sample is not a whole number of bytes");
-    }
-    return bits / 8;
-}
-
 // Without a limit or a measurable pool, dmt's own default budget.
 constexpr SizeType kUnknownPoolBytes = SizeType{10} << 30U;
 
-SizeType pool_bytes(const config::PipelineConfig& cfg, const dmt::Exec& exec) {
-    if (cfg.memory_limit_mib > 0) {
-        return cfg.memory_limit_mib << 20U;
-    }
-    const auto available = exec.backend == dmt::Backend::kCPU
-                               ? available_host_memory()
-                               : available_device_memory(exec);
-    return available > 0 ? available : kUnknownPoolBytes;
-}
-
 } // namespace
 
-dmt::BasebandFormat baseband_format(const psrio::BasebandSource& source,
-                                    config::Sideband sideband) {
+dmt::BasebandFormat
+baseband::baseband_format(const psrio::BasebandSource& source,
+                          config::Sideband sideband) {
     if (sideband == config::Sideband::kUnset) {
         throw std::invalid_argument(
             "frost baseband: the sideband (upper or lower) must be given");
@@ -87,9 +66,9 @@ dmt::BasebandFormat baseband_format(const psrio::BasebandSource& source,
 }
 
 dmt::CohFDMTBoxcarConfig
-make_cohfdmt_config(const config::PipelineConfig& cfg,
-                    const psrio::BasebandSource& source,
-                    SizeType max_memory_bytes) {
+baseband::make_cohfdmt_config(const config::PipelineConfig& cfg,
+                              const psrio::BasebandSource& source,
+                              SizeType max_memory_bytes) {
     dmt::CohFDMTBoxcarConfig out;
     auto& c            = out.cfdmt;
     c.f_center         = static_cast<float>(source.center_frequency());
@@ -113,7 +92,7 @@ make_cohfdmt_config(const config::PipelineConfig& cfg,
     b.peak_mode        = cfg.search.peak_mode;
     b.max_candidates   = cfg.search.max_candidates;
     b.max_cands_per_dm = cfg.search.max_cands_per_dm;
-    b.overflow_policy = engine::dmt_overflow_policy(cfg.search.overflow_policy);
+    b.overflow_policy  = engine::kOverflowPolicy;
     return out;
 }
 
@@ -123,7 +102,7 @@ public:
         : m_cfg(validated(cfg)),
           m_source(source),
           m_exec(engine::execution(m_cfg.dedisp)),
-          m_slot(subband_sample_bytes(source)),
+          m_slot(baseband::subband_sample_bytes(source)),
           m_groups(source.group_nchans(kRecorded)),
           m_engine(build_engine()),
           m_postprocess(m_cfg.search, postprocess_layout()) {
@@ -256,13 +235,15 @@ private:
     std::optional<dmt::CohFDMTBoxcarConfig>
     plan_engine(float useful, bool last, bool& host_limited) {
         host_limited      = false;
-        const auto pool   = pool_bytes(m_cfg, m_exec);
+        const auto known  = engine::memory_pool_bytes(m_cfg);
+        const auto pool   = known != 0 ? known : kUnknownPoolBytes;
         const auto target = pool - (pool / 10);
         const auto postproc =
             search::CandidatePostprocessPlan::estimate_memory(m_cfg.search);
         auto budget = target;
         for (int attempt = 0; attempt < 4; ++attempt) {
-            auto config = make_cohfdmt_config(m_cfg, m_source, budget);
+            auto config =
+                baseband::make_cohfdmt_config(m_cfg, m_source, budget);
             config.cfdmt.min_useful_fraction = useful;
             const auto est =
                 dmt::algorithms::CohFDMTBoxcar::estimate_plan(config, m_exec);
@@ -377,6 +358,9 @@ private:
         if (m_exec.backend != dmt::Backend::kCPU) {
             m_queue.emplace(m_exec.backend, m_exec.device);
             m_upload.emplace(m_exec.backend, m_exec.device, block_bytes);
+            for (std::size_t g = 0; g < ngroups; ++g) {
+                m_staging_spans.push_back(m_upload->host(g));
+            }
             m_profile.device_upload_reserved_bytes = m_upload->device_bytes();
             return;
         }
@@ -410,8 +394,9 @@ private:
             total += s.size();
         }
 #ifdef FROST_ENABLE_GPU
-        if (m_upload)
+        if (m_upload) {
             total += m_upload->device_bytes(); // pinned staging
+        }
 #endif
         return total;
     }
@@ -616,24 +601,6 @@ private:
         // dmt rebuilds its noise tables whenever the mask changes.
         if (!std::ranges::equal(channel, m_last_mask)) {
             ++m_mask_changes;
-            if (spdlog::should_log(spdlog::level::debug)) {
-                const auto killed = [](std::span<const std::uint8_t> m,
-                                       SizeType c) {
-                    return c < m.size() && m[c] == 0;
-                };
-                SizeType masked  = 0;
-                SizeType changed = 0;
-                const auto n     = std::max(channel.size(), m_last_mask.size());
-                for (SizeType c = 0; c < n; ++c) {
-                    const bool now    = killed(channel, c);
-                    const bool before = killed(m_last_mask, c);
-                    masked += now ? 1 : 0;
-                    changed += now != before ? 1 : 0;
-                }
-                spdlog::debug("Channel mask at sample {}: {} channels masked, "
-                              "{} changed",
-                              m_position, masked, changed);
-            }
             m_last_mask.assign(channel.begin(), channel.end());
         }
         if (!channel.empty()) {
@@ -653,32 +620,26 @@ private:
     dmt::CandidateResultView run_engine(SizeType valid, bool tail) {
         const auto mask = block_mask();
         auto t          = Clock::now();
-#ifdef FROST_ENABLE_GPU
-        if (m_upload) {
-            std::vector<std::span<std::uint8_t>> spans(m_groups.size());
-            for (std::size_t g = 0; g < m_groups.size(); ++g)
-                spans[g] = m_upload->host(g);
-            extract(spans, valid);
-            m_extract_s += seconds_since(t);
-            m_profile.read_s  = m_prefetch->read_seconds() + m_extract_s;
-            t                 = Clock::now();
-            const auto stream = m_queue->stream();
-            const auto groups = m_upload->upload(stream);
-            const auto view =
-                tail ? m_engine.execute_tail(groups, valid, mask, stream)
-                     : m_engine.execute(groups, mask, stream);
-            m_profile.dedisp_s += seconds_since(t);
-            return view;
-        }
-#endif
         extract(m_staging_spans, valid);
         m_extract_s += seconds_since(t);
         m_profile.read_s = m_prefetch->read_seconds() + m_extract_s;
         t                = Clock::now();
-        const std::span<const std::span<const std::uint8_t>> in(
-            m_staging_const_spans);
-        const auto view = tail ? m_engine.execute_tail(in, valid, mask)
-                               : m_engine.execute(in, mask);
+        // The stream follows on a GPU only.
+        const auto search = [&](const auto& groups, auto... stream) {
+            return tail ? m_engine.execute_tail(groups, valid, mask, stream...)
+                        : m_engine.execute(groups, mask, stream...);
+        };
+        dmt::CandidateResultView view;
+#ifdef FROST_ENABLE_GPU
+        if (m_upload) {
+            const auto stream = m_queue->stream();
+            view              = search(m_upload->upload(stream), stream);
+        }
+#endif
+        if (!m_staging.empty()) {
+            view = search(std::span<const std::span<const std::uint8_t>>(
+                m_staging_const_spans));
+        }
         m_profile.dedisp_s += seconds_since(t);
         return view;
     }
@@ -712,12 +673,9 @@ private:
         }
         dmt::CandidateResultView owned = view;
         owned.candidates               = m_filtered;
-        // The engine counts output samples over the stream; a later block
-        // never reports a peak before what it has searched.
-        const auto searched =
+        m_profile.samples_searched =
             static_cast<SizeType>(m_engine.get_searched_nsamps());
-        m_profile.samples_searched = searched;
-        const auto processed       = postprocess(owned, searched, final);
+        const auto processed = postprocess(owned, final);
         m_profile.cluster_s += processed.cluster_s;
         m_profile.dedup_s += processed.dedup_s;
         m_profile.peak_pending_candidates = std::max(
@@ -728,23 +686,19 @@ private:
         }
         m_profile.write_s += seconds_since(t);
         m_profile.candidates += processed.candidates.size();
-        for (const auto& giant : processed.candidates) {
-            if (search::giant_boxcar_width(giant) >= kWideBoxcarSamples) {
-                ++m_profile.wide_boxcars;
-            }
-        }
     }
 
     // The shared overflow message names intensity remedies (gulp length);
     // a baseband run has none, so its remedies replace them.
-    search::CandidatePostprocessResult postprocess(
-        const dmt::CandidateResultView& owned, SizeType searched, bool final) {
+    search::CandidatePostprocessResult
+    postprocess(const dmt::CandidateResultView& owned, bool final) {
         try {
             // No channel mask: baseband searches only the full band
             // (validate_baseband() rejects subband_levels), and the sub-band
             // sliver skip never applies to level 0.
-            return m_postprocess.execute(owned, searched, owned.input_nsamps,
-                                         final, searched);
+            return m_postprocess.execute(
+                owned, m_profile.samples_searched, final,
+                static_cast<SizeType>(m_engine.get_candidate_frontier()));
         } catch (const std::runtime_error& e) {
             constexpr std::string_view kOverflow =
                 "Pending candidate capacity exceeded";
@@ -753,10 +707,10 @@ private:
             }
             throw std::runtime_error(
                 "Pending candidate capacity exceeded; increase "
-                "--max-pending-candidates or reduce candidate production (a "
-                "higher --detect-thresh, a smaller --boxcar-max or a "
-                "narrower DM range); --max-pending-candidates 0 means "
-                "--max-candidates, at most 1048576");
+                "search.max_pending_candidates or reduce candidate production "
+                "(a higher --detect-thresh, a smaller --boxcar-max or a "
+                "narrower DM range); search.max_pending_candidates 0 means "
+                "max_candidates, at most 1048576");
         }
     }
 
@@ -855,7 +809,7 @@ private:
     std::vector<std::span<std::uint8_t>> m_staging_spans;
     std::vector<std::span<const std::uint8_t>> m_staging_const_spans;
 #ifdef FROST_ENABLE_GPU
-    std::optional<device::WaterfallBuffer> m_queue;
+    std::optional<device::DeviceQueue> m_queue;
     std::optional<device::BasebandUpload> m_upload;
 #endif
     std::optional<baseband::BasebandRfi> m_rfi;

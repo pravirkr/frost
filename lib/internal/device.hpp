@@ -19,6 +19,8 @@
 #include <frost/common/policies.hpp>
 #include <frost/prepare/rfi.hpp>
 
+#include "lib/internal/rfi_shared.hpp"
+
 namespace frost::pipeline::device {
 
 SizeType available_memory(dmt::Backend backend, int device_id);
@@ -26,7 +28,7 @@ SizeType available_memory(dmt::Backend backend, int device_id);
 /**
  * Absolute margin, in noise units, for device float passes that are not
  * bit-exact with `RFICleaner` under `-ffast-math` / `-use_fast_math`:
- * polynomial zero-DM, `fill=noise`, subtract, zdot and equalise.
+ * polynomial zero-DM, `fill=noise`, subtract and zdot.
  */
 inline constexpr float kFloatFillAbsTol = 1.0e-3F;
 
@@ -37,7 +39,7 @@ inline constexpr float kFloatFillAbsTol = 1.0e-3F;
  * rows are refilled from up to `halo` samples away), calibrated, freed of
  * the polynomial zero-DM fit and quantised. `chunk` is 0 when the
  * configuration needs whole-window output moments first (zero-DM subtract
- * or zdot, equalise): then the whole float block is kept and quantised.
+ * or zdot): then the whole float block is kept and quantised.
  */
 struct CodesChunk {
     SizeType chunk = 0;
@@ -47,17 +49,11 @@ struct CodesChunk {
 inline CodesChunk codes_chunk(const prepare::rfi::RfiConfig& cfg,
                               float baseline_length,
                               double tsamp) {
-    const bool transform = cfg.zero_dm == prepare::rfi::ZeroDMMode::kSubtract ||
-                           cfg.zero_dm == prepare::rfi::ZeroDMMode::kZdot ||
-                           cfg.equalize;
-    // DeviceRfi's time-fill radius: a quarter of the broad-band smoothing
-    // radius, half a calibration window.
-    const double window = static_cast<double>(baseline_length) / tsamp;
-    const SizeType smooth =
-        std::max<SizeType>(static_cast<SizeType>(window / 2), 1);
     CodesChunk out;
-    out.halo  = std::max<SizeType>(smooth / 4, 1);
-    out.chunk = transform ? 0 : std::max<SizeType>(16384, 4 * out.halo);
+    out.halo  = prepare::rfi::detail::time_fill_radius(baseline_length, tsamp);
+    out.chunk = prepare::rfi::detail::transforms_samples(cfg.zero_dm)
+                    ? 0
+                    : std::max<SizeType>(16384, 4 * out.halo);
     return out;
 }
 
@@ -162,30 +158,20 @@ private:
 };
 
 /** Owns the pipeline's device queue. */
-class WaterfallBuffer {
+class DeviceQueue {
 public:
-    WaterfallBuffer(dmt::Backend backend, int device_id);
-    ~WaterfallBuffer();
-    WaterfallBuffer(WaterfallBuffer&&) noexcept;
-    WaterfallBuffer& operator=(WaterfallBuffer&&) noexcept;
-    WaterfallBuffer(const WaterfallBuffer&)            = delete;
-    WaterfallBuffer& operator=(const WaterfallBuffer&) = delete;
+    DeviceQueue(dmt::Backend backend, int device_id);
+    ~DeviceQueue();
+    DeviceQueue(DeviceQueue&&) noexcept;
+    DeviceQueue& operator=(DeviceQueue&&) noexcept;
+    DeviceQueue(const DeviceQueue&)            = delete;
+    DeviceQueue& operator=(const DeviceQueue&) = delete;
     dmt::Stream stream() const;
 
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };
-
-/**
- * Host copy of the CPU broad-band detector, compiled with the host
- * fast-math flags so a `boxcar_max > 1` widening matches `RFICleaner`.
- */
-SizeType broadband_time_flags(std::vector<float> series,
-                              SizeType smooth_radius,
-                              float threshold,
-                              SizeType boxcar_max,
-                              std::span<uint8_t> flags);
 
 /**
  * Pinned host staging and device copies of one baseband search block, one
@@ -232,7 +218,6 @@ public:
     [[nodiscard]] dmt::DeviceSpan<float> device();
     /** Copies the first `host.size()` floats to `host` and synchronises. */
     void download(std::span<float> host, dmt::Stream stream);
-    [[nodiscard]] SizeType device_bytes() const noexcept;
 
 private:
     class Impl;

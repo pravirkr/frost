@@ -219,7 +219,11 @@ SubbandDedupPlan::groups(std::span<const Giant> candidates,
     }
 
     std::vector<SizeType> group_of(n);
-    if (m_mode == SubbandDedupMode::kTransitive) {
+    if (m_mode == ClusterMode::kOff) {
+        std::iota(group_of.begin(), group_of.end(), SizeType{0});
+        return group_of;
+    }
+    if (m_mode == ClusterMode::kChain) {
         // Union-find over every matching pair: a quarter reaches the full
         // band through the half it nests in, and a nested row matching two
         // wide rows joins them (on real data mostly DM wings of one pulse).

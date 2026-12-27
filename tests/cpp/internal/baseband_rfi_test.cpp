@@ -1,11 +1,16 @@
 #include "lib/internal/baseband_rfi.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <random>
+#include <span>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <dmt/algorithms/baseband_filterbank.hpp>
 #include <dmt/common/baseband.hpp>
 #include <dmt/common/plans.hpp>
@@ -26,6 +31,33 @@ dmt::BasebandFormat format(SizeType nbits, bool is_signed, bool msb_first) {
     f.is_signed = is_signed;
     f.msb_first = msb_first;
     return f;
+}
+
+// Eight subbands of 1 MHz, recorded from the top of the band down.
+psrio::BasebandSource make_source() {
+    psrio::BasebandHeader hdr;
+    hdr.npol             = 2;
+    hdr.nchan            = 8;
+    hdr.nbit             = 8;
+    hdr.ndim             = 2;
+    hdr.samples_signed   = true;
+    hdr.tsamp            = 1.0E-6;
+    hdr.fch1             = 403.5;
+    hdr.foff             = -1.0;
+    hdr.bandwidth        = -8.0;
+    hdr.center_frequency = 400.0;
+    return psrio::BasebandSource(
+        psrio::MemoryBaseband(hdr, std::vector<std::byte>(8 * 4 * 1024)));
+}
+
+frost::config::PipelineConfig make_config() {
+    frost::config::PipelineConfig cfg;
+    cfg.baseband.sideband = frost::config::Sideband::kLower;
+    cfg.baseband.tsamp    = 32.0F;
+    cfg.dedisp.dm_min     = 30.0F;
+    cfg.dedisp.dm_max     = 40.0F;
+    cfg.search.boxcar_max = 32;
+    return cfg;
 }
 
 } // namespace
@@ -88,19 +120,7 @@ TEST_CASE("GUPPI 8-bit bytes decode as two's complement, real first",
 
 TEST_CASE("RFI view geometry tiles BasebandFilterbank for odd and even n_p",
           "[baseband][rfi]") {
-    psrio::BasebandHeader hdr;
-    hdr.npol             = 2;
-    hdr.nchan            = 8;
-    hdr.nbit             = 8;
-    hdr.ndim             = 2;
-    hdr.samples_signed   = true;
-    hdr.tsamp            = 1.0E-6;
-    hdr.fch1             = 403.5;
-    hdr.foff             = -1.0;
-    hdr.bandwidth        = -8.0;
-    hdr.center_frequency = 400.0;
-    std::vector<std::byte> bytes(8 * 4 * 1024);
-    psrio::BasebandSource source(psrio::MemoryBaseband(hdr, std::move(bytes)));
+    const auto source = make_source();
 
     for (const SizeType n_p :
          {SizeType{1}, SizeType{3}, SizeType{5}, SizeType{15}, SizeType{64}}) {
@@ -130,27 +150,10 @@ TEST_CASE("RFI view geometry tiles BasebandFilterbank for odd and even n_p",
 
 TEST_CASE("an RFI analysis too short for a view row reports no cleaning",
           "[baseband][rfi]") {
-    psrio::BasebandHeader hdr;
-    hdr.npol             = 2;
-    hdr.nchan            = 8;
-    hdr.nbit             = 8;
-    hdr.ndim             = 2;
-    hdr.samples_signed   = true;
-    hdr.tsamp            = 1.0E-6;
-    hdr.fch1             = 403.5;
-    hdr.foff             = -1.0;
-    hdr.bandwidth        = -8.0;
-    hdr.center_frequency = 400.0;
-    const psrio::BasebandSource source(
-        psrio::MemoryBaseband(hdr, std::vector<std::byte>(8 * 4 * 1024)));
-    frost::config::PipelineConfig cfg;
-    cfg.baseband.sideband = frost::config::Sideband::kLower;
-    cfg.baseband.tsamp    = 32.0F;
-    cfg.dedisp.dm_min     = 30.0F;
-    cfg.dedisp.dm_max     = 40.0F;
-    cfg.search.boxcar_max = 32;
+    const auto source = make_source();
+    const auto cfg    = make_config();
     const dmt::plans::CohFDMTPlan plan(
-        frost::pipeline::make_cohfdmt_config(cfg, source, 0).cfdmt);
+        frost::pipeline::baseband::make_cohfdmt_config(cfg, source, 0).cfdmt);
     const std::vector<std::uint64_t> groups{8};
     frost::pipeline::baseband::BasebandRfi rfi(cfg, source, plan, {}, groups,
                                                plan.get_stride_nsamps());
@@ -169,4 +172,111 @@ TEST_CASE("an RFI analysis too short for a view row reports no cleaning",
     // The recorder's gap is still handed back for filling.
     REQUIRE(spans.size() == 1);
     CHECK(spans[0].count == 1);
+}
+
+TEST_CASE("a recorder gap in clean data is filled with matching noise",
+          "[baseband][rfi]") {
+    const auto source     = make_source();
+    auto cfg              = make_config();
+    cfg.rfi.broad.enabled = false;
+    const dmt::plans::CohFDMTPlan plan(
+        frost::pipeline::baseband::make_cohfdmt_config(cfg, source, 0).cfdmt);
+    const std::vector<std::uint64_t> groups{8};
+    frost::pipeline::baseband::BasebandRfi rfi(cfg, source, plan, {}, groups,
+                                               plan.get_stride_nsamps());
+    std::mt19937 rng(7);
+    std::normal_distribution<float> noise(0.0F, 8.0F);
+    for (auto& v : rfi.staging(0)) {
+        v = static_cast<std::uint8_t>(
+            static_cast<std::int8_t>(std::clamp(noise(rng), -127.0F, 127.0F)));
+    }
+    const std::vector<psrio::SampleSpan> gap{{10, 5}};
+    const auto spans = rfi.analyse(0, rfi.view().block, gap, {});
+    REQUIRE(rfi.totals().rows_flagged == 0);
+    REQUIRE(spans.size() == 1);
+    CHECK(rfi.totals().samples_noise == 5);
+    CHECK(rfi.totals().stats_s > 0.0);
+
+    std::vector<std::byte> filled(4096 * 4);
+    rfi.fill(0, 0, filled.data(), 4096);
+    double sum2 = 0.0;
+    for (const auto b : filled) {
+        const auto v = static_cast<double>(std::to_integer<std::int8_t>(b));
+        sum2 += v * v;
+    }
+    CHECK_THAT(std::sqrt(sum2 / static_cast<double>(filled.size())),
+               Catch::Matchers::WithinAbs(8.0, 0.5));
+}
+
+TEST_CASE("each search block masks the channels flagged where it reads",
+          "[baseband][rfi]") {
+    using frost::pipeline::baseband::BasebandRfi;
+    const auto source       = make_source();
+    auto cfg                = make_config();
+    cfg.rfi.broad.enabled   = false;
+    cfg.rfi.moments.enabled = true;
+    const dmt::plans::CohFDMTPlan plan(
+        frost::pipeline::baseband::make_cohfdmt_config(cfg, source, 0).cfdmt);
+    const std::vector<std::uint64_t> groups{8};
+    BasebandRfi rfi(cfg, source, plan, {}, groups, plan.get_stride_nsamps());
+    const auto block = rfi.view().block;
+    const auto n_p   = plan.get_n_p();
+    CHECK(rfi.memory().host <=
+          BasebandRfi::estimate_memory(cfg, source, {}, groups, n_p,
+                                       plan.get_stride_nsamps())
+              .host);
+
+    // Noise, with recorded subband `loud` pulsing for a quarter of the time.
+    std::mt19937 rng(5);
+    std::normal_distribution<float> noise(0.0F, 8.0F);
+    const auto stage = [&](SizeType loud) {
+        auto bytes = rfi.staging(0);
+        for (SizeType m = 0; m < 8; ++m) {
+            for (SizeType i = 0; i < block * 4; ++i) {
+                const bool on = m == loud && (i / 4 / (block / 64)) % 4 == 0;
+                const float v = noise(rng) * (on ? 4.0F : 1.0F);
+                bytes[(m * block * 4) + i] = static_cast<std::uint8_t>(
+                    static_cast<std::int8_t>(std::clamp(v, -127.0F, 127.0F)));
+            }
+        }
+    };
+    // Killed channels of recorded subband `m`; the plan runs from the bottom.
+    const auto killed = [&](std::span<const std::uint8_t> mask, SizeType m) {
+        return std::ranges::count(mask.subspan((7 - m) * n_p, n_p), 0);
+    };
+    const auto flagged_a_channel = [&] {
+        const auto& report = rfi.totals().last;
+        return report.chans_masked > report.chans_zapped;
+    };
+    const std::vector<psrio::SampleSpan> gap{{10, 5}};
+    stage(2);
+    (void)rfi.analyse(0, block, gap, {});
+    REQUIRE(flagged_a_channel());
+    stage(5);
+    (void)rfi.analyse(rfi.view().stride, block, {}, {});
+    REQUIRE(flagged_a_channel());
+
+    // Noise depends on the stream sample alone, not on how it is asked for.
+    std::vector<std::byte> whole(64 * 4);
+    std::vector<std::byte> parts(64 * 4);
+    rfi.fill(3, 1000, whole.data(), 64);
+    rfi.fill(3, 1000, parts.data(), 20);
+    rfi.fill(3, 1020, parts.data() + (20 * 4), 44);
+    CHECK(whole == parts);
+    CHECK(std::ranges::count(whole, whole[0]) < 64);
+
+    std::vector<SizeType> offsets(8, 0);
+    const auto both = rfi.plan_mask(0, offsets, 2 * block);
+    REQUIRE(both.size() == 8 * n_p);
+    CHECK(killed(both, 2) > 0);
+    CHECK(killed(both, 5) > 0);
+    CHECK(killed(both, 3) == 0);
+    // Subband 2 reads past its RFI, subband 5 still before its own.
+    offsets[2]          = 4 * block;
+    const auto too_late = rfi.plan_mask(0, offsets, 100);
+    CHECK(too_late.empty());
+    // Once every offset has passed an analysis, it is forgotten.
+    offsets[2] = 0;
+    CHECK(rfi.plan_mask(4 * block, offsets, 100).empty());
+    CHECK(rfi.plan_mask(0, offsets, 2 * block).empty());
 }

@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -225,7 +226,7 @@ TEST_CASE("Seeded subband dedup does not bridge two wide events through a "
               .execute(std::vector<Giant>{early, narrow, late}, kTol, kTsamp)
               .size() == 1);
 
-    const SubbandDedupPlan plan(frost::search::SubbandDedupMode::kSeeded);
+    const SubbandDedupPlan plan(frost::search::ClusterMode::kSeeded);
 
     for (const auto& input : {std::vector<Giant>{early, narrow, late},
                               std::vector<Giant>{narrow, late, early}}) {
@@ -256,7 +257,7 @@ TEST_CASE("Seeded subband dedup still joins nested extents into the full "
     auto low  = band(9.0F, 5000, kDm, 1000.0F, 1064.0F, 0, 15);
     auto high = band(10.0F, shifted_sample(5000, kDm, 1000.0F, 1192.0F), kDm,
                      1192.0F, 1256.0F, 48, 63);
-    const SubbandDedupPlan plan(frost::search::SubbandDedupMode::kSeeded);
+    const SubbandDedupPlan plan(frost::search::ClusterMode::kSeeded);
     const auto merged =
         plan.execute(std::vector<Giant>{low, wide, high}, kTol, kTsamp);
     REQUIRE(merged.size() == 1);
@@ -469,4 +470,14 @@ TEST_CASE("Subband dedup aligns a narrow row at any DM between the rows' DMs",
         uwl(31.6F, 130009, 411.135F, 1536.0F, 3200.0F, 1664, 4991, 64);
     CHECK(plan.execute(std::vector<Giant>{wide, same_dm}, tol, kTs).size() ==
           2);
+}
+
+TEST_CASE("sub-band geometry helpers reject non-finite input",
+          "[subband][robust]") {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(subband_dm_step(700.0F, 1400.0F, 1.0e-3F) > 0.0);
+    CHECK(subband_dm_step(700.0F, 1400.0F, nan) == 0.0);
+    CHECK(subband_dm_step(nan, 1400.0F, 1.0e-3F) == 0.0);
+    CHECK(subband_dm_step(700.0F, nan, 1.0e-3F) == 0.0);
+    CHECK(subband_time_shift_samples(100.0F, 1400.0F, 700.0F, nan) == 0.0);
 }

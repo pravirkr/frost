@@ -11,7 +11,6 @@
 #include <psrio/formats/memory.hpp>
 #include <unistd.h>
 
-#include <frost/pipeline/benchmark.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
 namespace frost::pipeline {
@@ -100,7 +99,8 @@ std::vector<uint8_t> make_samples() {
 std::string workload_text(bool async_io) {
     return fmt::format(
         "benchmark: {} channels, 8-bit, tsamp {:.6g} s, {} samples (33 s), "
-        "f0 {:.1f} MHz, df {:.1f} MHz, DM 0-1000, boxcar_max 4096, wtsp 2, "
+        "f0 {:.1f} MHz, df {:.1f} MHz, DM 0-1000 (loss 0.1), "
+        "boxcar_max 4096, wtsp 2, "
         "threshold 6, baseline 2 s, RFI off, async_io {}, "
         "noise seed {:#x}, injected DM {} width {} at sample {}\n",
         kNChan, kTsamp, kNSamps, kF0, kDf, async_io ? "on" : "off", kNoiseSeed,
@@ -119,21 +119,18 @@ BenchmarkReport run_benchmark(const config::PipelineConfig& user) {
     cfg.async_io         = user.async_io;
     cfg.verbosity        = user.verbosity;
 
-    cfg.rfi.narrow.enabled      = false;
-    cfg.rfi.broad.enabled       = false;
-    cfg.dedisp.dm_min           = 0.0F;
-    cfg.dedisp.dm_max           = 1000.0F;
-    cfg.dedisp.dm_max_snr_loss  = 0.10F;
-    cfg.dedisp.dm_pulse_width   = 40.0F;
-    cfg.search.boxcar_max       = 4096;
-    cfg.search.max_candidates   = 131'072;
-    cfg.search.max_cands_per_dm = 4096;
-    cfg.search.overflow_policy  = dmt::OverflowPolicy::kDropNew;
-    cfg.search.wtsp             = 2.0F;
-    cfg.search.detect_thresh    = 6.0F;
-    cfg.nsamps_gulp             = 262144;
-    cfg.baseline_length         = 2.0F;
-    cfg.profile                 = true;
+    cfg.rfi.narrow.enabled     = false;
+    cfg.rfi.broad.enabled      = false;
+    cfg.dedisp.dm_min          = 0.0F;
+    cfg.dedisp.dm_max          = 1000.0F;
+    cfg.dedisp.dm_max_snr_loss = 0.10F;
+    cfg.dedisp.dm_pulse_width  = 40.0F;
+    cfg.search.boxcar_max      = 4096;
+    cfg.search.max_candidates  = 131'072;
+    cfg.search.wtsp            = 2.0F;
+    cfg.search.detect_thresh   = 6.0F;
+    cfg.nsamps_gulp            = 262144;
+    cfg.baseline_length        = 2.0F;
 
     // The benchmark writes candidates only to keep the writer in the profile.
     // Give it a private directory: the user's `--output-dir` may hold a real

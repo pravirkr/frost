@@ -12,12 +12,10 @@ if(FROST_GPU_BACKEND)
   if(FROST_LIBRARY_GPU_SOURCES STREQUAL "")
     message(FATAL_ERROR "A GPU backend was selected, but lib/cuda has no .cu sources.")
   endif()
-  if(NOT FROST_LIBRARY_GPU_SOURCES STREQUAL "")
-    set_source_files_properties(
-      ${FROST_LIBRARY_GPU_SOURCES} PROPERTIES LANGUAGE ${FROST_GPU_BACKEND}
-    )
-    list(APPEND FROST_LIBRARY_ALL_SOURCES ${FROST_LIBRARY_GPU_SOURCES})
-  endif()
+  set_source_files_properties(
+    ${FROST_LIBRARY_GPU_SOURCES} PROPERTIES LANGUAGE ${FROST_GPU_BACKEND}
+  )
+  list(APPEND FROST_LIBRARY_ALL_SOURCES ${FROST_LIBRARY_GPU_SOURCES})
 endif()
 
 add_library(${FROST_LIBRARY_NAME} ${FROST_LIBRARY_ALL_SOURCES})
@@ -81,8 +79,6 @@ target_link_libraries(
   ${FROST_LIBRARY_NAME}
   PUBLIC psrio::psrio dmt::dmt
   PRIVATE $<BUILD_INTERFACE:${FROST_COMPILE_OPTIONS}>
-          $<BUILD_INTERFACE:CLI11::CLI11>
-          $<BUILD_INTERFACE:xsimd>
           $<BUILD_INTERFACE:tomlplusplus>
           $<BUILD_INTERFACE:HighFive::HighFive>
           $<BUILD_INTERFACE:fmt::fmt-header-only>
@@ -127,7 +123,9 @@ endif()
 # GPU options and libraries (FROST_GPU_LIBRARIES, see cmake/frostGPU.cmake).
 # Private: a static frost still carries them onto the consumer's link line.
 if(FROST_GPU_BACKEND)
-  target_link_libraries(${FROST_LIBRARY_NAME} PRIVATE ${FROST_GPU_OPTIONS} ${FROST_GPU_LIBRARIES})
+  target_link_libraries(
+    ${FROST_LIBRARY_NAME} PRIVATE $<BUILD_INTERFACE:${FROST_GPU_OPTIONS}> ${FROST_GPU_LIBRARIES}
+  )
 endif()
 
 # In-tree white-box access. This target is deliberately not exported: only

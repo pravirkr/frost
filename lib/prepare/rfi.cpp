@@ -181,10 +181,9 @@ void detail::validate_cleaner(const RfiConfig& cfg,
                               float baseline_length) {
     cfg.validate();
     validate_layout(layout, baseline_length);
-    if ((cfg.zero_dm != ZeroDMMode::kOff || cfg.equalize) &&
-        !is_floating(layout.dtype) && bits_of(layout.dtype) < 8) {
-        throw std::invalid_argument(
-            "RFI: zero_dm and equalize need >= 8-bit data");
+    if (cfg.zero_dm != ZeroDMMode::kOff && !is_floating(layout.dtype) &&
+        bits_of(layout.dtype) < 8) {
+        throw std::invalid_argument("RFI: zero_dm needs >= 8-bit data");
     }
     if ((cfg.kadane_spectrum.enabled || !cfg.zap_freqs.empty()) &&
         layout.df == 0.0) {

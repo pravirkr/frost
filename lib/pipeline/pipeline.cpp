@@ -7,6 +7,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,7 @@
 
 #include <dmt/algorithms/fdmt_boxcar.hpp>
 #include <dmt/common/backend.hpp>
+#include <dmt/common/types.hpp>
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
 
@@ -29,7 +31,6 @@
 #include "lib/internal/device.hpp"
 #endif
 #include "lib/internal/engine_config.hpp"
-#include "lib/internal/file_ledger.hpp"
 #include "lib/internal/prefetch.hpp"
 #include "lib/internal/psrfits_raw.hpp"
 #include "lib/internal/rfi_shared.hpp"
@@ -81,16 +82,6 @@ void quantise_waterfall(std::span<const float> waterfall,
 
 } // namespace
 
-FrequencyAxis data_frequency_axis(const psrio::BlockSource& data_source) {
-    FrequencyAxis axis{.f0 = data_source.fch1(), .df = data_source.foff()};
-    const auto nchans = static_cast<SizeType>(data_source.nchans());
-    if (data_source.fswap_enabled() && nchans > 0) {
-        axis.f0 += static_cast<double>(nchans - 1) * axis.df;
-        axis.df = -axis.df;
-    }
-    return axis;
-}
-
 prepare::rfi::BlockLayout
 rfi_block_layout(const psrio::BlockSource& data_source, SizeType capacity) {
     prepare::rfi::BlockLayout layout;
@@ -98,9 +89,8 @@ rfi_block_layout(const psrio::BlockSource& data_source, SizeType capacity) {
     layout.max_nsamps = capacity;
     layout.dtype      = to_data_type(data_source.sample_type());
     layout.tsamp      = data_source.tsamp();
-    const auto axis   = data_frequency_axis(data_source);
-    layout.f0         = axis.f0;
-    layout.df         = axis.df;
+    layout.f0         = data_source.fch1();
+    layout.df         = data_source.foff();
     return layout;
 }
 
@@ -120,9 +110,9 @@ SizeType subband_plane_count(SizeType levels) {
     return planes;
 }
 
-SizeType search_call_capacity(const config::SearchConfig& cfg, SizeType rows) {
-    if (cfg.subband_levels == 0 ||
-        cfg.overflow_policy != dmt::OverflowPolicy::kKeepBrightest) {
+SizeType engine::search_call_capacity(const config::SearchConfig& cfg,
+                                      SizeType rows) {
+    if (cfg.subband_levels == 0) {
         return cfg.max_candidates;
     }
     return std::max(cfg.max_candidates, rows * cfg.max_cands_per_dm);
@@ -130,14 +120,13 @@ SizeType search_call_capacity(const config::SearchConfig& cfg, SizeType rows) {
 
 SizeType resolve_search_capacity(config::PipelineConfig& cfg,
                                  const psrio::BlockSource& data_source) {
-    if (cfg.search.subband_levels == 0 ||
-        cfg.search.overflow_policy != dmt::OverflowPolicy::kKeepBrightest) {
+    if (cfg.search.subband_levels == 0) {
         return cfg.search.max_candidates;
     }
     const auto plan =
         make_dmt_fdmt_plan(make_dedisp_plan_config(cfg, data_source));
     cfg.search.max_candidates =
-        search_call_capacity(cfg.search, engine::searched_rows(plan));
+        engine::search_call_capacity(cfg.search, engine::searched_rows(plan));
     return cfg.search.max_candidates;
 }
 
@@ -147,9 +136,8 @@ make_dedisp_plan_config(const config::PipelineConfig& cfg,
     DedispPlanConfig dd;
     dd.nchans               = static_cast<SizeType>(data_source.nchans());
     dd.dt                   = static_cast<float>(data_source.tsamp());
-    const auto axis         = data_frequency_axis(data_source);
-    dd.f0                   = static_cast<float>(axis.f0);
-    dd.df                   = static_cast<float>(axis.df);
+    dd.f0                   = static_cast<float>(data_source.fch1());
+    dd.df                   = static_cast<float>(data_source.foff());
     dd.dm_min               = cfg.dedisp.dm_min;
     dd.dm_max               = cfg.dedisp.dm_max;
     dd.dm_pulse_width       = cfg.dedisp.dm_pulse_width;
@@ -168,10 +156,9 @@ using engine::fdmt_kill_mask;
 
 // Lower edge of the lowest channel: no candidate's band starts below it.
 double band_bottom_mhz(const psrio::BlockSource& ds) {
-    const auto axis   = data_frequency_axis(ds);
     const auto nchans = static_cast<double>(ds.nchans());
-    const double last = axis.f0 + ((nchans - 1.0) * axis.df);
-    return std::min(axis.f0, last) - (0.5 * std::abs(axis.df));
+    const double last = ds.fch1() + ((nchans - 1.0) * ds.foff());
+    return std::min(ds.fch1(), last) - (0.5 * std::abs(ds.foff()));
 }
 
 // Validate before constructing the engine and allocating gulp storage.
@@ -238,7 +225,6 @@ void warn_wide_broad_boxcar(const config::PipelineConfig& cfg,
         !(cfg.dedisp.dm_min > 0.0F) || !(source.tsamp() > 0.0)) {
         return;
     }
-    const auto axis   = data_frequency_axis(source);
     const auto nchans = static_cast<SizeType>(source.nchans());
     // Not infinity: -ffast-math assumes no infinities (docs/architecture.md,
     // "Numerics"). With every channel masked, f_hi > f_lo fails below.
@@ -248,16 +234,15 @@ void warn_wide_broad_boxcar(const config::PipelineConfig& cfg,
         if (!static_mask.empty() && static_mask[c] == 0) {
             continue;
         }
-        const double f = axis.f0 + (static_cast<double>(c) * axis.df);
-        f_lo           = std::min(f_lo, f);
-        f_hi           = std::max(f_hi, f);
+        const double f =
+            source.fch1() + (static_cast<double>(c) * source.foff());
+        f_lo = std::min(f_lo, f);
+        f_hi = std::max(f_hi, f);
     }
     if (!(f_lo > 0.0) || !(f_hi > f_lo)) {
         return;
     }
-    const double sweep_s     = static_cast<double>(dmt::kDispConst) *
-                               static_cast<double>(cfg.dedisp.dm_min) *
-                               ((1.0 / (f_lo * f_lo)) - (1.0 / (f_hi * f_hi)));
+    const double sweep_s = dmt::dispersion_delay(cfg.dedisp.dm_min, f_lo, f_hi);
     const double sweep_samps = sweep_s / source.tsamp();
     if (sweep_samps > 0.0 &&
         static_cast<double>(cfg.rfi.broad.boxcar_max) > 0.25 * sweep_samps) {
@@ -284,7 +269,7 @@ public:
           m_stride(source.bytes_per_sample()),
           m_block(m_cfg.nsamps_gulp),
           m_dt(source.tsamp()),
-          m_df(data_frequency_axis(source).df),
+          m_df(source.foff()),
           m_exec(execution(m_cfg.dedisp)),
           m_rfi(m_cfg.rfi,
                 rfi_block_layout(source, m_block),
@@ -306,7 +291,7 @@ public:
         m_max_delay = engine::plan_lag(m_engine.get_plan());
 #ifdef FROST_ENABLE_GPU
         if (m_exec.backend != dmt::Backend::kCPU) {
-            m_device_buffer.emplace(m_exec.backend, m_exec.device);
+            m_queue.emplace(m_exec.backend, m_exec.device);
             // On a GPU every block is cleaned on the device and never
             // returns to the host (docs/decisions.md).
             m_device_rfi.emplace(m_exec.backend, m_exec.device, m_cfg.rfi,
@@ -316,8 +301,7 @@ public:
             if (const auto raw = detail::psrfits_raw_layout(source)) {
                 auto dev_in = m_device_rfi->input_float_buffer(m_block);
                 m_raw_prefetch.emplace(source, m_exec.backend, m_exec.device,
-                                       *raw, source.fswap_enabled(), m_block,
-                                       dev_in, m_cfg.async_io);
+                                       *raw, m_block, dev_in, m_cfg.async_io);
             }
         }
         if (!m_raw_prefetch)
@@ -409,25 +393,20 @@ private:
         for (const auto& [origin, rows] : gulps) {
             const auto offset = static_cast<std::time_t>(
                 std::floor(static_cast<double>(origin) * m_dt));
-            const auto path =
-                std::filesystem::path(m_cfg.output.output_dir) /
+            const auto name =
                 output::cand_filename(m_source.utc_start() + offset,
                                       resolve_beam(m_cfg.output, m_source));
-            if (!m_file_ledger) {
-                m_file_ledger.emplace();
-            }
-            const bool seen = m_file_ledger->seen_before(path);
+            // Files left by an earlier run are replaced, this run's extended.
+            const bool first = m_gulp_files.insert(name).second;
             output::CandWriter writer(
-                path, m_dt,
-                seen ? output::CandWriter::OpenMode::kAppend
-                     : output::CandWriter::OpenMode::kTruncate);
+                std::filesystem::path(m_cfg.output.output_dir) / name, m_dt,
+                first ? output::CandWriter::OpenMode::kTruncate
+                      : output::CandWriter::OpenMode::kAppend);
             writer.write(rows);
         }
     }
 
-    void publish(const dmt::CandidateResultView& result,
-                 SizeType duration_samples,
-                 bool final = false) {
+    void publish(const dmt::CandidateResultView& result, bool final = false) {
         m_profile.dropped_global += result.dropped_global;
         m_profile.dropped_per_dm += result.dropped_per_dm;
         if (result.plane_counts.size() == m_profile.planes.size()) {
@@ -443,22 +422,18 @@ private:
         if (result.overflowed() && !m_overflow_warned) {
             spdlog::warn(
                 "FDMTBoxcar candidate capacity exceeded: dropped {} per DM "
-                "and {} globally{}",
-                result.dropped_per_dm, result.dropped_global,
-                m_cfg.search.overflow_policy == dmt::OverflowPolicy::kDropNew
-                    ? " (the first detections were kept; "
-                      "--overflow-policy keep_brightest keeps the brightest)"
-                    : " (the brightest of the narrow and of the wide widths "
-                      "were kept)");
+                "and {} globally (the brightest of the narrow and of the wide "
+                "widths were kept)",
+                result.dropped_per_dm, result.dropped_global);
             m_overflow_warned = true;
         }
         // Host results are synchronous; device results were copied back
         // (stream synchronized) before publish, so the frontier is current.
         const auto frontier =
             static_cast<SizeType>(m_engine.get_candidate_frontier());
-        const auto processed = m_postprocess.execute(
-            result, m_profile.samples_read, duration_samples, final, frontier,
-            m_active_fdmt_mask);
+        const auto processed =
+            m_postprocess.execute(result, m_profile.samples_read, final,
+                                  frontier, m_active_fdmt_mask);
         spdlog::debug("Candidates: {} from FDMTBoxcar (dropped {} per DM, {} "
                       "globally), frontier {}, {} pending after "
                       "post-processing",
@@ -474,11 +449,6 @@ private:
         write_candidates(all);
         m_profile.write_s += seconds_since(t);
         m_profile.candidates += all.size();
-        for (const auto& giant : all) {
-            if (search::giant_boxcar_width(giant) >= kWideBoxcarSamples) {
-                ++m_profile.wide_boxcars;
-            }
-        }
     }
 
     // Planes that lost detections to the capacity, so a starved sub-band
@@ -511,7 +481,7 @@ private:
         // copy_result().
         const auto result = m_engine.drain();
         m_profile.dedisp_s += seconds_since(t);
-        publish(result, m_last_nread, true);
+        publish(result, true);
         m_flushed = true;
         log_plane_drops();
         if (m_profile.samples_read > 0 && m_profile.samples_searched == 0 &&
@@ -531,7 +501,7 @@ private:
         GulpPrefetch::Gulp gulp;
 #ifdef FROST_ENABLE_GPU
         if (m_raw_prefetch) {
-            nread            = m_raw_prefetch->take(m_device_buffer->stream());
+            nread            = m_raw_prefetch->take(m_queue->stream());
             m_profile.read_s = m_raw_prefetch->read_seconds();
         } else
 #endif
@@ -547,8 +517,7 @@ private:
         }
         m_profile.samples_read += nread;
         ++m_profile.gulps;
-        m_last_nread = nread;
-        auto t       = Clock::now();
+        auto t = Clock::now();
         prepare::rfi::RfiReport report;
         std::span<const float> waterfall;
         // Effective channel mask of this gulp, in input channel order.
@@ -561,21 +530,21 @@ private:
             const auto cleaned =
                 m_raw_prefetch
                     ? m_device_rfi->execute_device(nread, m_block,
-                                                   m_device_buffer->stream())
+                                                   m_queue->stream())
                     : m_device_rfi->execute({gulp.data, nread * m_stride},
                                             m_stride, nread, m_block,
-                                            m_device_buffer->stream());
+                                            m_queue->stream());
             report      = cleaned.report;
             m_gulp_mask = cleaned.channel_mask;
             mask        = m_gulp_mask;
-            if (codes)
+            if (codes) {
                 device_codes = m_device_rfi->codes_to_fdmt(
-                    m_nchans, m_block, nread, m_df < 0.0,
-                    m_device_buffer->stream(), report);
-            else
+                    m_nchans, m_block, nread, m_df < 0.0, m_queue->stream(),
+                    report);
+            } else {
                 device_waterfall = m_device_rfi->normalize_to_fdmt(
-                    m_nchans, m_block, nread, m_df < 0.0,
-                    m_device_buffer->stream());
+                    m_nchans, m_block, nread, m_df < 0.0, m_queue->stream());
+            }
             // Sample the decoder's device buffers before the reader thread
             // wakes and may resize them.
             if (m_raw_prefetch) {
@@ -585,7 +554,7 @@ private:
             // DeviceRfi is done reading its raw input buffer; overlap disk
             // reads and GPU decode of the next gulp with FDMT and clustering.
             if (m_raw_prefetch && !m_eof) {
-                m_raw_prefetch->prefetch_next(m_device_buffer->stream());
+                m_raw_prefetch->prefetch_next(m_queue->stream());
             }
         } else
 #endif
@@ -603,6 +572,7 @@ private:
                              m_input_bytes + m_codes.capacity());
             }
         }
+        // NOLINTNEXTLINE(misc-const-correctness): reassigned in GPU builds
         SizeType rfi_bytes = m_rfi.memory_usage();
 #ifdef FROST_ENABLE_GPU
         if (m_device_rfi) {
@@ -623,7 +593,7 @@ private:
             spdlog::warn("RFI excision replaced {:.1f}% of the time samples "
                          "of a gulp ({} broad-band); pulses crossing them "
                          "lose that signal. Check --rfi-broad-boxcar-max "
-                         "and --rfi-tol",
+                         "and --rfi-thresh",
                          100.0 * static_cast<double>(report.samps_flagged) /
                              static_cast<double>(nread),
                          report.samps_broad);
@@ -646,14 +616,15 @@ private:
         }
         dmt::CandidateResultView result;
 #ifdef FROST_ENABLE_GPU
-        if (m_device_buffer) {
-            if (codes)
+        if (m_queue) {
+            if (codes) {
                 (void)m_engine.execute(device_codes, kill_mask,
-                                       m_device_buffer->stream());
-            else
+                                       m_queue->stream());
+            } else {
                 (void)m_engine.execute(device_waterfall, kill_mask,
-                                       m_device_buffer->stream());
-            result = m_engine.copy_result(m_device_buffer->stream());
+                                       m_queue->stream());
+            }
+            result = m_engine.copy_result(m_queue->stream());
         } else
 #endif
         {
@@ -670,7 +641,7 @@ private:
             m_profile.samples_read > m_max_delay
                 ? m_profile.samples_read - std::max(previous, m_max_delay)
                 : 0;
-        publish(result, nread);
+        publish(result);
         if (m_eof) {
             flush();
         }
@@ -693,13 +664,13 @@ private:
     search::CandidatePostprocessPlan m_postprocess;
 #ifdef FROST_ENABLE_GPU
     std::vector<uint8_t> m_gulp_mask;
-    std::optional<device::WaterfallBuffer> m_device_buffer;
+    std::optional<device::DeviceQueue> m_queue;
     std::optional<device::DeviceRfi> m_device_rfi;
 #endif
     std::optional<output::CandWriter> m_writer;
-    std::optional<output::FileLedger> m_file_ledger;
+    std::set<std::string> m_gulp_files; // written by this run
     RunProfile m_profile;
-    SizeType m_max_delay = 0, m_last_nread = 0;
+    SizeType m_max_delay = 0;
     bool m_eof = false, m_flushed = false, m_overflow_warned = false,
          m_rfi_flag_warned = false;
     std::optional<GulpPrefetch> m_prefetch;

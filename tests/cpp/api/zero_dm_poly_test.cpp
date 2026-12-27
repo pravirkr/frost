@@ -41,11 +41,13 @@ std::vector<float> make_block(bool common_mode, bool pulse) {
         for (SizeType c = 0; c < kNChans; ++c) {
             const double x = position(c);
             double v       = noise(rng);
-            if (common_mode)
+            if (common_mode) {
                 v += g1 * x + g2 * (1.5 * x * x - 0.5);
+            }
             const SizeType t0 = 2000 + 3 * (kNChans - 1 - c);
-            if (pulse && t >= t0 && t < t0 + 8)
+            if (pulse && t >= t0 && t < t0 + 8) {
                 v += 1.0;
+            }
             data[(t * kNChans) + c] = static_cast<float>(v);
         }
     }
@@ -79,18 +81,21 @@ std::vector<double> project(const std::vector<float>& out, int degree) {
         const double x = position(c);
         const double u = degree == 1 ? x : (1.5 * x * x) - 0.5;
         norm += u * u;
-        for (SizeType t = 0; t < kNSamps; ++t)
+        for (SizeType t = 0; t < kNSamps; ++t) {
             series[t] += u * out[(c * kNSamps) + t];
+        }
     }
-    for (auto& v : series)
+    for (auto& v : series) {
         v /= std::sqrt(norm);
+    }
     return series;
 }
 
 double rms(const std::vector<double>& v) {
     double s = 0.0;
-    for (const double x : v)
+    for (const double x : v) {
         s += x * x;
+    }
     return std::sqrt(s / static_cast<double>(v.size()));
 }
 
@@ -99,8 +104,9 @@ double pulse_sum(const std::vector<float>& out) {
     double s = 0.0;
     for (SizeType c = 0; c < kNChans; ++c) {
         const SizeType t0 = 2000 + 3 * (kNChans - 1 - c);
-        for (SizeType t = t0; t < t0 + 8; ++t)
+        for (SizeType t = t0; t < t0 + 8; ++t) {
             s += out[(c * kNSamps) + t];
+        }
     }
     return s;
 }
@@ -130,8 +136,7 @@ TEST_CASE("poly zero-DM keeps most of a dispersed pulse", "[rfi][zero_dm]") {
     CHECK(kept > 0.9 * full);
 }
 
-TEST_CASE("poly zero-DM is rejected by the byte-cleaning API",
-          "[rfi][zero_dm]") {
+TEST_CASE("poly zero-DM is rejected by an in-place clean", "[rfi][zero_dm]") {
     BlockLayout layout;
     layout.nchans     = kNChans;
     layout.max_nsamps = 64;
@@ -142,8 +147,8 @@ TEST_CASE("poly zero-DM is rejected by the byte-cleaning API",
     RfiConfig cfg;
     cfg.zero_dm = ZeroDMMode::kPoly;
     RFICleaner cleaner(cfg, layout, 1.0F);
-    std::vector<uint8_t> bytes(64 * kNChans, 100);
-    CHECK_THROWS_AS(cleaner.execute(bytes), std::invalid_argument);
+    std::vector<float> block(64 * kNChans, 100.0F);
+    CHECK_THROWS_AS(cleaner.execute(block), std::invalid_argument);
     cfg.zero_dm_degree = 65;
     CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
 }

@@ -1,10 +1,5 @@
-#include <algorithm>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
-#include <string>
-#include <utility>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -13,6 +8,7 @@
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
+#include "support/cand_reader.hpp"
 #include "support/fake_filterbank.hpp"
 #include "support/temp_dir.hpp"
 
@@ -20,34 +16,15 @@ using frost::SizeType;
 
 namespace {
 
-// The brightest row: (S/N, sample, DM).
-struct Row {
-    double snr    = 0.0;
-    SizeType samp = 0;
-    double dm     = 0.0;
-};
-
-Row brightest(const frost::config::PipelineConfig& cfg) {
+frost::test::CandRow brightest(const frost::config::PipelineConfig& cfg) {
     {
         auto source = frost::pipeline::open_input(cfg.input);
         frost::pipeline::Pipeline pipeline(cfg, source);
         while (pipeline.execute() != 0) {
         }
     }
-    std::ifstream in(std::filesystem::path(cfg.output.output_dir) /
-                     "candidates.cand");
-    std::string row;
-    Row best;
-    while (std::getline(in, row)) {
-        std::istringstream cols(row);
-        Row r;
-        double time    = 0.0;
-        SizeType width = 0, dm_idx = 0;
-        cols >> r.snr >> r.samp >> time >> width >> dm_idx >> r.dm;
-        if (r.snr > best.snr)
-            best = r;
-    }
-    return best;
+    return frost::test::brightest_row(frost::test::read_cand(
+        std::filesystem::path(cfg.output.output_dir) / "candidates.cand"));
 }
 
 } // namespace
@@ -96,9 +73,9 @@ TEST_CASE("a coherent DM keeps an unsmeared pulse narrow at the same time",
 
     const auto plain = brightest(incoherent);
     const auto kept  = brightest(coherent);
-    INFO("incoherent " << plain.snr << " at " << plain.samp << " DM "
+    INFO("incoherent " << plain.snr << " at " << plain.samp_idx << " DM "
                        << plain.dm << "; coherent " << kept.snr << " at "
-                       << kept.samp << " DM " << kept.dm);
+                       << kept.samp_idx << " DM " << kept.dm);
     REQUIRE(plain.snr > 8.0);
     // Modelling the coherent dedispersion recovers the narrow pulse.
     CHECK(kept.snr > 1.3 * plain.snr);
@@ -113,6 +90,5 @@ TEST_CASE("a coherent DM keeps an unsmeared pulse narrow at the same time",
                            spec.tsamp;
     const auto expected =
         6000.0 + std::round(delay) + 3.0; // last of 4 pulse samples
-    CHECK(std::abs(static_cast<double>(kept.samp) - expected) <= 2.0);
-    std::filesystem::remove_all(dir);
+    CHECK(std::abs(static_cast<double>(kept.samp_idx) - expected) <= 2.0);
 }

@@ -18,29 +18,36 @@
 
 #include <frost/common/config.hpp>
 #include <frost/common/policies.hpp>
+#include <frost/common/version.hpp>
 #include <frost/output/provenance.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/pipeline/profile.hpp>
 
-#include "frost_build_info.hpp"
-
 namespace frost::output {
 namespace {
+// TOML holds signed 64-bit integers.
+int64_t toml_int(std::uint64_t n) { return static_cast<int64_t>(n); }
+
+int64_t now_unix_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
 toml::table intensity_input(const config::PipelineConfig& cfg,
                             const psrio::BlockSource& source) {
-    const auto axis = pipeline::data_frequency_axis(source);
     return toml::table{
-        {"nchans", static_cast<int64_t>(source.nchans())},
+        {"nchans", toml_int(source.nchans())},
         {"sample_bits", bits_of(to_data_type(source.sample_type()))},
         {"tsamp_seconds", source.tsamp()},
-        {"channel0_mhz", axis.f0},
-        {"channel_step_mhz", axis.df},
+        {"channel0_mhz", source.fch1()},
+        {"channel_step_mhz", source.foff()},
         {"start_mjd", source.tstart()},
         {"utc_start_unix", static_cast<int64_t>(source.utc_start())},
         {"refdm", source.refdm().value_or(0.0)},
         {"coherent_dm", pipeline::resolve_coherent_dm(cfg.dedisp, source)},
-        {"channel_order", "original reader order after fswap"},
+        {"channel_order", "stored order"},
         {
             "sample_reference",
             "absolute trailing-window endpoint; "
@@ -54,11 +61,11 @@ toml::table baseband_input(const config::PipelineConfig& cfg,
                            const dmt::plans::CohFDMTPlan& plan) {
     toml::array groups;
     for (const auto n : plan.get_subband_groups()) {
-        groups.push_back(static_cast<int64_t>(n));
+        groups.push_back(toml_int(n));
     }
     return toml::table{
         {"mode", "baseband"},
-        {"nsub", static_cast<int64_t>(plan.get_nsub())},
+        {"nsub", toml_int(plan.get_nsub())},
         {"subband_groups", std::move(groups)},
         {"sample_bits", source.nbit()},
         {"tbin_seconds", plan.get_tbin()},
@@ -68,13 +75,13 @@ toml::table baseband_input(const config::PipelineConfig& cfg,
         {"sideband", config::to_string(cfg.baseband.sideband)},
         {"start_mjd", source.tstart()},
         {"utc_start_unix", static_cast<int64_t>(source.utc_start())},
-        {"n_p", static_cast<int64_t>(plan.get_n_p())},
-        {"nchans", static_cast<int64_t>(plan.get_nchans())},
+        {"n_p", toml_int(plan.get_n_p())},
+        {"nchans", toml_int(plan.get_nchans())},
         {"tsamp_seconds", plan.get_tsamp()},
-        {"ndm_coh", static_cast<int64_t>(plan.get_ndm_coh())},
-        {"ndm_fine", static_cast<int64_t>(plan.get_ndm_fine())},
-        {"block_nsamps", static_cast<int64_t>(plan.get_block_nsamps())},
-        {"stride_nsamps", static_cast<int64_t>(plan.get_stride_nsamps())},
+        {"ndm_coh", toml_int(plan.get_ndm_coh())},
+        {"ndm_fine", toml_int(plan.get_ndm_fine())},
+        {"block_nsamps", toml_int(plan.get_block_nsamps())},
+        {"stride_nsamps", toml_int(plan.get_stride_nsamps())},
         {"output_time_offset_seconds", plan.get_output_time_offset()},
         {
             "sample_reference",
@@ -95,47 +102,34 @@ public:
          const pipeline::MemoryCheck* memory)
         : m_path(std::move(path)) {
         m_record.insert("schema_version", 1);
-        m_record.insert("started_unix_ns",
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::system_clock::now().time_since_epoch())
-                            .count());
+        m_record.insert("started_unix_ns", now_unix_ns());
         if (memory != nullptr) {
             const auto& e = memory->estimate;
             m_record.insert(
                 "memory_plan",
                 toml::table{
                     {"pool", memory->device_memory ? "device" : "host"},
-                    {
-                        "available_or_limited_bytes",
-                        static_cast<int64_t>(memory->available_bytes),
-                    },
-                    {"estimated_bytes", static_cast<int64_t>(e.total_bytes)},
-                    {"input_bytes", static_cast<int64_t>(e.input_bytes)},
-                    {"rfi_bytes", static_cast<int64_t>(e.rfi_bytes)},
-                    {"fdmt_bytes", static_cast<int64_t>(e.fdmt_bytes)},
-                    {
-                        "postprocess_bytes",
-                        static_cast<int64_t>(e.postprocess_bytes),
-                    },
-                    {"reserve_bytes", static_cast<int64_t>(e.reserve_bytes)},
+                    {"available_or_limited_bytes",
+                     toml_int(memory->available_bytes)},
+                    {"estimated_bytes", toml_int(e.total_bytes)},
+                    {"input_bytes", toml_int(e.input_bytes)},
+                    {"rfi_bytes", toml_int(e.rfi_bytes)},
+                    {"fdmt_bytes", toml_int(e.fdmt_bytes)},
+                    {"postprocess_bytes", toml_int(e.postprocess_bytes)},
+                    {"reserve_bytes", toml_int(e.reserve_bytes)},
                 });
             if (memory->device_memory) {
                 const auto& h = memory->host_estimate;
                 m_record["memory_plan"].as_table()->insert(
                     "host",
                     toml::table{
-                        {
-                            "available_bytes",
-                            static_cast<int64_t>(memory->host_available_bytes),
-                        },
-                        {"estimated_bytes",
-                         static_cast<int64_t>(h.total_bytes)},
-                        {"input_bytes", static_cast<int64_t>(h.input_bytes)},
-                        {"rfi_bytes", static_cast<int64_t>(h.rfi_bytes)},
-                        {"plan_and_candidates_bytes",
-                         static_cast<int64_t>(h.fdmt_bytes)},
-                        {"postprocess_bytes",
-                         static_cast<int64_t>(h.postprocess_bytes)},
+                        {"available_bytes",
+                         toml_int(memory->host_available_bytes)},
+                        {"estimated_bytes", toml_int(h.total_bytes)},
+                        {"input_bytes", toml_int(h.input_bytes)},
+                        {"rfi_bytes", toml_int(h.rfi_bytes)},
+                        {"plan_and_candidates_bytes", toml_int(h.fdmt_bytes)},
+                        {"postprocess_bytes", toml_int(h.postprocess_bytes)},
                     });
             }
         }
@@ -145,16 +139,17 @@ public:
             command.push_back(arg);
         }
         m_record.insert("argv", std::move(command));
+        const auto& info = build_info();
         m_record.insert("build", toml::table{
-                                     {"frost_version", detail::kFrostVersion},
-                                     {"frost_revision", detail::kFrostRevision},
-                                     {"dmt_revision", detail::kDmtRevision},
-                                     {"psrio_revision", detail::kPsRioRevision},
-                                     {"compiler", detail::kCompiler},
-                                     {"build_type", detail::kBuildType},
-                                     {"gpu_toolchain", detail::kGpuToolchain},
-                                     {"native_arch", detail::kNativeArch},
-                                     {"cpu_arch", detail::kCpuArch},
+                                     {"frost_version", info.version},
+                                     {"frost_revision", info.revision},
+                                     {"dmt_revision", info.dmt_revision},
+                                     {"psrio_revision", info.psrio_revision},
+                                     {"compiler", info.compiler},
+                                     {"build_type", info.build_type},
+                                     {"gpu_toolchain", info.gpu_toolchain},
+                                     {"native_arch", info.native_arch},
+                                     {"cpu_arch", info.cpu_arch},
                                  });
         m_record.insert("input", std::move(input));
     }
@@ -162,59 +157,39 @@ public:
                  const pipeline::RunProfile& p,
                  std::string_view error) {
         m_record.insert_or_assign("status", status);
-        m_record.insert_or_assign(
-            "updated_unix_ns",
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::system_clock::now().time_since_epoch())
-                .count());
+        m_record.insert_or_assign("updated_unix_ns", now_unix_ns());
         m_record.insert_or_assign("error", error);
-        m_record.insert_or_assign(
-            "run",
-            toml::table{
-                {"threads", p.threads},
-                {"gulps", static_cast<int64_t>(p.gulps)},
-                {"samples_read", static_cast<int64_t>(p.samples_read)},
-                {"samples_searched", static_cast<int64_t>(p.samples_searched)},
-                {"dropped_global", static_cast<int64_t>(p.dropped_global)},
-                {"dropped_per_dm", static_cast<int64_t>(p.dropped_per_dm)},
-                {"candidates", static_cast<int64_t>(p.candidates)},
-                {"wall_seconds", p.wall_s},
-            });
-        m_record.insert_or_assign(
-            "memory",
-            toml::table{
-                {
-                    "input_reserved_bytes",
-                    static_cast<int64_t>(p.input_reserved_bytes),
-                },
-                {
-                    "host_rfi_reserved_bytes",
-                    static_cast<int64_t>(p.rfi_reserved_bytes),
-                },
-                {
-                    "device_rfi_reserved_bytes",
-                    static_cast<int64_t>(p.device_rfi_reserved_bytes),
-                },
-                {
-                    "device_upload_reserved_bytes",
-                    static_cast<int64_t>(p.device_upload_reserved_bytes),
-                },
-                {
-                    "engine_reported_bytes",
-                    static_cast<int64_t>(p.engine_reported_bytes),
-                },
-                {
-                    "postprocess_reserved_bytes",
-                    static_cast<int64_t>(p.postprocess_reserved_bytes),
-                },
-                {
-                    "peak_pending_candidates",
-                    static_cast<int64_t>(p.peak_pending_candidates),
-                },
-            });
         if (status == "failed") {
             m_record.erase("run");
             m_record.erase("memory");
+        } else {
+            m_record.insert_or_assign(
+                "run", toml::table{
+                           {"threads", p.threads},
+                           {"gulps", toml_int(p.gulps)},
+                           {"samples_read", toml_int(p.samples_read)},
+                           {"samples_searched", toml_int(p.samples_searched)},
+                           {"dropped_global", toml_int(p.dropped_global)},
+                           {"dropped_per_dm", toml_int(p.dropped_per_dm)},
+                           {"candidates", toml_int(p.candidates)},
+                           {"wall_seconds", p.wall_s},
+                       });
+            m_record.insert_or_assign(
+                "memory",
+                toml::table{
+                    {"input_reserved_bytes", toml_int(p.input_reserved_bytes)},
+                    {"host_rfi_reserved_bytes", toml_int(p.rfi_reserved_bytes)},
+                    {"device_rfi_reserved_bytes",
+                     toml_int(p.device_rfi_reserved_bytes)},
+                    {"device_upload_reserved_bytes",
+                     toml_int(p.device_upload_reserved_bytes)},
+                    {"engine_reported_bytes",
+                     toml_int(p.engine_reported_bytes)},
+                    {"postprocess_reserved_bytes",
+                     toml_int(p.postprocess_reserved_bytes)},
+                    {"peak_pending_candidates",
+                     toml_int(p.peak_pending_candidates)},
+                });
         }
         if (!m_path.parent_path().empty()) {
             std::filesystem::create_directories(m_path.parent_path());

@@ -50,10 +50,9 @@ public:
     CandidatePostprocessPlan&
     operator=(const CandidatePostprocessPlan&) = delete;
 
-    /** samples_read is the real input end; duration_samples is used by the
-     * per-plane rate limiter. final drains all pending rows at EOF.
-     * candidate_frontier is FDMTBoxcar::get_candidate_frontier() after this
-     * result: no later raw peak precedes it, so groups whose members all
+    /** samples_read is the real input end. final drains all pending rows at
+     * EOF. candidate_frontier is FDMTBoxcar::get_candidate_frontier() after
+     * this result: no later raw peak precedes it, so groups whose members all
      * end more than (cand_sep_time + 1) * boxcar_max samples before it are
      * released, however long an excursion stays open. It is ignored when
      * final. When `channel_mask` is non-empty (length `nchans`, FDMT ascending
@@ -65,7 +64,6 @@ public:
     CandidatePostprocessResult
     execute(dmt::CandidateResultView result,
             SizeType samples_read,
-            SizeType duration_samples,
             bool final,
             SizeType candidate_frontier,
             std::span<const uint8_t> channel_mask = {});

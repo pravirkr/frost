@@ -22,9 +22,9 @@ struct RawLayout;
 
 namespace frost::pipeline {
 
-// Validates that an intensity BlockSource has one IF, nonzero channels, and a
-// supported sample type. Called by open_input() and Pipeline (for sources that
-// bypass open_input, such as MemoryBlock).
+// Validates that an intensity BlockSource has one IF, nonzero channels in
+// stored order, and a supported sample type. Called by open_input() and
+// Pipeline (for sources that bypass open_input, such as MemoryBlock).
 void require_searchable(const psrio::BlockSource& source);
 
 // Recorded channel and band order for baseband reads: dmt reads descending
@@ -103,7 +103,6 @@ public:
                        dmt::Backend backend,
                        int device_id,
                        const psrio::formats::psrfits::RawLayout& layout,
-                       bool fswap,
                        SizeType block,
                        dmt::DeviceSpan<float> dest,
                        bool async);

@@ -2,6 +2,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -34,13 +35,22 @@ Giant make_giant() {
     g.chan_end   = 19;
     return g;
 }
+
+SizeType count_lines(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    SizeType n = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        ++n;
+    }
+    return n;
+}
 } // namespace
 
 TEST_CASE("CandWriter writes the standard tab-separated column "
           "layout",
           "[cand_writer]") {
-    const std::filesystem::path path = "cand_writer_test.cand";
-    std::filesystem::remove(path);
+    const auto path = frost::test::unique_temp_dir("cand_layout") / "out.cand";
 
     {
         CandWriter writer(path, /*dt=*/0.001);
@@ -93,8 +103,6 @@ TEST_CASE("CandWriter writes the standard tab-separated column "
     CHECK(best_begin == 4);
     CHECK(best_end == 19);
     CHECK(n_extents == 1);
-
-    std::filesystem::remove(path);
 }
 
 TEST_CASE("CandWriter writes the strongest sub-band of a deduplicated row",
@@ -136,7 +144,8 @@ TEST_CASE("CandWriter preserves and offsets the strongest member's coordinates",
     g.location_best =
         frost::search::CandidateLocation{120, 80.5F, 16, 1300, 1400};
     {
-        CandWriter writer(path, 0.001);
+        // Output sample 0 lies 1.25 s into the input.
+        CandWriter writer(path, 0.001, CandWriter::OpenMode::kTruncate, 1.25);
         writer.write(std::vector<Giant>{g}, 1000);
     }
     std::ifstream in(path);
@@ -144,80 +153,28 @@ TEST_CASE("CandWriter preserves and offsets the strongest member's coordinates",
     REQUIRE(std::getline(in, line));
     std::istringstream iss(line);
     std::vector<std::string> cols;
-    for (std::string column; iss >> column;)
+    for (std::string column; iss >> column;) {
         cols.push_back(column);
+    }
     REQUIRE(cols.size() == 23);
     CHECK(cols[1] == "1100");
+    CHECK(std::stod(cols[2]) == Catch::Approx(2.35));
     CHECK(cols[5] == "42.500000");
+    CHECK(cols[7] == "1098");
+    CHECK(cols[8] == "1102");
     CHECK(cols[17] == "1120");
-    CHECK(std::stod(cols[18]) == Catch::Approx(1.12));
+    CHECK(std::stod(cols[18]) == Catch::Approx(2.37));
     CHECK(cols[19] == "80.500000");
     CHECK(cols[20] == "16");
     CHECK(cols[21] == "1300");
     CHECK(cols[22] == "1400");
-    std::filesystem::remove_all(dir);
+    CHECK_THROWS_AS(CandWriter(dir, 0.001), std::runtime_error);
 }
-
-TEST_CASE("CandWriter offsets sample-index columns by first_samp_idx",
-          "[cand_writer]") {
-    const std::filesystem::path path = "cand_writer_test_offset.cand";
-    std::filesystem::remove(path);
-
-    {
-        CandWriter writer(path, /*dt=*/0.001);
-        writer.write(std::vector<Giant>{make_giant()}, /*first_samp_idx=*/1000);
-    }
-
-    std::ifstream in(path);
-    std::string line;
-    REQUIRE(std::getline(in, line));
-    std::istringstream iss(line);
-    float snr         = 0.0F;
-    SizeType samp_idx = 0;
-    iss >> snr >> samp_idx;
-    CHECK(samp_idx == 1100); // 1000 + 100
-
-    std::filesystem::remove(path);
-}
-
-TEST_CASE("CandWriter appends across multiple write() calls", "[cand_writer]") {
-    const std::filesystem::path path = "cand_writer_test_append.cand";
-    std::filesystem::remove(path);
-
-    {
-        CandWriter writer(path, 0.001);
-        writer.write(std::vector<Giant>{make_giant()});
-        writer.write(std::vector<Giant>{make_giant()});
-    }
-
-    std::ifstream in(path);
-    SizeType line_count = 0;
-    std::string line;
-    while (std::getline(in, line)) {
-        ++line_count;
-    }
-    CHECK(line_count == 2);
-
-    std::filesystem::remove(path);
-}
-
-namespace {
-SizeType count_lines(const std::filesystem::path& path) {
-    std::ifstream in(path);
-    SizeType n = 0;
-    std::string line;
-    while (std::getline(in, line)) {
-        ++n;
-    }
-    return n;
-}
-} // namespace
 
 TEST_CASE("CandWriter truncates a stale file by default and appends in "
           "kAppend mode",
           "[cand_writer]") {
-    const std::filesystem::path path = "cand_writer_test_mode.cand";
-    std::filesystem::remove(path);
+    const auto path = frost::test::unique_temp_dir("cand_mode") / "out.cand";
 
     for (int run = 0; run < 2; ++run) {
         CandWriter writer(path, 0.001);
@@ -230,21 +187,17 @@ TEST_CASE("CandWriter truncates a stale file by default and appends in "
         writer.write(std::vector<Giant>{make_giant()});
     }
     CHECK(count_lines(path) == 2);
-
-    std::filesystem::remove(path);
 }
 
 TEST_CASE("CandWriter write() flushes so rows are visible before "
           "destruction",
           "[cand_writer]") {
-    const std::filesystem::path path = "cand_writer_test_flush.cand";
-    std::filesystem::remove(path);
-
+    const auto path = frost::test::unique_temp_dir("cand_flush") / "out.cand";
     CandWriter writer(path, 0.001);
     writer.write(std::vector<Giant>{make_giant()});
     CHECK(count_lines(path) == 1);
-
-    std::filesystem::remove(path);
+    writer.write(std::vector<Giant>{make_giant()});
+    CHECK(count_lines(path) == 2);
 }
 
 TEST_CASE("cand_filename renders the gulp start in UTC with a "
@@ -277,7 +230,6 @@ TEST_CASE("CandWriter creates missing output directories", "[cand_writer]") {
         writer.write(std::vector<Giant>{make_giant()});
     }
     CHECK(std::filesystem::exists(path));
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("CandWriter keeps sub-millisecond time at large sample indices",
@@ -305,5 +257,4 @@ TEST_CASE("CandWriter keeps sub-millisecond time at large sample indices",
     iss >> snr >> samp >> time;
     CHECK(samp == "100000000");
     CHECK(time == "12345.6789");
-    std::filesystem::remove_all(dir);
 }

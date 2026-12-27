@@ -9,7 +9,7 @@
 #      dmt follows the same rule (its static archive does not absorb FFTW).
 #   3. fmt and spdlog are CPM-pinned header-only libraries (single translation
 #      unit, shared formatting convention across the sister projects).
-#   4. CLI11, xsimd, tomlplusplus, HighFive, and psrio are
+#   4. CLI11, tomlplusplus, HighFive, and psrio are
 #      header-only internal dependencies -> BUILD_INTERFACE only.
 #      psrio is the intensity and baseband reader. FBH5 and PSRDADA headers
 #      are included directly; frost already links HighFive and the CPM
@@ -41,7 +41,7 @@ CPMAddPackage(
   NAME fmt
   VERSION 12.1.0
   URL https://github.com/fmtlib/fmt/archive/refs/tags/12.1.0.tar.gz
-  OPTIONS "FMT_INSTALL ON" "FMT_HEADER_ONLY ON"
+  OPTIONS "FMT_INSTALL ON"
   EXCLUDE_FROM_ALL YES
   SYSTEM YES
 )
@@ -51,7 +51,7 @@ CPMAddPackage(
   NAME spdlog
   VERSION 1.17.0
   URL https://github.com/gabime/spdlog/archive/refs/tags/v1.17.0.tar.gz
-  OPTIONS "SPDLOG_INSTALL ON" "SPDLOG_FMT_EXTERNAL_HO ON" "SPDLOG_BUILD_SHARED OFF"
+  OPTIONS "SPDLOG_INSTALL OFF" "SPDLOG_FMT_EXTERNAL_HO ON" "SPDLOG_BUILD_SHARED OFF"
   EXCLUDE_FROM_ALL YES
   SYSTEM YES
 )
@@ -212,22 +212,6 @@ CPMAddPackage(
 )
 if(NOT TARGET HighFive::HighFive)
   message(FATAL_ERROR "HighFive::HighFive target not available after CPM setup.")
-endif()
-
-# xsimd (SIMD library) - Header-only
-CPMAddPackage(
-  NAME xsimd
-  VERSION 14.0.0
-  URL https://github.com/xtensor-stack/xsimd/archive/refs/tags/14.0.0.tar.gz
-  DOWNLOAD_ONLY YES
-  EXCLUDE_FROM_ALL YES
-  SYSTEM YES
-)
-if(xsimd_ADDED)
-  add_library(xsimd INTERFACE IMPORTED GLOBAL)
-  target_include_directories(xsimd INTERFACE "${xsimd_SOURCE_DIR}/include")
-elseif(NOT TARGET xsimd)
-  message(FATAL_ERROR "xsimd is required but was not found or downloaded.")
 endif()
 
 CPMAddPackage(

@@ -5,8 +5,10 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
+#include <dmt/algorithms/cfdmt_boxcar.hpp>
 #include <dmt/common/backend.hpp>
 #include <dmt/common/baseband.hpp>
 #include <dmt/common/plans.hpp>
@@ -17,6 +19,22 @@
 #include <frost/prepare/rfi.hpp>
 
 namespace frost::pipeline::baseband {
+
+/** dmt's description of `source` as frost reads it: recorded subband order
+ * (`descending` when the channel width is negative), one group per
+ * stitched band, sample encoding from the header, and the sideband, which
+ * headers do not record. */
+dmt::BasebandFormat baseband_format(const psrio::BasebandSource& source,
+                                    config::Sideband sideband);
+
+/** The CohFDMTBoxcar configuration of `cfg` against `source`: skewed input,
+ * normalised channels, the automatic block within `max_memory_bytes`
+ * (0: no limit), the time resolution `cfg.baseband.tsamp` and the search
+ * settings of `cfg.search`. */
+dmt::CohFDMTBoxcarConfig
+make_cohfdmt_config(const config::PipelineConfig& cfg,
+                    const psrio::BasebandSource& source,
+                    SizeType max_memory_bytes);
 
 /** Reads and writes the real elements (pol-major, real first) of one
  * whole-byte voltage sample in a dmt::BasebandFormat encoding. */
@@ -38,6 +56,18 @@ private:
 /** Elements of one dual-polarisation complex sample. */
 inline constexpr SizeType kSampleElements = 4;
 
+/** Bytes of one time sample of one subband: two polarisations, complex. */
+inline SizeType subband_sample_bytes(const psrio::BasebandSource& source) {
+    const auto bits = static_cast<SizeType>(source.npol()) *
+                      static_cast<SizeType>(source.ndim()) *
+                      static_cast<SizeType>(source.nbit());
+    if (bits % 8 != 0) {
+        throw std::invalid_argument(
+            "frost baseband: a subband sample is not a whole number of bytes");
+    }
+    return bits / 8;
+}
+
 /** Geometry of the zero-DM view the RFI analysis runs on. */
 struct RfiViewGeometry {
     SizeType n_v      = 0; // channels per subband
@@ -56,15 +86,13 @@ struct RfiMemory {
 
 /** What the analyses found so far. */
 struct RfiTotals {
-    SizeType blocks          = 0;
-    SizeType rows            = 0; // view rows analysed
-    SizeType rows_flagged    = 0;
-    SizeType samples_gap     = 0; // raw samples the recorder lost
-    SizeType samples_noise   = 0; // raw samples replaced (gaps included)
-    SizeType blocks_chan_rfi = 0; // blocks with a channel flagged
-    double view_s            = 0.0;
-    double clean_s           = 0.0;
-    double stats_s           = 0.0; // noise statistics
+    SizeType rows          = 0; // view rows analysed
+    SizeType rows_flagged  = 0;
+    SizeType samples_gap   = 0; // raw samples the recorder lost
+    SizeType samples_noise = 0; // raw samples replaced (gaps included)
+    double view_s          = 0.0;
+    double clean_s         = 0.0;
+    double stats_s         = 0.0; // noise statistics
     prepare::rfi::RfiReport last{};
 };
 

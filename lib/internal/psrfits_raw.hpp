@@ -26,32 +26,21 @@ namespace frost::pipeline::detail {
 inline constexpr SizeType kPsrfitsRawChunkBytes = SizeType{64} << 20U;
 
 inline bool is_psrfits_source(const psrio::BlockSource& source) noexcept {
-    using psrio::formats::psrfits::SearchFile;
     using psrio::formats::psrfits::SearchStream;
-    return source.target<SearchStream>() != nullptr ||
-           source.target<SearchFile>() != nullptr;
+    return source.target<SearchStream>() != nullptr;
 }
 
 inline std::optional<psrio::formats::psrfits::RawLayout>
 psrfits_raw_layout(const psrio::BlockSource& source) {
-    using psrio::formats::psrfits::SearchFile;
     using psrio::formats::psrfits::SearchStream;
     if (source.sample_type() != psrio::SampleType::kFloat32) {
         return std::nullopt;
     }
-    if (const auto* stream = source.target<SearchStream>()) {
-        if (stream->raw_supported()) {
-            return stream->raw_layout();
-        }
+    const auto* stream = source.target<SearchStream>();
+    if (stream == nullptr || !stream->raw_supported()) {
         return std::nullopt;
     }
-    if (const auto* file = source.target<SearchFile>()) {
-        if (file->raw_supported()) {
-            return file->raw_layout();
-        }
-        return std::nullopt;
-    }
-    return std::nullopt;
+    return stream->raw_layout();
 }
 
 inline SizeType
@@ -79,7 +68,6 @@ inline SizeType
 psrfits_raw_calibration_bytes(const psrio::BlockSource& source,
                               const psrio::formats::psrfits::RawLayout& layout,
                               SizeType block) noexcept {
-    using psrio::formats::psrfits::SearchFile;
     using psrio::formats::psrfits::SearchStream;
     if (!layout.calibrated) {
         return 0;
@@ -87,8 +75,6 @@ psrfits_raw_calibration_bytes(const psrio::BlockSource& source,
     std::uint64_t nsblk = 0;
     if (const auto* stream = source.target<SearchStream>()) {
         nsblk = stream->subint_samples();
-    } else if (const auto* file = source.target<SearchFile>()) {
-        nsblk = file->subint_samples();
     }
     const SizeType chunk = psrfits_raw_chunk_samples(layout, block);
     const SizeType rows =
@@ -105,16 +91,12 @@ inline SizeType read_psrfits_raw(psrio::BlockSource& source,
                                  SizeType count,
                                  std::span<std::byte> dest,
                                  psrio::formats::psrfits::RawCalibration& cal) {
-    using psrio::formats::psrfits::SearchFile;
     using psrio::formats::psrfits::SearchStream;
     if (auto* stream = source.target<SearchStream>()) {
         return static_cast<SizeType>(stream->read_raw(count, dest, cal));
     }
-    if (auto* file = source.target<SearchFile>()) {
-        return static_cast<SizeType>(file->read_raw(count, dest, cal));
-    }
-    throw std::logic_error("read_psrfits_raw: source is not a raw PSRFITS "
-                           "SearchStream or SearchFile");
+    throw std::logic_error(
+        "read_psrfits_raw: source is not a raw PSRFITS SearchStream");
 }
 
 } // namespace frost::pipeline::detail
@@ -124,8 +106,8 @@ namespace frost::pipeline::device {
 /**
  * Streams raw 8- or 16-bit search-mode PSRFITS chunks from pinned host
  * staging onto the device and decodes them directly into a device float32
- * Stokes-I gulp buffer (`[sample][channel]`, with optional channel reversal
- * for `--fswap`). Implemented in lib/cuda/device_psrfits_cuda.cu.
+ * Stokes-I gulp buffer (`[sample][channel]`). Implemented in
+ * lib/cuda/device_psrfits_cuda.cu.
  *
  * When constructed with `double_buffer == true`, owns a dedicated non-blocking
  * device stream and events so a background reader thread can overlap disk
@@ -138,7 +120,6 @@ public:
     DevicePsrfitsDecoder(dmt::Backend backend,
                          int device_id,
                          const psrio::formats::psrfits::RawLayout& layout,
-                         bool fswap,
                          SizeType max_chunk_samples,
                          bool double_buffer);
     DevicePsrfitsDecoder(const DevicePsrfitsDecoder&)            = delete;
@@ -187,7 +168,6 @@ public:
     /** Synchronises the internal decode stream (used before teardown). */
     void synchronize_decode_stream();
 
-    [[nodiscard]] SizeType max_chunk_samples() const noexcept;
     [[nodiscard]] SizeType device_bytes() const noexcept;
     [[nodiscard]] SizeType host_pinned_bytes() const noexcept;
 

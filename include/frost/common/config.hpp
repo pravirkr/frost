@@ -1,18 +1,17 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <dmt/common/backend.hpp>
-#include <dmt/common/boxcar_plans.hpp>
 #include <dmt/common/candidate.hpp>
 
-#include <frost/common/numeric.hpp>
 #include <frost/common/policies.hpp>
 #include <frost/prepare/rfi.hpp>
-#include <frost/search/subband_dedup.hpp>
+#include <frost/search/clustering.hpp>
 
 namespace frost::config {
 
@@ -29,9 +28,8 @@ struct InputConfig {
     // Hex PSRDADA ring-buffer key (no 0x required). Empty when the input
     // is a file. Mutually exclusive with `files`.
     std::string dada_key;
-    bool fswap = false;
-    // 0-based beam/IF index for a multi-beam HDF5 filterbank. Ignored
-    // by sigproc and PSRDADA. 0 reads the first beam.
+    // 0-based beam/IF index for a multi-beam HDF5 filterbank; ignored for
+    // other inputs. 0 reads the first beam.
     SizeType beam                             = 0;
     bool operator==(const InputConfig&) const = default;
 };
@@ -81,12 +79,10 @@ struct SearchConfig {
     bool use_trapezoid = false;
     dmt::PeakFindingMode peak_mode =
         dmt::PeakFindingMode::kContiguousPeakPerWidth;
-    SizeType max_candidates   = 131'072;
+    SizeType max_candidates = 131'072;
+    // The brightest are kept per plane and DM trial (at most 1024), then per
+    // call.
     SizeType max_cands_per_dm = 16;
-    // Which detections survive a full buffer: kKeepBrightest the brightest
-    // per plane and DM trial, then per call (max_cands_per_dm must then be
-    // <= 1024); kDropNew the first ones (unspecified which).
-    dmt::OverflowPolicy overflow_policy = dmt::OverflowPolicy::kKeepBrightest;
     // Retained members of unfinished clusters, not just their winners.
     // 0 uses max_candidates, capped at 1048576. Exceeding the carry bound
     // fails explicitly.
@@ -101,18 +97,13 @@ struct SearchConfig {
     // trial grid cannot make `cand_sep_dm` span everything. 0 uses the
     // trial count only.
     float cand_sep_dm_smear = 8.0F;
-    float max_giant_rate    = 0.0F; // <=0 disables the rate limiter
-    // true: within each FDMT plane, friends-of-friends on time, DM
-    // trial and width (highest S/N), then deduplicate nested sub-band
-    // extents along the DM curve (widest channel extent). false: write
-    // every detection, with neither pass.
-    bool cluster = true;
-    // Clustering within each FDMT plane (`search::ClusterMode`): kChain
-    // (friends-of-friends, the default) or kSeeded (the brightest
-    // unassigned detection claims those coincident with it, with the same
-    // tolerances; it never chains, so the pulses of a bright periodic
-    // source stay apart). kSeeded needs the seeded sub-band dedup when
-    // subband_levels > 0.
+    // Clustering before writing (`search::ClusterMode`), on time, DM trial
+    // and width within each FDMT plane (highest S/N), then of nested
+    // sub-band extents along the DM curve (widest channel extent). kChain:
+    // friends-of-friends. kSeeded: the brightest unassigned detection claims
+    // those coincident with it, with the same tolerances; it never chains,
+    // so the pulses of a bright periodic source stay apart. kOff writes
+    // every detection.
     search::ClusterMode cluster_mode = search::ClusterMode::kChain;
     // Depth 0 is full band only; depth d also searches every depth up to d,
     // each with 2^k tree bands and the 2^k - 1 staggered bands across their
@@ -120,10 +111,6 @@ struct SearchConfig {
     // allowed depth depends on the channel count (checked with the plan).
     SizeType subband_levels                     = 0;
     static constexpr SizeType kMaxSubbandLevels = 16;
-    // How the sub-band dedup groups matches ("transitive" or "seeded"; see
-    // `search::SubbandDedupMode`).
-    search::SubbandDedupMode subband_dedup =
-        search::SubbandDedupMode::kTransitive;
     // Bits per sample of the calibrated waterfall FDMTBoxcar searches: 32
     // (float) or 8 (codes 128 + 8 z, clipped; a quarter of the memory, for
     // small GPUs, at about 0.1% S/N).
@@ -180,18 +167,16 @@ struct PipelineConfig {
     SizeType memory_limit_mib = 0;
     SizeType nsamps_gulp      = 262144;
     float baseline_length     = 2.0F; // seconds
-    int verbosity             = 0;    // 0 warnings, 1 per-gulp info, 2+ debug
+    // 0 warnings, 1 plan, memory and the final stage profile, 2+ every gulp
+    int verbosity = 0;
     // Read the next gulp on a side thread while the current one is searched.
     // One beam stays serial through FDMT; this only hides read latency.
     bool async_io = true;
-    // Print the accumulated stage profile at the end of the run. The
-    // profile is always collected; this flag only asks the CLI to print it.
-    bool profile = false;
 
-    /** Loads a `PipelineConfig` from a TOML file (see the [input]/[rfi]/
-     * [rfi.<strategy>]/[dedisp]/[search]/[output] tables and top-level
-     * nsamps_gulp/baseline_length/verbosity/async_io/profile keys). Fields
-     * absent from the file keep their struct defaults above. Unknown keys
+    /** Loads a `PipelineConfig` from a TOML file (see the [input]/[device]/
+     * [rfi]/[rfi.<strategy>]/[dedisp]/[search]/[output]/[baseband] tables and
+     * the top-level nsamps_gulp/verbosity/async_io keys). Fields absent from
+     * the file keep their struct defaults above. Unknown keys
      * and wrong-typed or negative values throw. */
     static PipelineConfig from_toml(const std::string& path);
     static PipelineConfig from_toml_string(std::string_view text);
@@ -219,7 +204,7 @@ struct PipelineConfig {
     // Sanity ceilings that keep size arithmetic far from SizeType overflow.
     static constexpr SizeType kMaxBoxcar = 4096;
     static constexpr SizeType kMaxGulp   = SizeType{1} << 31U;
-    // dmt's per-row store for OverflowPolicy::kKeepBrightest.
+    // dmt's per-row store of the brightest detections.
     static constexpr SizeType kMaxKeepBrightestPerDm = 1024;
     bool operator==(const PipelineConfig&) const     = default;
 };
@@ -234,13 +219,12 @@ std::uint32_t parse_dada_key(std::string_view text);
 dmt::PeakFindingMode peak_mode_from_string(std::string_view s);
 std::string to_string(dmt::PeakFindingMode mode);
 
-/** Parse/format the overflow policy by its config name ("drop_new",
- * "keep_brightest"). */
-dmt::OverflowPolicy overflow_policy_from_string(std::string_view s);
-std::string to_string(dmt::OverflowPolicy policy);
+/** Parse/format the clustering mode ("off", "chain", "seeded"). */
+search::ClusterMode cluster_mode_from_string(std::string_view s);
+std::string to_string(search::ClusterMode mode);
 
 /** Parse/format the RFI enums by their config names ("neighbour", "mean",
- * "noise"; "off", "subtract", "zdot"). */
+ * "noise"; "off", "subtract", "zdot", "poly"). */
 prepare::rfi::FillMode fill_mode_from_string(std::string_view s);
 prepare::rfi::ZeroDMMode zero_dm_from_string(std::string_view s);
 std::string to_string(prepare::rfi::FillMode mode);

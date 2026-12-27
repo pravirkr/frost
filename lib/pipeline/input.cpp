@@ -43,6 +43,10 @@ void require_searchable(const psrio::BlockSource& source) {
     if (source.nchans() == 0 || source.bytes_per_sample() == 0) {
         throw std::invalid_argument("frost: input has no frequency channels");
     }
+    if (source.fswap_enabled()) {
+        throw std::invalid_argument(
+            "frost: read the input in its stored channel order (fswap is on)");
+    }
     (void)to_data_type(source.sample_type());
 }
 
@@ -218,9 +222,9 @@ private:
 // A search-mode file whose NSTOT ends rows before its last sub-integration
 // (some backends write the planned or first-block count): psrio reads only
 // NSTOT samples, so the rest would go unsearched without a word.
-void warn_short_nstot(const std::vector<std::filesystem::path>& paths) {
-    for (const auto& path : paths) {
-        const psrio::formats::psrfits::SearchFile file(path);
+void warn_short_nstot(const psrio::formats::psrfits::SearchStream& stream) {
+    for (std::size_t i = 0; i < stream.nfiles(); ++i) {
+        const auto& file = stream.file(i);
         const auto rows  = file.nrows();
         const auto nsblk = file.subint_samples();
         if (rows < 2 || file.nsamples() >= (rows - 1) * nsblk) {
@@ -230,8 +234,8 @@ void warn_short_nstot(const std::vector<std::filesystem::path>& paths) {
                      "sub-integrations of {} ({} samples); only the first "
                      "{} ({:.1f} s) are read and searched. Fix NSTOT in the "
                      "file to search the rest",
-                     path.string(), file.nsamples(), rows, nsblk, rows * nsblk,
-                     file.nsamples(),
+                     file.path().string(), file.nsamples(), rows, nsblk,
+                     rows * nsblk, file.nsamples(),
                      static_cast<double>(file.nsamples()) * file.tsamp());
     }
 }
@@ -282,7 +286,8 @@ open_baseband_input(const config::InputConfig& input,
     return source;
 }
 
-psrio::BlockSource open_input(const config::InputConfig& input) {
+namespace {
+psrio::BlockSource open_reader(const config::InputConfig& input) {
     const bool have_file = !input.files.empty();
     const bool have_dada = !input.dada_key.empty();
     if (have_file == have_dada) {
@@ -293,11 +298,7 @@ psrio::BlockSource open_input(const config::InputConfig& input) {
     if (have_dada) {
         const auto key = config::parse_dada_key(input.dada_key);
 #ifdef FROST_ENABLE_PSRDADA
-        psrio::formats::psrdada::RingReader reader(key);
-        reader.set_fswap(input.fswap);
-        psrio::BlockSource source(std::move(reader));
-        require_searchable(source);
-        return source;
+        return psrio::BlockSource(psrio::formats::psrdada::RingReader(key));
 #else
         (void)key;
         throw std::runtime_error(
@@ -305,35 +306,34 @@ psrio::BlockSource open_input(const config::InputConfig& input) {
 #endif
     }
 
-    std::vector<std::filesystem::path> paths(input.files.begin(),
-                                             input.files.end());
+    const std::vector<std::filesystem::path> paths(input.files.begin(),
+                                                   input.files.end());
     if (psrio::formats::fbh5::is_hdf5_filterbank(paths.front())) {
         if (paths.size() != 1) {
             throw std::invalid_argument(
                 "frost: an HDF5 filterbank is searched on its own, not "
                 "joined with other files");
         }
-        psrio::formats::fbh5::FilterbankFile reader(paths.front(), input.beam);
-        reader.set_fswap(input.fswap);
-        psrio::BlockSource source(std::move(reader));
-        require_searchable(source);
-        return source;
+        return psrio::BlockSource(
+            psrio::formats::fbh5::FilterbankFile(paths.front(), input.beam));
     }
 
     if (psrio::formats::psrfits::is_search_path(paths.front())) {
-        warn_short_nstot(paths);
         // Calibrated, weighted float32 Stokes I (the reader's default
         // decoding). On CUDA/HIP, Pipeline streams raw 8- or 16-bit stored
         // samples directly to the GPU via read_raw() and decodes on device.
-        psrio::BlockSource stream{psrio::formats::psrfits::SearchStream(paths)};
-        stream.set_fswap(input.fswap);
-        require_searchable(stream);
-        return stream;
+        psrio::formats::psrfits::SearchStream stream(paths);
+        warn_short_nstot(stream);
+        return psrio::BlockSource(std::move(stream));
     }
 
     // One sigproc file, or contiguous ones joined in start-time order.
-    psrio::BlockSource source = psrio::open_block_source(paths);
-    source.set_fswap(input.fswap);
+    return psrio::open_block_source(paths);
+}
+} // namespace
+
+psrio::BlockSource open_input(const config::InputConfig& input) {
+    auto source = open_reader(input);
     require_searchable(source);
     return source;
 }
@@ -461,7 +461,6 @@ public:
          dmt::Backend backend,
          int device_id,
          const psrio::formats::psrfits::RawLayout& layout,
-         bool fswap,
          SizeType block,
          dmt::DeviceSpan<float> dest,
          bool async)
@@ -470,10 +469,13 @@ public:
           m_chunk_samples(detail::psrfits_raw_chunk_samples(layout, block)),
           m_dest(dest),
           m_async(async),
-          m_decoder(backend, device_id, layout, fswap, m_chunk_samples, async) {
-    }
+          m_decoder(backend, device_id, layout, m_chunk_samples, async) {}
 
     ~Impl() { shutdown(); }
+    Impl(const Impl&)            = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&)                 = delete;
+    Impl& operator=(Impl&&)      = delete;
 
     SizeType take(dmt::Stream compute_stream) {
         if (!m_async) {
@@ -488,7 +490,7 @@ public:
         rethrow();
         SizeType nread = 0;
         {
-            std::lock_guard<std::mutex> lock(m_mu);
+            const std::scoped_lock lock(m_mu);
             nread   = m_nread;
             m_ready = false;
         }
@@ -508,7 +510,7 @@ public:
     }
 
     [[nodiscard]] double read_seconds() const {
-        std::lock_guard<std::mutex> lock(m_mu);
+        const std::scoped_lock lock(m_mu);
         return m_read_s;
     }
 
@@ -529,7 +531,7 @@ private:
 
     void shutdown() {
         {
-            std::lock_guard<std::mutex> lock(m_mu);
+            const std::scoped_lock lock(m_mu);
             m_stop = true;
             m_cv.notify_all();
         }
@@ -545,7 +547,7 @@ private:
     }
 
     void trigger(bool wait_rfi) {
-        std::lock_guard<std::mutex> lock(m_mu);
+        const std::scoped_lock lock(m_mu);
         m_ready     = false;
         m_wait_rfi  = wait_rfi;
         m_requested = true;
@@ -560,7 +562,7 @@ private:
     void rethrow() {
         std::exception_ptr eptr;
         {
-            std::lock_guard<std::mutex> lock(m_mu);
+            const std::scoped_lock lock(m_mu);
             eptr = m_eptr;
         }
         if (eptr) {
@@ -602,7 +604,7 @@ private:
         const SizeType total =
             decode_block(std::span(&m_sync_cal, 1), compute_stream, read_s);
         {
-            std::lock_guard<std::mutex> lock(m_mu);
+            const std::scoped_lock lock(m_mu);
             m_read_s += read_s;
         }
         return total;
@@ -615,12 +617,12 @@ private:
         try {
             m_decoder.bind_device();
         } catch (...) {
-            std::lock_guard<std::mutex> lock(m_mu);
+            const std::scoped_lock lock(m_mu);
             m_eptr = std::current_exception();
             m_cv.notify_all();
             return;
         }
-        psrio::formats::psrfits::RawCalibration cals[2];
+        std::array<psrio::formats::psrfits::RawCalibration, 2> cals;
         while (true) {
             bool wait_rfi = false;
             {
@@ -647,7 +649,7 @@ private:
                 eptr = std::current_exception();
             }
             {
-                std::lock_guard<std::mutex> lock(m_mu);
+                const std::scoped_lock lock(m_mu);
                 if (eptr) {
                     m_eptr = std::move(eptr);
                     m_cv.notify_all();
@@ -686,12 +688,11 @@ RawPsrfitsPrefetch::RawPsrfitsPrefetch(
     dmt::Backend backend,
     int device_id,
     const psrio::formats::psrfits::RawLayout& layout,
-    bool fswap,
     SizeType block,
     dmt::DeviceSpan<float> dest,
     bool async)
     : m_impl(std::make_unique<Impl>(
-          source, backend, device_id, layout, fswap, block, dest, async)) {}
+          source, backend, device_id, layout, block, dest, async)) {}
 
 RawPsrfitsPrefetch::~RawPsrfitsPrefetch()                             = default;
 RawPsrfitsPrefetch::RawPsrfitsPrefetch(RawPsrfitsPrefetch&&) noexcept = default;

@@ -46,9 +46,9 @@ frost --beam-files B00.sf --beam-files B01.sf --beam-files B02.sf \
 
 Each beam is searched exactly as a run of its own would search it, and
 beam *k* writes its candidates (and `run.toml` with `--provenance`) to
-`<output-dir>/beam<k>`. For live data, `--beam-dada-keys KEY...` takes one
-PSRDADA ring-buffer key per beam instead. The beams must share the channel count, sampling
-time and frequency axis. They share one device and split the memory limit
+`<output-dir>/beam<k>`, counting from 1. For live data, repeat `-k KEY` once
+per beam instead, each with its PSRDADA ring-buffer key. The beams must share
+the channel count, sampling time and frequency axis. They share one device and split the memory limit
 (`--memory-mib`, or the memory available) evenly with one gulp length: on a
 GPU (`cuda` or `hip`) they run in turn on a single host thread, and on the
 CPU `--nthreads` is shared out across the beams.
@@ -65,8 +65,9 @@ without requantising or writing any intermediate file. On CUDA and HIP, 8- and
 small pinned chunk buffer and decodes on the device; 1/2/4-bit and
 non-time-major layouts decode on the host.
 
-To search PSRFITS at 8 bits or lower (for tight memory budgets), requantise it
-first with `psrio digifil` and pass the resulting filterbank file to frost.
+To search PSRFITS in less memory, use
+[`--waterfall-nbits 8`](resources.md#gulps-and-memory) on a GPU. Requantising
+the file with `psrio digifil` first also shrinks the input buffers.
 
 frost reads the number of samples the `SUBINT` header's `NSTOT` declares,
 as the PSRFITS standard says, even when the file holds more rows. When
@@ -81,12 +82,12 @@ searches one beam per run, chosen with the 0-based `--input-beam`
 
 ```bash
 for beam in 0 1 2 3; do
-    frost --file cube.h5 --input-beam "$beam" --beam "$((beam + 1))" \
-          --dm-max 1000 --output-dir "out/beam$beam"
+    frost --file cube.h5 --input-beam "$beam" --dm-max 1000 \
+          --output-dir "out/beam$beam"
 done
 ```
 
-`--input-beam` is ignored for sigproc files and PSRDADA.
+`--input-beam` is ignored for every other input.
 
 ## PSRDADA ring buffers
 
@@ -103,8 +104,8 @@ the writer ends the stream. `--per-gulp-files` writes one `.cand` file per
 gulp, so candidates appear on disk while the stream runs (see
 [Candidates](candidates.md)).
 
-To search several rings in one process, pass `--beam-dada-keys` (or run one
-`frost -k` per ring).
+To search several rings in one process, repeat `-k` (or run one `frost -k`
+per ring).
 
 ## Float data
 
@@ -112,15 +113,11 @@ To search several rings in one process, pass `--beam-dada-keys` (or run one
 searching and stops with an error naming the sample and channel if it finds
 a NaN or infinity. It does not repair such data.
 
-## Channel order and `--fswap`
+## Channel order
 
-frost searches positive DMs in the order the channels are stored, ascending
-or descending frequency. `--fswap` reverses the channel order as frost reads
-it, which searches the mirrored (negative) DM sweep.
-
-Channel numbers in `--zap-chans` and `zap_chans` refer to channels as frost
-sees them, after `--fswap`; kill files are mirrored to match, so one file
-serves both orders. See [RFI excision](rfi.md#static-masks).
+frost reads the channels in stored order, whether their frequency ascends or
+descends. Channel numbers in `--zap-chans`, `zap_chans`, kill files and
+candidate rows count channels in that order. See [RFI excision](rfi.md#static-masks).
 
 ## Beam number in output names
 

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <vector>
 
@@ -16,19 +17,36 @@
 #include <spdlog/spdlog.h>
 
 #include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 
 #include "lib/internal/rfi_shared.hpp"
 
 namespace frost::pipeline::engine {
 
-inline dmt::OverflowPolicy
-dmt_overflow_policy(dmt::OverflowPolicy policy) noexcept {
-    // Use dmt's width-split brightest policy under frost's keep_brightest so
-    // wide-boxcar red noise cannot evict narrow bursts on the same DM row.
-    return policy == dmt::OverflowPolicy::kKeepBrightest
-               ? dmt::OverflowPolicy::kKeepBrightestByWidth
-               : policy;
-}
+/** The memory a run may use on its selected backend: `available_bytes` (0
+ * queries it), capped by memory_limit_mib. 0 when neither is known. */
+SizeType memory_pool_bytes(const config::PipelineConfig& cfg,
+                           SizeType available_bytes = 0);
+
+/** Host memory this process can still allocate, from the /proc and cgroup
+ * mount points given (0: unknown). */
+SizeType available_host_memory(const std::filesystem::path& proc_root,
+                               const std::filesystem::path& cgroup_root);
+
+/** The trial DMs of `cfg` at `dm_max_snr_loss`. */
+std::vector<float> generate_dm_list(const DedispPlanConfig& cfg);
+
+/** Global per-call candidate capacity for a search scoring `rows` DM rows
+ * over all its planes. A sub-band search keeps at most
+ * max_cands_per_dm per row of every plane, so the global limit is raised to
+ * that bound (rows x max_cands_per_dm): no plane's brightest detections are
+ * dropped globally. Never below max_candidates. */
+SizeType search_call_capacity(const config::SearchConfig& cfg, SizeType rows);
+
+// The brightest detections survive a full buffer, split by width so that
+// wide-boxcar red noise cannot evict narrow bursts on the same DM row.
+inline constexpr auto kOverflowPolicy =
+    dmt::OverflowPolicy::kKeepBrightestByWidth;
 
 inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
     dmt::BoxcarConfig out;
@@ -40,7 +58,7 @@ inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
     out.peak_mode        = cfg.peak_mode;
     out.max_candidates   = cfg.max_candidates;
     out.max_cands_per_dm = cfg.max_cands_per_dm;
-    out.overflow_policy  = dmt_overflow_policy(cfg.overflow_policy);
+    out.overflow_policy  = kOverflowPolicy;
     out.skip_cold_prefix = true;
     out.input_nbits      = 32;
     out.input_mean       = 0.0F;

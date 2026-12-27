@@ -1,14 +1,12 @@
-// GPU PSRFITS raw decoder (CUDA and HIP via gpu_compat.cuh).
-// Mirrors psrio::formats::psrfits::decode_raw() (reader.hpp) with optional
-// channel reversal for --fswap, writing float32 Stokes I directly into
-// DeviceRfi's device input buffer.
+// GPU PSRFITS raw decoder (CUDA and HIP).
+// Mirrors psrio::formats::psrfits::decode_raw() (reader.hpp), writing float32
+// Stokes I directly into DeviceRfi's device input buffer.
 
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "lib/cuda/gpu_utils.cuh"
@@ -18,45 +16,7 @@ namespace frost::pipeline::device {
 
 namespace {
 
-constexpr dmt::Backend kGpuBackend =
-#ifdef FROST_ENABLE_HIP
-    dmt::Backend::kHIP;
-#else
-    dmt::Backend::kCUDA;
-#endif
-
 constexpr int kDecodeThreads = 128;
-
-struct PinnedHostBytes {
-    PinnedHostBytes() = default;
-    explicit PinnedHostBytes(SizeType n) : size(n) {
-        if (n > 0) {
-            void* raw = nullptr;
-            FROST_CUDA_CHECK(cudaHostAlloc(&raw, n, cudaHostAllocDefault));
-            data = static_cast<std::byte*>(raw);
-        }
-    }
-    PinnedHostBytes(const PinnedHostBytes&)            = delete;
-    PinnedHostBytes& operator=(const PinnedHostBytes&) = delete;
-    PinnedHostBytes(PinnedHostBytes&& other) noexcept
-        : data(std::exchange(other.data, nullptr)),
-          size(std::exchange(other.size, 0)) {}
-    PinnedHostBytes& operator=(PinnedHostBytes&&) = delete;
-    ~PinnedHostBytes() {
-        if (data != nullptr) {
-            cudaFreeHost(data);
-        }
-    }
-
-    std::byte* data = nullptr;
-    SizeType size   = 0;
-};
-
-template <typename T> void fit_vec(gpu::DeviceVector<T>& vec, std::size_t n) {
-    if (vec.size() < n) {
-        vec.resize(n);
-    }
-}
 
 using RawSegment = psrio::formats::psrfits::RawSegment;
 static_assert(std::is_trivially_copyable_v<RawSegment>);
@@ -79,7 +39,6 @@ struct DecodeParams {
     int signint;
     int little_endian;
     int calibrated;
-    int fswap;
 };
 
 __device__ inline int
@@ -166,9 +125,8 @@ __global__ void decode_psrfits_kernel(DecodeParams p) {
         value = p.sum != 0 ? (v0 + v1) : v0;
     }
 
-    const int out_c                   = p.fswap != 0 ? (p.nchan - 1 - c) : c;
     p.out[(static_cast<size_t>(s) * static_cast<size_t>(p.nchan)) +
-          static_cast<size_t>(out_c)] = value;
+          static_cast<size_t>(c)] = value;
 }
 
 } // namespace
@@ -178,15 +136,13 @@ public:
     Impl(dmt::Backend backend,
          int device_id,
          const psrio::formats::psrfits::RawLayout& layout,
-         bool fswap,
          SizeType max_chunk_samples,
          bool double_buffer)
         : m_device_id(device_id),
           m_layout(layout),
-          m_fswap(fswap),
           m_max_chunk_samples(max_chunk_samples),
           m_slots(double_buffer ? 2 : 1) {
-        if (backend != kGpuBackend) {
+        if (backend != gpu::kBackend) {
             throw std::invalid_argument("DevicePsrfitsDecoder: unavailable GPU "
                                         "backend");
         }
@@ -354,7 +310,7 @@ public:
         const std::size_t raw_bytes =
             static_cast<std::size_t>(nsamps) *
             static_cast<std::size_t>(m_layout.sample_bytes);
-        auto* d_raw = thrust::raw_pointer_cast(m_dev_raw.data());
+        auto* d_raw = gpu::raw(m_dev_raw);
         FROST_CUDA_CHECK(cudaMemcpyAsync(
             d_raw, m_host_slots[static_cast<std::size_t>(slot)].data, raw_bytes,
             cudaMemcpyHostToDevice, q));
@@ -372,30 +328,26 @@ public:
                 m_dev_weights.size() < cal.weights.size()) {
                 FROST_CUDA_CHECK(cudaStreamSynchronize(q));
             }
-            fit_vec(m_dev_segments, nseg);
-            fit_vec(m_dev_scales, cal.scales.size());
-            fit_vec(m_dev_offsets, cal.offsets.size());
-            fit_vec(m_dev_weights, cal.weights.size());
-            d_seg = thrust::raw_pointer_cast(m_dev_segments.data());
-            d_scl = thrust::raw_pointer_cast(m_dev_scales.data());
-            d_off = thrust::raw_pointer_cast(m_dev_offsets.data());
-            d_wts = thrust::raw_pointer_cast(m_dev_weights.data());
-            FROST_CUDA_CHECK(
-                cudaMemcpyAsync(thrust::raw_pointer_cast(m_dev_segments.data()),
-                                cal.segments.data(), nseg * sizeof(RawSegment),
-                                cudaMemcpyHostToDevice, q));
+            gpu::fit(m_dev_segments, nseg);
+            gpu::fit(m_dev_scales, cal.scales.size());
+            gpu::fit(m_dev_offsets, cal.offsets.size());
+            gpu::fit(m_dev_weights, cal.weights.size());
+            d_seg = gpu::raw(m_dev_segments);
+            d_scl = gpu::raw(m_dev_scales);
+            d_off = gpu::raw(m_dev_offsets);
+            d_wts = gpu::raw(m_dev_weights);
             FROST_CUDA_CHECK(cudaMemcpyAsync(
-                thrust::raw_pointer_cast(m_dev_scales.data()),
-                cal.scales.data(), cal.scales.size() * sizeof(float),
-                cudaMemcpyHostToDevice, q));
+                gpu::raw(m_dev_segments), cal.segments.data(),
+                nseg * sizeof(RawSegment), cudaMemcpyHostToDevice, q));
             FROST_CUDA_CHECK(cudaMemcpyAsync(
-                thrust::raw_pointer_cast(m_dev_offsets.data()),
-                cal.offsets.data(), cal.offsets.size() * sizeof(float),
-                cudaMemcpyHostToDevice, q));
+                gpu::raw(m_dev_scales), cal.scales.data(),
+                cal.scales.size() * sizeof(float), cudaMemcpyHostToDevice, q));
             FROST_CUDA_CHECK(cudaMemcpyAsync(
-                thrust::raw_pointer_cast(m_dev_weights.data()),
-                cal.weights.data(), cal.weights.size() * sizeof(float),
-                cudaMemcpyHostToDevice, q));
+                gpu::raw(m_dev_offsets), cal.offsets.data(),
+                cal.offsets.size() * sizeof(float), cudaMemcpyHostToDevice, q));
+            FROST_CUDA_CHECK(cudaMemcpyAsync(
+                gpu::raw(m_dev_weights), cal.weights.data(),
+                cal.weights.size() * sizeof(float), cudaMemcpyHostToDevice, q));
         }
         // Host raw slot and its calibration arrays are free once H2D completes.
         FROST_CUDA_CHECK(cudaEventRecord(m_slot_free[slot], q));
@@ -419,7 +371,6 @@ public:
         params.signint       = m_layout.signint ? 1 : 0;
         params.little_endian = m_layout.little_endian ? 1 : 0;
         params.calibrated    = m_layout.calibrated ? 1 : 0;
-        params.fswap         = m_fswap ? 1 : 0;
 
         const unsigned chan_blocks = static_cast<unsigned>(
             (params.nchan + kDecodeThreads - 1) / kDecodeThreads);
@@ -449,10 +400,6 @@ public:
         FROST_CUDA_CHECK(cudaStreamSynchronize(m_decode_stream));
     }
 
-    [[nodiscard]] SizeType max_chunk_samples() const noexcept {
-        return m_max_chunk_samples;
-    }
-
     [[nodiscard]] SizeType device_bytes() const noexcept {
         return m_dev_raw.capacity() * sizeof(uint8_t) +
                m_dev_segments.capacity() * sizeof(RawSegment) +
@@ -472,7 +419,6 @@ public:
 private:
     int m_device_id = 0;
     psrio::formats::psrfits::RawLayout m_layout;
-    bool m_fswap                 = false;
     SizeType m_max_chunk_samples = 0;
     int m_slots                  = 1;
     cudaStream_t m_decode_stream = nullptr;
@@ -480,7 +426,7 @@ private:
     bool m_slot_recorded[2]      = {false, false};
     cudaEvent_t m_decode_done    = nullptr;
     cudaEvent_t m_rfi_done       = nullptr;
-    std::vector<PinnedHostBytes> m_host_slots;
+    std::vector<gpu::PinnedBuffer<std::byte>> m_host_slots;
     gpu::DeviceVector<uint8_t> m_dev_raw;
     gpu::DeviceVector<RawSegment> m_dev_segments;
     gpu::DeviceVector<float> m_dev_scales;
@@ -492,15 +438,10 @@ DevicePsrfitsDecoder::DevicePsrfitsDecoder(
     dmt::Backend backend,
     int device_id,
     const psrio::formats::psrfits::RawLayout& layout,
-    bool fswap,
     SizeType max_chunk_samples,
     bool double_buffer)
-    : m_impl(std::make_unique<Impl>(backend,
-                                    device_id,
-                                    layout,
-                                    fswap,
-                                    max_chunk_samples,
-                                    double_buffer)) {}
+    : m_impl(std::make_unique<Impl>(
+          backend, device_id, layout, max_chunk_samples, double_buffer)) {}
 
 DevicePsrfitsDecoder::~DevicePsrfitsDecoder() = default;
 DevicePsrfitsDecoder::DevicePsrfitsDecoder(DevicePsrfitsDecoder&&) noexcept =
@@ -544,10 +485,6 @@ void DevicePsrfitsDecoder::wait_decode_on_stream(dmt::Stream compute_stream) {
 
 void DevicePsrfitsDecoder::synchronize_decode_stream() {
     m_impl->synchronize_decode_stream();
-}
-
-SizeType DevicePsrfitsDecoder::max_chunk_samples() const noexcept {
-    return m_impl->max_chunk_samples();
 }
 
 SizeType DevicePsrfitsDecoder::device_bytes() const noexcept {

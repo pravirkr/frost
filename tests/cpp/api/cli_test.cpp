@@ -151,25 +151,14 @@ TEST_CASE(
     "[cli][robust][provenance]") {
     const auto dir  = frost::test::unique_temp_dir("cli_execution_failure");
     const auto file = dir / "nonfinite.fil";
-    {
-        using namespace frost::testing::detail;
-        std::ofstream out(file, std::ios::binary);
-        write_string_field(out, "HEADER_START");
-        write_kv(out, "data_type", 1);
-        write_kv(out, "nchans", 16);
-        write_kv(out, "nbits", 32);
-        write_kv(out, "nifs", 1);
-        write_kv(out, "fch1", 1400.0);
-        write_kv(out, "foff", -1.0);
-        write_kv(out, "tsamp", 0.001);
-        write_kv(out, "tstart", 58000.0);
-        write_string_field(out, "HEADER_END");
-        std::vector<std::uint32_t> samples(4096 * 16, 0x42c80000U); // 100
-        samples[2048 * 16 + 2] = 0x7fc00000U;
-        out.write(
-            reinterpret_cast<const char*>(samples.data()),
-            static_cast<std::streamsize>(samples.size() * sizeof(samples[0])));
-    }
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 16;
+    spec.nbits  = 32;
+    std::vector<std::uint32_t> samples(4096 * 16, 0x42c80000U); // 100
+    samples[2048 * 16 + 2] = 0x7fc00000U;
+    frost::testing::write_sigproc(
+        file.string(), spec,
+        std::as_bytes(std::span<const std::uint32_t>(samples)));
     const auto result =
         run_frost("--file " + file.string() + " " + kFast +
                   " --provenance --output-dir " + (dir / "out").string());
@@ -190,7 +179,7 @@ TEST_CASE("frost keeps a TOML verbosity when -v is absent", "[cli][robust]") {
     const auto fil = small_filterbank(dir);
     {
         std::ofstream out(dir / "v.toml");
-        out << "verbosity = 1\n[input]\nsigproc_file = \"" << fil << "\"\n";
+        out << "verbosity = 1\n[input]\nfiles = [\"" << fil << "\"]\n";
     }
     const auto toml_only =
         run_frost("--config " + (dir / "v.toml").string() + " " + kFast +
@@ -237,21 +226,16 @@ TEST_CASE("frost lets --file replace a TOML dada_key and rejects mixed inputs",
     CHECK_THAT(bench.output, ContainsSubstring("exactly one"));
 }
 
-TEST_CASE("frost --no-profile turns off a TOML profile", "[cli][robust]") {
+TEST_CASE("frost -v prints the stage profile", "[cli]") {
     const auto dir = frost::test::unique_temp_dir("cli_prof");
-    const auto fil = small_filterbank(dir);
-    {
-        std::ofstream out(dir / "p.toml");
-        out << "profile = true\n[input]\nsigproc_file = \"" << fil << "\"\n";
-    }
-    const auto cfg = "--config " + (dir / "p.toml").string() + " " + kFast;
-    const auto on  = run_frost(cfg + " --output-dir " + (dir / "o1").string());
-    CHECK(on.status == 0);
-    CHECK_THAT(on.output, ContainsSubstring("wide boxcars"));
-    const auto off =
-        run_frost(cfg + " --no-profile --output-dir " + (dir / "o2").string());
-    CHECK(off.status == 0);
-    CHECK_THAT(off.output, !ContainsSubstring("wide boxcars"));
+    const auto args =
+        "--file " + small_filterbank(dir) + " " + kFast + " --output-dir ";
+    const auto quiet = run_frost(args + (dir / "o1").string());
+    CHECK(quiet.status == 0);
+    CHECK_THAT(quiet.output, !ContainsSubstring("memory capacities"));
+    const auto verbose = run_frost(args + (dir / "o2").string() + " -v");
+    CHECK(verbose.status == 0);
+    CHECK_THAT(verbose.output, ContainsSubstring("memory capacities"));
 }
 
 TEST_CASE("frost per-gulp files from an earlier run are overwritten",
@@ -305,14 +289,19 @@ TEST_CASE("the CLI reference documents exactly the options frost offers",
     const std::string reference((std::istreambuf_iterator<char>(file)),
                                 std::istreambuf_iterator<char>());
 
-    // Long options anywhere in the help text (names, --no- forms, aliases),
-    // and short options in the option column.
+    // Long options anywhere in the help text, and short options in the option
+    // column. Both texts explain once that --no-X turns the switch --X off.
+    const auto positive = [](const std::string& option) {
+        return option.starts_with("--no-") ? "--" + option.substr(5) : option;
+    };
     std::set<std::string> offered;
     const std::regex long_option(R"(--[a-z][a-z0-9-]*)");
     for (std::sregex_iterator it(help.output.begin(), help.output.end(),
                                  long_option);
          it != std::sregex_iterator(); ++it) {
-        offered.insert(it->str());
+        if (const auto option = positive(it->str()); option != "--") {
+            offered.insert(option);
+        }
     }
     const std::regex short_option(R"(^\s+(-[a-z]),)");
     std::istringstream lines(help.output);
@@ -335,9 +324,9 @@ TEST_CASE("the CLI reference documents exactly the options frost offers",
     for (std::sregex_iterator it(reference.begin(), reference.end(),
                                  documented_option);
          it != std::sregex_iterator(); ++it) {
-        const auto option = (*it)[1].str();
+        const auto option = positive((*it)[1].str());
         INFO("docs/reference/cli.md documents " << option);
-        CHECK((offered.contains(option) || option == "-vv"));
+        CHECK((offered.contains(option) || option == "-vv" || option == "--"));
     }
 }
 
@@ -369,12 +358,35 @@ TEST_CASE("frost baseband keeps its options apart from the intensity search",
     const auto no_file = run_frost("baseband --sideband lower --tsamp 5");
     CHECK(no_file.status != 0);
     CHECK_THAT(no_file.output, ContainsSubstring("needs input files"));
-    // Seeded clustering does not select the intensity sub-band dedup here:
-    // the run gets past validation and fails on the missing file.
-    const auto seeded = run_frost("baseband --file missing.raw --sideband "
-                                  "lower --tsamp 5 --cluster-mode seeded");
-    CHECK(seeded.status != 0);
-    CHECK_THAT(seeded.output, !ContainsSubstring("subband_dedup"));
+}
+
+TEST_CASE("a repeated option takes its last value and lists collect all",
+          "[cli]") {
+    const auto dir = frost::test::unique_temp_dir("cli_repeat");
+    const auto fil = small_filterbank(dir);
+    std::ofstream(dir / "a.toml") << "[search]\nwtsp = 1.25\n";
+    std::ofstream(dir / "b.toml") << "[search]\nwtsp = 1.5\n";
+    const auto r =
+        run_frost("--config " + (dir / "a.toml").string() + " --config " +
+                  (dir / "b.toml").string() + " --file " + fil + " " + kFast +
+                  " --provenance --output-dir " + dir.string() +
+                  " --subband-levels 2 --subband-levels 1 --cluster-mode off "
+                  "--cluster-mode seeded --rfi-iqrm --no-rfi-iqrm "
+                  "--zap-chans 1 2 --zap-chans 4 5 --zap-freqs 1390 1391 "
+                  "--zap-freqs 1395 1396 -v -v");
+    INFO(r.output);
+    REQUIRE(r.status == 0);
+    const auto run = toml::parse_file((dir / "run.toml").string());
+    const auto cfg = run["config_effective"];
+    CHECK(cfg["search"]["wtsp"].value_or(0.0) == 1.5);
+    CHECK(cfg["search"]["subband_levels"].value_or(0) == 1);
+    CHECK(cfg["search"]["cluster_mode"].value_or(std::string{}) == "seeded");
+    CHECK_FALSE(cfg["rfi"]["iqrm"]["enabled"].value_or(true));
+    REQUIRE(cfg["rfi"]["zap_chans"].is_array());
+    CHECK(cfg["rfi"]["zap_chans"].as_array()->size() == 2);
+    REQUIRE(cfg["rfi"]["zap_freqs"].is_array());
+    CHECK(cfg["rfi"]["zap_freqs"].as_array()->size() == 2);
+    CHECK(cfg["verbosity"].value_or(0) == 2);
 }
 
 TEST_CASE("frost exposes fused search controls and rejects unknown flags",
@@ -386,8 +398,7 @@ TEST_CASE("frost exposes fused search controls and rejects unknown flags",
     for (const auto mode : {"per_width", "across_widths", "all"}) {
         const auto r = run_frost(
             "--file " + fil + " " + kFast + " --peak-mode " + mode +
-            " --max-candidates 100 --max-cands-per-dm 10 --output-dir " +
-            (dir / mode).string());
+            " --max-cands-per-dm 10 --output-dir " + (dir / mode).string());
         CHECK(r.status == 0);
     }
     CHECK(run_frost("--peak-mode invalid").status != 0);
@@ -414,7 +425,7 @@ TEST_CASE("CLI provenance is opt-in and records effective overrides",
     const auto metadata =
         toml::parse_file((dir / "recorded/run.toml").string());
     CHECK(metadata["status"].value<std::string>() == "complete");
-    CHECK(metadata["config_effective"]["dedisp"]["nthreads"].value<int64_t>() ==
+    CHECK(metadata["config_effective"]["device"]["nthreads"].value<int64_t>() ==
           2);
     CHECK(metadata["config_effective"]["search"]["detect_thresh"]
               .value<double>() == 9.5);
@@ -423,7 +434,41 @@ TEST_CASE("CLI provenance is opt-in and records effective overrides",
     CHECK(metadata["memory_plan"]["pool"].value<std::string>() == "host");
     CHECK(metadata["run"]["threads"].value<int64_t>() == 2);
     CHECK(metadata["run"]["samples_read"].value<int64_t>().value_or(0) > 0);
-    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("frost options set their configuration keys", "[cli][robust]") {
+    const auto dir  = frost::test::unique_temp_dir("cli_wiring");
+    const auto base = "--file " + small_filterbank(dir) + " " + kFast +
+                      " --provenance --output-dir " + dir.string() + " ";
+    const auto set  = run_frost(
+        base + "--coherent-dm 12.5 --zap-chans 1 2 --zap-freqs 1390 1391 "
+               "--cluster-mode seeded --subband-levels 1 --rfi-thresh 4.25 "
+               "--waterfall-nbits 8 --rfi-zero-dm poly --rfi-zero-dm-degree 3");
+    INFO(set.output);
+    REQUIRE(set.status == 0);
+    const auto run = toml::parse_file((dir / "run.toml").string());
+    const auto cfg = run["config_effective"];
+    CHECK(cfg["dedisp"]["coherent_dm"].value_or(0.0) == 12.5);
+    CHECK(cfg["rfi"]["zap_chans"][0][1].value_or(0) == 2);
+    CHECK(cfg["rfi"]["zap_freqs"][0][0].value_or(0.0) == 1390.0);
+    CHECK(cfg["rfi"]["narrow"]["threshold"].value_or(0.0) == 4.25);
+    CHECK(cfg["rfi"]["broad"]["threshold"].value_or(0.0) == 4.25);
+    CHECK(cfg["rfi"]["zero_dm_degree"].value_or(0) == 3);
+    CHECK(cfg["search"]["cluster_mode"].value_or(std::string{}) == "seeded");
+    CHECK(cfg["search"]["subband_levels"].value_or(0) == 1);
+    CHECK(cfg["search"]["waterfall_nbits"].value_or(0) == 8);
+    // The fake file records no reference DM to take.
+    const auto automatic = run_frost(base + "--coherent-dm auto");
+    INFO(automatic.output);
+    CHECK(automatic.status == 0);
+
+    for (const std::string bad :
+         {"--coherent-dm 12x", "--zap-chans 3 1", "--zap-freqs 1391 1390"}) {
+        const auto r = run_frost(base + bad);
+        INFO(r.output);
+        CHECK(r.status == 1);
+        CHECK_THAT(r.output, ContainsSubstring(bad.substr(0, bad.find(' '))));
+    }
 }
 
 TEST_CASE("frost --kill-file zaps stored-order channels and checks the count",
@@ -463,19 +508,11 @@ TEST_CASE("frost --kill-file zaps stored-order channels and checks the count",
     CHECK_THAT(plain.output, ContainsSubstring("3 of 16 channels killed"));
     CHECK(zaps("plain") ==
           std::vector<std::pair<int64_t, int64_t>>{{1, 2}, {9, 9}});
-    // --fswap reverses the delivered channels; the file stays in stored order.
-    const auto swapped =
-        run("swapped", "--fswap --kill-file " + (dir / "kill.txt").string());
-    INFO(swapped.output);
-    REQUIRE(swapped.status == 0);
-    CHECK(zaps("swapped") ==
-          std::vector<std::pair<int64_t, int64_t>>{{13, 14}, {6, 6}});
 
     const auto short_run =
         run("short", "--kill-file " + (dir / "short.txt").string());
     CHECK(short_run.status == 1);
     CHECK_THAT(short_run.output, ContainsSubstring("the input has 16"));
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("frost searches contiguous files listed after --file",
@@ -531,5 +568,26 @@ TEST_CASE("frost searches beams given with --beam-files in one process",
     const auto mixed = run_frost("--beam-files " + a + " --file " + b + " " +
                                  kFast + " --output-dir " + out.string());
     CHECK(mixed.status != 0);
-    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("frost checks --device and --device-id", "[device]") {
+    const auto unknown = run_frost("--device nope --file missing.fil");
+    CHECK(unknown.status != 0);
+    CHECK_THAT(unknown.output, ContainsSubstring("Unknown backend"));
+
+    const auto negative = run_frost("--device hip --device-id -3");
+    CHECK(negative.status != 0);
+    CHECK_THAT(negative.output, ContainsSubstring("device-id"));
+
+    const auto id = run_frost(
+        "--device cuda --device-id 1 --file missing.fil --dm-max-snr-loss 0");
+    CHECK(id.status != 0);
+    CHECK_THAT(id.output, ContainsSubstring("dm_max_snr_loss"));
+
+    const auto help = run_frost("--help");
+    CHECK(help.status == 0);
+    CHECK_THAT(help.output, ContainsSubstring("--device"));
+    CHECK_THAT(help.output, !ContainsSubstring("--dedisp-backend"));
+    CHECK(run_frost("--dedisp-backend cpu").status != 0);
+    CHECK_THAT(help.output, ContainsSubstring("--device-id"));
 }

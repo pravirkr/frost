@@ -25,24 +25,21 @@ namespace frost::prepare::rfi {
 
 namespace detail {
 
+/**
+ * Bandpass and rms of `nchans` channels from `nsamps` time samples (row-major,
+ * time then channel), by a recursive median of 5 ("remedian", Rousseeuw &
+ * Bassett 1990) of evenly spaced spectra. Needs finite input and
+ * `nsamps >= 5`; bad geometry throws before any output is written.
+ */
+void measure_bandpass(std::span<const float> h_in,
+                      std::span<float> h_bandpass,
+                      std::span<float> rms,
+                      SizeType nsamps,
+                      SizeType nchans);
+
 using Clock = std::chrono::steady_clock;
 
-constexpr SizeType kMaxBandpassRows = 3125; // 5^5
-constexpr SizeType kMinWindow       = 5;    // measure_bandpass minimum
-// Below this many spectra a per-channel median and MAD are too noisy to flag
-// anything: a channel that happens to be constant across a short tail would be
-// declared dead and killed for that gulp.
-constexpr SizeType kMinBlockSamps = 64;
-constexpr int kMaxDraws           = 10; // neighbour-fill resample attempts
-constexpr SizeType kChanBlock     = 64;
-
-// Random-stream tags, so draws for different purposes never collide.
-enum class Stream : uint8_t {
-    kStreamCell   = 1,
-    kStreamTime   = 2,
-    kStreamNoise  = 3,
-    kStreamMasked = 4,
-};
+constexpr SizeType kChanBlock = 64;
 
 enum class CellState : uint8_t {
     kClean,
@@ -53,33 +50,17 @@ enum class CellState : uint8_t {
     kKadaneChannel,
 };
 
-inline SizeType count_zeros(std::span<const uint8_t> v) {
-    return static_cast<SizeType>(std::count(v.begin(), v.end(), uint8_t{0}));
-}
-
 } // namespace detail
-
-/** Calls `F(C)` for every sample-depth codec RFICleaner::Impl is
- * instantiated against, so each split .cpp can explicitly instantiate or
- * extern-declare its templated members once for all of them. */
-#define FROST_RFI_FOR_EACH_CODEC(F)                                            \
-    F(kernels::Codec<DataType::kUInt1>)                                        \
-    F(kernels::Codec<DataType::kUInt2>)                                        \
-    F(kernels::Codec<DataType::kUInt4>)                                        \
-    F(kernels::Codec<DataType::kUInt8>)                                        \
-    F(kernels::Codec<DataType::kUInt16>)                                       \
-    F(kernels::Codec<DataType::kUInt32>)                                       \
-    F(kernels::Codec<DataType::kFloat32>)
 
 class RFICleaner::Impl {
 public:
     Impl(RfiConfig cfg, const BlockLayout& layout, float baseline_length);
 
     /** Rejects a block execute() cannot clean, before anything changes. */
-    void validate_block(std::span<const uint8_t> block) const;
+    void validate_block(std::span<const float> block) const;
     /** Cleans a block that passed validate_block(). */
-    void execute(std::span<uint8_t> block);
-    std::span<const float> execute_normalized(std::span<uint8_t> block,
+    void execute(std::span<float> block);
+    std::span<const float> execute_normalized(std::span<const uint8_t> block,
                                               SizeType valid);
 
     SizeType memory_usage() const noexcept;
@@ -93,18 +74,10 @@ private:
     RfiConfig m_cfg;
     BlockLayout m_layout;
     SizeType m_nchans;
-    SizeType m_row_bytes        = 0;
-    SizeType m_window_len       = 0;
-    SizeType m_smooth_radius    = 0;
-    SizeType m_time_fill_radius = 0;
-    SizeType m_chan_fill_radius = 0;
-    float m_clip                = 0.0F;
-    bool m_narrow_active        = false;
-    bool m_transform            = false;
-    bool m_need_moments         = false;
-    float m_eq_loc              = 0.0F;
-    float m_eq_scale            = 1.0F;
-    uint64_t m_block_index      = 0;
+    detail::CleanerGeometry m_geom;
+    float m_clip           = 0.0F;
+    bool m_need_moments    = false;
+    uint64_t m_block_index = 0;
 
     std::vector<uint8_t> m_static_mask;
     std::vector<uint8_t> m_mask;
@@ -122,7 +95,7 @@ private:
     void remove_polynomial(SizeType capacity, SizeType valid);
 
     // Current block.
-    uint8_t* m_data   = nullptr;
+    float* m_data     = nullptr; // [time][channel]
     SizeType m_nsamps = 0;
     SizeType m_nwin   = 0;
 
@@ -134,7 +107,7 @@ private:
     std::vector<float> m_clip_mean;
     std::vector<float> m_clip_inv_std;
     std::vector<float> m_bandpass_rows;
-    std::vector<SizeType> m_unmeasured; // windows with no rms, per channel
+    std::vector<int> m_unmeasured; // windows with no rms, per channel
 
     // Per time sample.
     std::vector<float> m_s_det;  // clipped band mean: detection series
@@ -159,64 +132,45 @@ private:
     std::vector<float> m_chunk_min; // over unmeasured cells only
     std::vector<float> m_chunk_max;
 
-    void build_static_mask();
-
-    // Small, perf-sensitive accessors shared by every phase (bandpass,
-    // moments, scan and apply each live in their own .cpp): kept inline
-    // here so they can still be inlined across those translation units.
+    // Inline, so that rfi_cpu_measure.cpp and rfi_cpu.cpp both inline them.
     SizeType window_of(SizeType t) const {
-        return std::min(t / m_window_len, m_nwin - 1);
+        return std::min(t / m_geom.window_len, m_nwin - 1);
     }
-    SizeType window_begin(SizeType w) const { return w * m_window_len; }
+    SizeType window_begin(SizeType w) const { return w * m_geom.window_len; }
     SizeType window_end(SizeType w) const {
-        return w + 1 == m_nwin ? m_nsamps : (w + 1) * m_window_len;
+        return w + 1 == m_nwin ? m_nsamps : (w + 1) * m_geom.window_len;
     }
-    const uint8_t* row(SizeType t) const { return m_data + (t * m_row_bytes); }
-    uint8_t* row(SizeType t) { return m_data + (t * m_row_bytes); }
+    float* row(SizeType t) const { return m_data + (t * m_nchans); }
     SizeType chunk_count() const { return detail::chunk_count(m_nsamps); }
 
     // Robust per-window bandpass level and rms (lib/cpu/rfi_cpu_measure.cpp).
-    template <typename C> void measure_bandpass();
+    void measure_bandpass();
 
     // Per window/channel raw and clipped moments, and the dynamic channel
     // mask (moments outliers, IQRM, mask growth) built from them
     // (lib/cpu/rfi_cpu_measure.cpp).
-    template <typename C> void measure_moments();
+    void measure_moments();
     void build_channel_mask();
 
     // One pass over every row feeding the time- and cell-level detectors:
     // zero-DM series, spectral spread, Kadane along frequency and time,
     // zdot (lib/cpu/rfi_cpu_measure.cpp).
-    template <typename C> void scan_rows();
+    void scan_rows();
 
     // Combines the scan's per-row and per-channel statistics into the
     // final time-sample and channel flags (lib/cpu/rfi_cpu.cpp).
     void build_flags();
 
     // Cleans the block in place: fills flagged cells/rows, and applies
-    // any zero-DM/equalisation transform (lib/cpu/rfi_cpu.cpp).
+    // any zero-DM transform (lib/cpu/rfi_cpu.cpp).
     float zero_dm_term(SizeType c, SizeType t) const;
     uint64_t
     draw(detail::Stream stream, SizeType t, SizeType c, int attempt) const;
     float level(SizeType w, SizeType c, float v) const;
-    template <typename C>
-    float denormalise(SizeType w, SizeType c, float v) const;
     float to_noise_units(SizeType w, SizeType c, float out) const;
-    template <typename C>
     float
     fill_value(detail::Stream stream, SizeType w, SizeType t, SizeType c) const;
-    template <typename C> void apply();
+    void apply();
 };
-
-// Instantiated once, in the .cpp that defines each template member; every
-// other .cpp only ever sees these declarations, so execute()'s dispatch
-// in rfi_cpu.cpp links against them instead of re-instantiating.
-#define FROST_RFI_EXTERN_IMPL_METHODS(C)                                       \
-    extern template void RFICleaner::Impl::measure_bandpass<C>();              \
-    extern template void RFICleaner::Impl::measure_moments<C>();               \
-    extern template void RFICleaner::Impl::scan_rows<C>();                     \
-    extern template void RFICleaner::Impl::apply<C>();
-FROST_RFI_FOR_EACH_CODEC(FROST_RFI_EXTERN_IMPL_METHODS)
-#undef FROST_RFI_EXTERN_IMPL_METHODS
 
 } // namespace frost::prepare::rfi

@@ -26,23 +26,6 @@ double subband_time_shift_samples(double dm,
 double subband_dm_step(float f_low, float f_high, float tsamp) noexcept;
 
 /**
- * How `SubbandDedupPlan` turns matching pairs into groups.
- *
- * `kTransitive` (default): union-find over every matching pair. A quarter
- * reaches the full band through the half it nests in, and a nested row
- * that matches two wide rows of one plane joins them, although pass 1
- * kept those apart. On real data such rows are mostly DM wings of one
- * bright pulse, so this keeps the row count low; a weak distinct event
- * close to a bright one in time and DM can be absorbed.
- *
- * `kSeeded`: rows are placed widest first (then brightest) and each joins
- * the first placed row it matches; groups never merge, so a nested row
- * cannot bridge two wide rows. Cleaner per-event semantics, but DM wings
- * stay as extra rows (1.1-1.7x more sub-band rows on the benchmark files).
- */
-enum class SubbandDedupMode : uint8_t { kTransitive, kSeeded };
-
-/**
  * Deduplicates already within-band-merged giants that lie on one
  * dispersion curve. A pair associates only when the channel ranges
  * nest, the narrower giant's time matches the wider giant's after
@@ -55,7 +38,16 @@ enum class SubbandDedupMode : uint8_t { kTransitive, kSeeded };
  * (`chan_end - chan_begin + 1`), with S/N breaking a span tie;
  * `members` is the sum. `dm_tol` is not used: it is a trial index.
  *
- * How matches form groups is `SubbandDedupMode`.
+ * `ClusterMode` says how matches form groups. `kChain`: every matching pair
+ * joins. A quarter reaches the full band through the half it nests in, and a
+ * nested row that matches two wide rows of one plane joins them, although
+ * pass 1 kept those apart. On real data such rows are mostly DM wings of one
+ * bright pulse, so this keeps the row count low; a weak distinct event close
+ * to a bright one in time and DM can be absorbed. `kSeeded`: rows are placed
+ * widest first (then brightest) and each joins the first placed row it
+ * matches; groups never merge, so a nested row cannot bridge two wide rows,
+ * but DM wings stay as extra rows (1.1-1.7x more sub-band rows on the
+ * benchmark files). `kOff` groups nothing.
  *
  * This is a separate pass from `ClusterLabelPlan`. Equal extents of one
  * plane stay apart here (that merge already happened inside one FDMT
@@ -64,8 +56,7 @@ enum class SubbandDedupMode : uint8_t { kTransitive, kSeeded };
  */
 class SubbandDedupPlan {
 public:
-    explicit SubbandDedupPlan(
-        SubbandDedupMode mode = SubbandDedupMode::kTransitive)
+    explicit SubbandDedupPlan(ClusterMode mode = ClusterMode::kChain)
         : m_mode(mode) {}
 
     /** `tsamp` is the file sampling time in seconds. An empty list is
@@ -84,7 +75,7 @@ public:
                                     std::span<const SizeType> labels);
 
 private:
-    SubbandDedupMode m_mode;
+    ClusterMode m_mode;
 };
 
 } // namespace frost::search

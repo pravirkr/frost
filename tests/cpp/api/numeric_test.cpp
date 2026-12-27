@@ -28,6 +28,8 @@ TEST_CASE("float classification covers IEEE boundary representations",
         CAPTURE(bits);
         CHECK(frost::is_finite(std::bit_cast<float>(bits)));
     }
+    CHECK_FALSE(frost::is_positive_finite(0.0F));
+    CHECK_FALSE(frost::is_positive_finite(-1.0F));
 }
 
 TEST_CASE("double classification covers IEEE boundary representations",

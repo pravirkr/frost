@@ -6,12 +6,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <dmt/algorithms/fdmt_boxcar.hpp>
-#include <dmt/common/dm_grids.hpp>
 
 #include <frost/pipeline/dedisp.hpp>
 
 using frost::pipeline::DedispPlanConfig;
-using frost::pipeline::generate_dm_list;
 
 namespace {
 
@@ -68,19 +66,6 @@ TEST_CASE("FDMT search depth includes staggered bands in the plan",
                           "too deep for 64 channels: at most 5"));
 }
 
-TEST_CASE("generate_dm_list spans [dm_min, dm_max] with increasing trials",
-          "[dedisp]") {
-    const auto cfg = make_config();
-    const auto dms = generate_dm_list(cfg);
-
-    REQUIRE(dms.size() >= 2);
-    CHECK(dms.front() == cfg.dm_min);
-    CHECK(dms.back() >= cfg.dm_max);
-    for (std::size_t i = 1; i < dms.size(); ++i) {
-        CHECK(dms[i] > dms[i - 1]);
-    }
-}
-
 TEST_CASE("FDMT plan uses ascending channel edges for either axis",
           "[dedisp]") {
     auto cfg              = make_config();
@@ -105,56 +90,4 @@ TEST_CASE("FDMT plan uses ascending channel edges for either axis",
     cfg.f0     = 0.1F;
     CHECK_THROWS_AS(frost::pipeline::make_dmt_fdmt_plan(cfg),
                     std::invalid_argument);
-}
-
-TEST_CASE("dm_max_snr_loss uses dmt's S/N-loss grid and chan_dm",
-          "[dedisp][grid]") {
-    auto cfg            = make_config();
-    cfg.dm_max_snr_loss = 0.05F;
-    for (const double chan_dm : {0.0, 20.0}) {
-        cfg.chan_dm     = chan_dm;
-        const auto grid = generate_dm_list(cfg);
-        dmt::plans::DMGridConfig model;
-        model.f_min        = 1384.5;
-        model.f_max        = 1400.5;
-        model.nchans       = cfg.nchans;
-        model.tsamp        = cfg.dt;
-        model.pulse_width  = 1.0e-3;
-        model.chan_dm      = chan_dm;
-        model.max_snr_loss = 0.05;
-        const auto expected =
-            dmt::plans::generate_dm_grid(model, cfg.dm_min, cfg.dm_max);
-        REQUIRE(grid.size() == expected.size());
-        CHECK(grid.front() == static_cast<float>(expected.front()));
-        CHECK(grid.back() == static_cast<float>(expected.back()));
-        const std::vector<double> trials(grid.begin(), grid.end());
-        std::vector<double> test;
-        for (int i = 0; i <= 500; ++i)
-            test.push_back(cfg.dm_max * i / 500.0);
-        for (const double loss :
-             dmt::plans::calculate_snr_loss(model, trials, test))
-            CHECK(loss <= 0.051);
-    }
-    // Coherently dedispersed channels lose their intra-channel smearing
-    // near chan_dm, so a fast-sampled low-frequency band needs more trials.
-    cfg.nchans         = 64;
-    cfg.dt             = 64.0e-6F;
-    cfg.f0             = 400.0F;
-    cfg.dm_pulse_width = 0.0F;
-    cfg.chan_dm        = 0.0;
-    const auto plain   = generate_dm_list(cfg).size();
-    cfg.chan_dm        = 25.0;
-    CHECK(generate_dm_list(cfg).size() > plain);
-
-    cfg.block_nsamps = 1024;
-    const auto plan  = frost::pipeline::make_dmt_fdmt_plan(cfg);
-    CHECK(plan.get_chan_dm() == 25.0);
-}
-
-TEST_CASE("dmt's grid refuses a DM range under one sample of delay",
-          "[dedisp][grid]") {
-    auto cfg            = make_config(); // 16 x 1 MHz at 1400 MHz, 1 ms
-    cfg.dm_max          = 10.0F;         // about half a sample
-    cfg.dm_max_snr_loss = 0.1F;
-    CHECK_THROWS_AS(generate_dm_list(cfg), std::invalid_argument);
 }

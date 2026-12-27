@@ -1,9 +1,11 @@
 # Catch2 test framework (CPM).
-CPMFindPackage(
+CPMAddPackage(
   NAME Catch2
   VERSION 3.16.0
   GITHUB_REPOSITORY catchorg/Catch2
   OPTIONS "CATCH_INSTALL_DOCS OFF" "CATCH_INSTALL_EXTRAS OFF"
+  EXCLUDE_FROM_ALL YES
+  SYSTEM YES
 )
 if(NOT Catch2_FOUND AND NOT TARGET Catch2::Catch2WithMain)
   message(
@@ -80,7 +82,6 @@ function(frost_add_test_suite target suite)
   endif()
   target_compile_definitions(
     ${target} PRIVATE FROST_APP_PATH="$<TARGET_FILE:frost_app>"
-                      FROST_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
                       FROST_PROJECT_VERSION="${PROJECT_VERSION}"
                       FROST_CLI_REFERENCE="${PROJECT_SOURCE_DIR}/docs/reference/cli.md"
   )

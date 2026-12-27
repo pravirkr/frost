@@ -28,9 +28,8 @@ bool within_dm_smear(const Giant& a,
                      const ClusterTolerances& tol,
                      double step,
                      SizeType widest) noexcept {
-    const double ddm =
-        std::abs(static_cast<double>(a.dm) - static_cast<double>(b.dm));
-    double growth = 1.0;
+    const double ddm = std::abs(a.dm - b.dm);
+    double growth    = 1.0;
     if (tol.snr_floor > 0.0) {
         const double ratio =
             static_cast<double>(std::max(a.snr, b.snr)) / tol.snr_floor;
@@ -87,16 +86,6 @@ SizeType find_root(std::vector<SizeType>& parent, SizeType x) {
     return x;
 }
 
-// Largest sample distance at which two giants can coincide: the time
-// tolerance scales with the wider boxcar of the pair.
-SizeType max_time_reach(std::span<const Giant> candidates, SizeType time_tol) {
-    SizeType widest = 1;
-    for (const auto& g : candidates) {
-        widest = std::max(widest, giant_boxcar_width(g));
-    }
-    return time_reach(widest, time_tol);
-}
-
 } // namespace
 
 std::vector<SizeType>
@@ -108,8 +97,7 @@ ClusterLabelPlan::execute(std::span<const Giant> candidates,
     if (n < 2) {
         return labels;
     }
-    constexpr auto kMax  = std::numeric_limits<SizeType>::max();
-    const SizeType reach = max_time_reach(candidates, tol.time_tol);
+    constexpr auto kMax = std::numeric_limits<SizeType>::max();
 
     // Sort indices by sample once; stable counting-sort into DM bins below
     // preserves ascending sample order inside every bin.
@@ -126,7 +114,7 @@ ClusterLabelPlan::execute(std::span<const Giant> candidates,
         max_dm = std::max(max_dm, candidates[i].dm_idx);
     }
     const SizeType dm_span = max_dm - min_dm;
-    SizeType bin_width     = dm_span == 0 ? 1 : dm_span + 1;
+    SizeType bin_width     = 1; // unused with a single bin
     SizeType nbins         = 1;
     if (n >= 64 && dm_span > 0 && tol.dm_tol < dm_span) {
         constexpr SizeType kTargetBinWidth = 64;
@@ -230,6 +218,9 @@ ClusterLabelPlan::execute(std::span<const Giant> candidates,
             b_samp.begin());
     };
 
+    if (m_mode == ClusterMode::kOff) {
+        return labels;
+    }
     if (m_mode == ClusterMode::kChain) {
         // Pair (pos, q) is tested once from the wider giant (ties: the lower
         // CSR index), over that giant's own time window and only across DM
@@ -284,7 +275,9 @@ ClusterLabelPlan::execute(std::span<const Giant> candidates,
         return labels;
     }
 
-    // Seeded: brightest first, ties by index.
+    // Seeded: brightest first, ties by index. The time tolerance scales with
+    // the wider boxcar of a pair, so no pair is further apart than `reach`.
+    const SizeType reach = time_reach(std::ranges::max(b_width), tol.time_tol);
     std::vector<SizeType> by_snr(n);
     std::iota(by_snr.begin(), by_snr.end(), SizeType{0});
     std::ranges::stable_sort(by_snr, [&](SizeType a, SizeType b) {

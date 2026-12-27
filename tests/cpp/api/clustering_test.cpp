@@ -1,6 +1,8 @@
 #include <algorithm>
-#include <bit>
 #include <cmath>
+#include <limits>
+#include <numeric>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -30,24 +32,6 @@ Giant make_giant(float snr,
 }
 } // namespace
 
-TEST_CASE("ClusterLabelPlan groups directly coincident candidates under "
-          "one label",
-          "[clustering]") {
-    std::vector<Giant> cands = {
-        make_giant(5.0F, 1000, 0, 10),
-        make_giant(8.0F, 1002, 0, 11), // close in time/filter/dm to [0]
-        make_giant(6.0F, 5000, 0, 10), // far away -> separate cluster
-    };
-
-    ClusterLabelPlan plan;
-    const ClusterTolerances tol{/*time_tol=*/5, /*filter_tol=*/1, /*dm_tol=*/2};
-    const auto labels = plan.execute(cands, tol);
-
-    REQUIRE(labels.size() == 3);
-    CHECK(labels[0] == labels[1]);
-    CHECK(labels[0] != labels[2]);
-}
-
 TEST_CASE("ClusterLabelPlan transitively merges a chain of coincident "
           "candidates",
           "[clustering]") {
@@ -65,23 +49,6 @@ TEST_CASE("ClusterLabelPlan transitively merges a chain of coincident "
     REQUIRE(labels.size() == 3);
     CHECK(labels[0] == labels[1]);
     CHECK(labels[1] == labels[2]);
-}
-
-TEST_CASE("ClusterLabelPlan gives every candidate its own label when none "
-          "are coincident",
-          "[clustering]") {
-    std::vector<Giant> cands = {
-        make_giant(5.0F, 0, 0, 0),
-        make_giant(5.0F, 10000, 0, 0),
-        make_giant(5.0F, 20000, 0, 0),
-    };
-    ClusterLabelPlan plan;
-    const ClusterTolerances tol{2, 1, 1};
-    const auto labels = plan.execute(cands, tol);
-
-    CHECK(labels[0] != labels[1]);
-    CHECK(labels[0] != labels[2]);
-    CHECK(labels[1] != labels[2]);
 }
 
 TEST_CASE("ClusterLabelPlan keeps different channel extents apart",
@@ -169,56 +136,6 @@ TEST_CASE("Physical DM tolerance keeps neighbours and drops distant trials",
     narrow_a.filter_width = narrow_b.filter_width = 1;
     narrow_a.filter_idx = narrow_b.filter_idx = 0;
     CHECK(frost::search::are_coincident(narrow_a, narrow_b, tol));
-}
-
-TEST_CASE("ClusterLabelPlan time-sorted sweep equals the pairwise partition",
-          "[clustering][robust]") {
-    // The sweep must give exactly the labels of the O(N^2) union-find.
-    std::vector<Giant> cands;
-    unsigned state  = 12345U;
-    const auto next = [&state](unsigned mod) {
-        state = (state * 1664525U) + 1013904223U;
-        return (state >> 8U) % mod;
-    };
-    for (int i = 0; i < 1500; ++i) {
-        Giant g        = uwl_giant(6.0F + static_cast<float>(next(400)) / 10.0F,
-                                   next(20000), next(338));
-        g.filter_idx   = next(6);
-        g.filter_width = SizeType{1} << g.filter_idx;
-        g.chan_end     = (next(3) == 0) ? 3327 : 6655;
-        cands.push_back(g);
-    }
-    for (const auto& tol :
-         {ClusterTolerances{3, 3, 200}, ClusterTolerances{3, 3, 10},
-          ClusterTolerances{3, 3, 200, 8.0, 512.0e-6}}) {
-        // Reference: the pairwise union-find.
-        const auto n = cands.size();
-        std::vector<SizeType> parent(n);
-        for (SizeType i = 0; i < n; ++i) {
-            parent[i] = i;
-        }
-        const auto root = [&](SizeType x) {
-            while (parent[x] != x) {
-                x = parent[x];
-            }
-            return x;
-        };
-        for (SizeType i = 0; i < n; ++i) {
-            for (SizeType j = i + 1; j < n; ++j) {
-                if (frost::search::are_coincident(cands[i], cands[j], tol)) {
-                    const SizeType a = root(i);
-                    const SizeType b = root(j);
-                    if (a != b) {
-                        parent[std::max(a, b)] = std::min(a, b);
-                    }
-                }
-            }
-        }
-        const auto labels = ClusterLabelPlan{}.execute(cands, tol);
-        for (SizeType i = 0; i < n; ++i) {
-            REQUIRE(labels[i] == root(i));
-        }
-    }
 }
 
 TEST_CASE("Seeded clustering is bounded by the brightest member and does "
@@ -335,102 +252,154 @@ TEST_CASE("Seeded clustering keeps the pulses of a bright periodic source "
     }
 }
 
-TEST_CASE("DM-binned clustering matches pairwise oracle on wide DM ranges",
-          "[clustering]") {
-    // 1200 candidates spanning 9000 DM trials (exercises multi-bin CSR path
-    // with tol.dm_tol << dm_span) for both kChain and kSeeded, on one band
-    // and on three planes with different bands.
-    for (const bool mixed : {false, true}) {
-        CAPTURE(mixed);
-        std::vector<Giant> cands;
-        cands.reserve(1200);
-        unsigned state  = 9876543U;
-        const auto next = [&state](unsigned mod) {
-            state = (state * 1664525U) + 1013904223U;
-            return (state >> 8U) % mod;
+namespace {
+
+// Compare against a mathematical product without multiplying: a time
+// separation fits if the ceiling of separation/width fits the tolerance.
+bool reference_coincident(const Giant& a,
+                          const Giant& b,
+                          const ClusterTolerances& tol) {
+    const auto distance = [](SizeType x, SizeType y) {
+        return x > y ? x - y : y - x;
+    };
+    const auto width = std::max(a.filter_width, b.filter_width);
+    const auto dt    = distance(a.samp_idx, b.samp_idx);
+    return a.plane == b.plane && a.chan_begin == b.chan_begin &&
+           a.chan_end == b.chan_end &&
+           dt / width + (dt % width != 0) <= tol.time_tol &&
+           distance(a.filter_idx, b.filter_idx) <= tol.filter_tol &&
+           distance(a.dm_idx, b.dm_idx) <= tol.dm_tol;
+}
+
+// Labels by brute force over all pairs that `coincident` joins: union-find
+// (kChain) or claiming by the brightest unclaimed candidate (kSeeded).
+std::vector<SizeType> reference_labels(
+    const std::vector<Giant>& candidates,
+    const ClusterTolerances& tol,
+    ClusterMode mode,
+    bool (*coincident)(const Giant&, const Giant&, const ClusterTolerances&)) {
+    std::vector<SizeType> labels(candidates.size());
+    std::iota(labels.begin(), labels.end(), SizeType{0});
+    if (mode == ClusterMode::kChain) {
+        const auto root = [&labels](SizeType x) {
+            while (labels[x] != x) {
+                x = labels[x];
+            }
+            return x;
         };
-        for (int i = 0; i < 1200; ++i) {
-            Giant g = uwl_giant(6.0F + (static_cast<float>(next(300)) / 10.0F),
-                                next(4000), next(9000));
-            g.filter_idx   = next(6);
-            g.filter_width = SizeType{1} << g.filter_idx;
-            if (mixed) {
-                // Three planes with their own bands: the per-pair DM step
-                // fallback and the plane / channel-extent rejection.
-                const unsigned band = next(3);
-                g.plane             = band;
-                if (band == 1) {
-                    g.f_low    = 704.0F;
+        for (SizeType i = 0; i < candidates.size(); ++i) {
+            for (SizeType j = i + 1; j < candidates.size(); ++j) {
+                if (coincident(candidates[i], candidates[j], tol)) {
+                    const auto a = root(i), b = root(j);
+                    labels[std::max(a, b)] = std::min(a, b);
+                }
+            }
+        }
+        for (SizeType i = 0; i < labels.size(); ++i) {
+            labels[i] = root(i);
+        }
+    } else {
+        auto order = labels;
+        std::ranges::stable_sort(order, [&](SizeType a, SizeType b) {
+            return candidates[a].snr > candidates[b].snr;
+        });
+        std::vector<bool> assigned(candidates.size());
+        for (const auto seed : order) {
+            if (assigned[seed]) {
+                continue;
+            }
+            assigned[seed] = true;
+            for (SizeType j = 0; j < candidates.size(); ++j) {
+                if (!assigned[j] &&
+                    coincident(candidates[seed], candidates[j], tol)) {
+                    assigned[j] = true;
+                    labels[j]   = seed;
+                }
+            }
+        }
+    }
+    return labels;
+}
+} // namespace
+
+TEST_CASE("ClusterLabelPlan matches the pairwise oracle",
+          "[clustering][robust]") {
+    // 338 DM trials, and 9000 to exercise the multi-bin path with
+    // tol.dm_tol << dm_span; on one band and on three planes with different
+    // bands (the per-pair DM step fallback and the plane rejection).
+    for (const auto& [dm_span, nsamps] :
+         {std::pair{338U, 20000U}, std::pair{9000U, 4000U}}) {
+        for (const bool mixed : {false, true}) {
+            CAPTURE(dm_span, mixed);
+            std::vector<Giant> cands;
+            unsigned state  = 9876543U;
+            const auto next = [&state](unsigned mod) {
+                state = (state * 1664525U) + 1013904223U;
+                return (state >> 8U) % mod;
+            };
+            for (int i = 0; i < 1500; ++i) {
+                Giant g =
+                    uwl_giant(6.0F + (static_cast<float>(next(400)) / 10.0F),
+                              next(nsamps), next(dm_span));
+                g.filter_idx   = next(6);
+                g.filter_width = SizeType{1} << g.filter_idx;
+                g.chan_end     = next(3) == 0 ? 3327 : 6655;
+                g.plane        = mixed ? next(3) : 0;
+                if (g.plane == 1) {
                     g.f_high   = 2368.0F;
                     g.chan_end = 3327;
-                } else if (band == 2) {
+                } else if (g.plane == 2) {
                     g.f_low      = 2368.0F;
                     g.chan_begin = 3328;
+                    g.chan_end   = 6655;
+                }
+                cands.push_back(g);
+            }
+            for (const auto& tol :
+                 {ClusterTolerances{3, 3, 200}, ClusterTolerances{3, 3, 10},
+                  ClusterTolerances{3, 3, 0},
+                  ClusterTolerances{3, 3, 200, 8.0, 512.0e-6},
+                  ClusterTolerances{3, 3, 120, 8.0, 512.0e-6}}) {
+                for (const auto mode :
+                     {ClusterMode::kChain, ClusterMode::kSeeded}) {
+                    REQUIRE(ClusterLabelPlan{mode}.execute(cands, tol) ==
+                            reference_labels(cands, tol, mode,
+                                             frost::search::are_coincident));
                 }
             }
-            cands.push_back(g);
         }
-        const std::size_t n = cands.size();
-        for (const auto& tol :
-             {ClusterTolerances{3, 3, 200}, ClusterTolerances{3, 3, 0},
-              ClusterTolerances{3, 3, 120, 8.0, 512.0e-6}}) {
-            // Pairwise chain reference.
-            std::vector<SizeType> parent(n);
-            for (SizeType i = 0; i < n; ++i) {
-                parent[i] = i;
-            }
-            const auto root = [&](SizeType x) {
-                while (parent[x] != x) {
-                    x = parent[x];
-                }
-                return x;
-            };
-            for (SizeType i = 0; i < n; ++i) {
-                for (SizeType j = i + 1; j < n; ++j) {
-                    if (frost::search::are_coincident(cands[i], cands[j],
-                                                      tol)) {
-                        const SizeType a = root(i);
-                        const SizeType b = root(j);
-                        if (a != b) {
-                            parent[std::max(a, b)] = std::min(a, b);
-                        }
-                    }
-                }
-            }
-            const auto chain =
-                ClusterLabelPlan{ClusterMode::kChain}.execute(cands, tol);
-            for (SizeType i = 0; i < n; ++i) {
-                REQUIRE(chain[i] == root(i));
-            }
+    }
+}
 
-            // Pairwise seeded reference.
-            std::vector<SizeType> order(n);
-            for (SizeType i = 0; i < n; ++i) {
-                order[i] = i;
+TEST_CASE(
+    "clustering respects mathematical time tolerance at integer boundaries",
+    "[clustering][contracts][overflow]") {
+    constexpr auto kMax = std::numeric_limits<SizeType>::max();
+    std::vector<Giant> candidates;
+    for (SizeType width :
+         {SizeType{1}, SizeType{2}, SizeType{3}, kMax / 2 + 1, kMax}) {
+        for (SizeType sample : {SizeType{0}, SizeType{1}, SizeType{63},
+                                kMax / 2, kMax - 1, kMax}) {
+            Giant candidate;
+            candidate.samp_idx     = sample;
+            candidate.filter_width = width;
+            candidate.snr = static_cast<float>(candidates.size() % 7 + 1);
+            candidates.push_back(candidate);
+        }
+    }
+    for (const auto time : {SizeType{0}, SizeType{1}, SizeType{2}, kMax / 2,
+                            kMax / 2 + 1, kMax}) {
+        const ClusterTolerances tol{time, 0, 0};
+        for (const auto& a : candidates) {
+            for (const auto& b : candidates) {
+                CHECK(frost::search::are_coincident(a, b, tol) ==
+                      reference_coincident(a, b, tol));
             }
-            std::stable_sort(order.begin(), order.end(),
-                             [&](SizeType a, SizeType b) {
-                                 return cands[a].snr > cands[b].snr;
-                             });
-            std::vector<SizeType> ref_seeded(n);
-            std::vector<uint8_t> claimed(n, 0);
-            for (const SizeType seed : order) {
-                if (claimed[seed] != 0) {
-                    continue;
-                }
-                claimed[seed]    = 1;
-                ref_seeded[seed] = seed;
-                for (SizeType j = 0; j < n; ++j) {
-                    if (claimed[j] == 0 && frost::search::are_coincident(
-                                               cands[seed], cands[j], tol)) {
-                        claimed[j]    = 1;
-                        ref_seeded[j] = seed;
-                    }
-                }
-            }
-            const auto seeded =
-                ClusterLabelPlan{ClusterMode::kSeeded}.execute(cands, tol);
-            REQUIRE(seeded == ref_seeded);
+        }
+        for (const auto mode : {ClusterMode::kChain, ClusterMode::kSeeded}) {
+            CHECK(
+                ClusterLabelPlan(mode).execute(candidates, tol) ==
+                reference_labels(candidates, tol, mode, reference_coincident));
         }
     }
 }

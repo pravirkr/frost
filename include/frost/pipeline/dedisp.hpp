@@ -1,7 +1,5 @@
 #pragma once
 
-#include <vector>
-
 #include <dmt/common/plans.hpp>
 
 #include <frost/common/policies.hpp>
@@ -24,9 +22,6 @@ struct DedispPlanConfig {
     SizeType block_nsamps  = 0; // contiguous block length for valid-mode FDMT
     SizeType subband_depth = 0; // search depth, including staggered bands
 };
-
-/** Generates the trial DMs at `dm_max_snr_loss`. */
-std::vector<float> generate_dm_list(const DedispPlanConfig& cfg);
 
 /** Builds a valid-mode FDMT plan with ascending channel-edge frequencies. */
 dmt::plans::FDMTPlan make_dmt_fdmt_plan(const DedispPlanConfig& cfg);

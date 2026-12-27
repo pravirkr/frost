@@ -10,17 +10,15 @@ Both run today on one RTX 6000 Ada (numbers in
 
 - **CryoPAF L-band commensal real-time search.** One process searches 3
   beams with a 15-30 s buffer at sub-band depth 1, DM 0-5000 (`--beam-files`
-  or `--beam-dada-keys`), at most 0.27 of real time with 30 s gulps on 1
+  or repeated `-k`), at most 0.27 of real time with 30 s gulps on 1
   CPU core. Open:
   PSRDADA multi-beam input is tested only with rings the tests fill, not
   with live writers; one process's gulp cycles are somewhat longer than
   three separate processes' (same rows, less device memory); no clean
   false-alarm rate yet (every beam holds a pulsar).
 - **Offline Parkes UWL search.** One beam, 8-bit, 64 µs, DM 100-1100, at
-  sub-band depth 4 (2.2x real time) or 5 (1.3x) on 1 CPU core. At depth 5,
-  host clustering takes 39 s of the 67 s on 1 core (parallel per-plane host
-  clustering speeds up multi-threaded CPU runs; GPU runs stay on 1 host core
-  until clustering moves to device).
+  sub-band depth 4 (2.2x real time) or 5 (1.3x) on 1 CPU core. GPU runs
+  cluster on 1 host core.
 
 ## Science and correctness
 
@@ -39,7 +37,6 @@ the total false-alarm rate, or a trials-corrected significance column.
   false-alarm rate when the RFI mask changes every gulp. dmt scores the first
   `S + W - 1` endpoints after a change with the OR-mask variance; a
   measurable loss there would be reported to dmt as a bug.
-- **GPU validation** of the masked device path.
 - **Per-call candidate capacity across FDMT paths.** `max_cands_per_dm`
   bounds each DM row per FDMTBoxcar call. The skewed-window path searches
   sub-band rows late, by their lag, and drains in an extra call, so a
@@ -73,7 +70,7 @@ the total false-alarm rate, or a trials-corrected significance column.
   only 42 pulses keep a detection near their DM) and friends-of-friends
   clustering, which with `cand_sep_dm` 200 chains successive pulses through
   their wings at other DMs into one row (8 of 66 written at cap 128;
-  `--cand-sep-dm 10` writes 59 at depth 0, but at sub-band depth 1 it lowers
+  `cand_sep_dm = 10` writes 59 at depth 0, but at sub-band depth 1 it lowers
   recovery: 53 -> 26 of 66 on the same gulp). A larger cap multiplies
   clustering time (up to 461 s per 605 s). A
   burst in the same gulp can be crowded out the same way. The opt-in
@@ -88,7 +85,7 @@ the total false-alarm rate, or a trials-corrected significance column.
   `min(max_candidates, 1048576)` and `CandidatePostprocessPlan::estimate_memory`
   tracks the actual reserved vectors plus per-slot scratch (~2.8 GB estimated
   vs 2.3 GB measured on depth-4 Parkes UWL, down from 10.4 GB; explicit
-  `--max-pending-candidates` values remain honoured verbatim).
+  `max_pending_candidates` values remain honoured verbatim).
 - Pending candidates can grow for as long as an excursion stays open;
   `max_pending_candidates` still fails explicitly. Decide whether long
   excursions need a splitting policy. On the skewed-window path the
@@ -129,7 +126,7 @@ the total false-alarm rate, or a trials-corrected significance column.
   gate although their strongest S/N is retained. Strongest-member
   coordinates fix six of seven such cases; in the seventh (masked) case the
   strongest member itself lies outside the gate, and an RFI stress case has
-  the reverse. Review grouping uncertainty and both sub-band dedup modes
+  the reverse. Review grouping uncertainty and both clustering modes
   with these fixtures.
 - **Default RFI on red-noise-heavy data.** With narrow/broad excision,
   clustering can absorb a real injected pulse into a nearby red-noise event;
@@ -163,14 +160,14 @@ DM trials default to dmt's S/N-loss grid at `--dm-max-snr-loss 0.1` and a
 full candidate buffer keeps the brightest detections. The 0.1 is
 provisional. On a Parkes UWL file (6656 channels, 64 µs, coherently
 dedispersed to DM 413), `--coherent-dm auto` raised an FRB at DM 411 from
-28.7 to 29.9σ, while the `--dm-tol` grid can lose up to half the S/N under
+28.7 to 29.9σ, while the retired `--dm-tol` grid lost up to half the S/N under
 the coherent model. `--coherent-dm` stays a user choice (default 0).
 
 - Calibrate `--dm-max-snr-loss` with injections over DM, width and band
   (S/N recovered against trials and run time), with and without a coherent
   DM, including DMs far from it.
 - Pass static channel zaps to the grid as its `kill_mask`.
-- In sub-band planes pruned by `--subband-max-snr-loss`, searched DM rows
+- In sub-band planes pruned by `subband_max_snr_loss`, searched DM rows
   are not adjacent in `dm_idx`, so clustering's adjacent-trial rule and
   `cand_sep_dm` (counted in trials) behave differently there; check that
   clusters do not split (none did on the UWL burst).
@@ -234,12 +231,9 @@ bottleneck on the fused engine.
 - GPU runs use pageable host copies and do not overlap the next gulp's
   FDMT/RFI with the current search, except 8- and 16-bit search-mode
   PSRFITS, which streams through a pinned ring and decodes the next gulp
-  on the device during the search. Non-default host RFI uploads a block
-  per gulp.
+  on the device during the search.
 - The bandpass stage (remedian seed plus clipped refinement) is about 70%
   of default cleaning time.
-- xsimd is already a dependency but unused. Apply it to a CPU kernel only
-  after that kernel is measured to be hot.
 
 ## Packaging
 
@@ -276,7 +270,7 @@ beams as RFI would cover most offline use. Multi-beam RFI rejection belongs
 here too.
 
 Several beams already run in one process (`--beam-files`,
-`--beam-dada-keys`), each with its own search; candidates are not yet
+repeated `-k`), each with its own search; candidates are not yet
 matched across beams.
 
 ### Baseband search

@@ -19,7 +19,7 @@ lib/
   common/                       finiteness, version, configuration parsing and validation
   output/                       candidate writer, provenance
   pipeline/                     orchestration, DM/FDMT plans, input, memory, profile, benchmark
-  search/                       clustering, merging, rate limiting, sub-band dedup
+  search/                       clustering, merging, sub-band dedup
   prepare/                      shared RFI configuration, kill-file and host decisions
   cpu/*.cpp                     CPU implementations (RFI, bandpass)
   cuda/*_cuda.cu, *.cuh         CUDA/HIP implementations and toolkit helpers
@@ -31,6 +31,7 @@ cmake/
   frostGPU.cmake                GPU toolchain selection and options
   frostDependencies.cmake       pinned dependencies
   frostInstall.cmake            installation and package exports
+  FindPSRDADA.cmake, *.in       PSRDADA lookup; build-info and package templates
 scripts/
   check_architecture.sh         mechanical boundary checks
   ci_static_analysis.sh         pre-commit, architecture and clang-tidy runner
@@ -39,7 +40,6 @@ tests/
   cpp/api/                      public API and CLI tests
   cpp/internal/                 white-box tests and device kernels
   cpp/support/                  shared fixtures
-  cpp/data/                     local recordings, gitignored
   consumer/                     external public-target smoke project
 docs/
   architecture.md, decisions.md developer documents, not published
@@ -57,7 +57,7 @@ CITATION.cff                    software citation
 
 - Public headers are included as `<frost/...>`. They never include private
   headers, CUDA, HIP or Thrust, and never change declarations through
-  backend macros. Existing public include paths are preserved.
+  backend macros.
 - Private headers live in `lib/internal/` (with device-only `.cuh` headers in
   `lib/cuda/`) and are included by quoted repository-root paths
   (`"lib/internal/rfi_kernels.hpp"`, `"lib/cuda/gpu_utils.cuh"`). CPU and GPU
@@ -75,9 +75,8 @@ CITATION.cff                    software citation
 ## Code
 
 **Public API** (`include/frost/`): C++20, `std::span` on the host and
-`dmt::DeviceSpan` for device memory, the concepts in
-`frost/common/policies.hpp` and `frost::DataType` instead of ad-hoc bit
-depths. Errors are exceptions (`std::runtime_error`,
+`dmt::DeviceSpan` for device memory, and `frost::DataType` instead of ad-hoc
+bit depths. Errors are exceptions (`std::runtime_error`,
 `std::invalid_argument`). Public classes carry a short comment on intent.
 
 **Inner kernels** (`lib/cpu/`, `lib/cuda/`, `lib/internal/`):
@@ -154,7 +153,7 @@ Release builds use `-O3 -ffast-math` and, by default, `-march=native`.
   planner alike. On a device, `DeviceRfi::codes_to_fdmt` cleans the block
   straight into codes, one time chunk at a time with a halo of the
   time-fill radius (`codes_chunk`), so no whole float waterfall exists;
-  zero-DM subtract, zdot and equalise need whole-window output moments and
+  zero-DM subtract and zdot need whole-window output moments and
   clean the float block first. Codes are those of the float path, cell for
   cell (device test).
 - Each gulp's channel mask goes to `FDMTBoxcar::execute(waterfall,
@@ -195,8 +194,7 @@ Release builds use `-O3 -ffast-math` and, by default, `-march=native`.
 - All candidate storage is bounded. Exceeding pending capacity throws;
   engine overflow warns once and is counted. Candidates are never silently
   dropped.
-- Estimates are reported separately from measured capacities (`-v`,
-  `--profile`).
+- Estimates are reported separately from measured capacities (`-v`).
 
 ## Configuration and provenance
 
@@ -214,7 +212,7 @@ No new third-party dependency without discussion first.
 
 - System: OpenMP, HDF5, single-precision FFTW.
 - CPM-pinned: dmt, psrio, PSRDADA (Linux, `FROST_WITH_PSRDADA`), fmt,
-  spdlog, HighFive, xsimd, toml++, CLI11, Catch2. Local checkouts are opt-in
+  spdlog, HighFive, toml++, CLI11, Catch2. Local checkouts are opt-in
   only (`-DCPM_dmt_SOURCE=/path/to/dmt`).
 - Installs fetch dependencies over the network (`decisions.md`).
   `environment.yml` lists the system dependencies; CI does not test it.
@@ -259,13 +257,12 @@ cmake --preset cpu && cmake --build --preset cpu && ctest --preset cpu
   the expected behaviour, suspect the fixture first.
 - CTest runs tests in parallel with `OMP_NUM_THREADS=1`, so they never
   oversubscribe the cores; a test of threaded behaviour sets its own count.
-- The `[calibration]` studies run a few seeds by default, enough for every
-  assertion on the full pipeline. Run them at scale with
-  `FROST_CALIBRATION_RECOVERY_SEEDS`, `FROST_CALIBRATION_STRESS_SEEDS` or
-  `FROST_CALIBRATION_POLICY_SEEDS`, and set `FROST_CALIBRATION_OUTPUT` to a
-  directory to write their CSV tables.
-- Data-dependent tests (`[data]`) read local recordings from
-  `tests/cpp/data/` (gitignored) and skip when they are absent.
+- The `[calibration]` studies run one seed on a reduced grid by default,
+  enough for every assertion on the full pipeline. Run them in full with
+  more than one seed (`FROST_CALIBRATION_RECOVERY_SEEDS`,
+  `FROST_CALIBRATION_STRESS_SEEDS`), or with `FROST_CALIBRATION_OUTPUT` set
+  to a directory to write their CSV tables. Studies of anything frost does
+  not ship are not kept in `tests/`.
 - Format changed files only: `pre-commit run clang-format --files <files>`
   (clang-format 23.1.1). clang-tidy 23 runs from the `ci-tidy` preset
   (`scripts/ci_static_analysis.sh`); every suppression names a check and

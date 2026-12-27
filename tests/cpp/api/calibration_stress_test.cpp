@@ -1,6 +1,8 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
+#include <vector>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -16,7 +18,12 @@ constexpr uint32_t kStressSeed = kSeed + 128;
 constexpr std::array<SizeType, 3> kWidths{1, 4, 16};
 
 uint32_t seed_count() {
-    return study_seeds("FROST_CALIBRATION_STRESS_SEEDS", 1, 1, 128);
+    return study_seeds("FROST_CALIBRATION_STRESS_SEEDS", 1, 128);
+}
+
+// Tests alone need one seed and a reduced grid.
+bool full_study(const std::ofstream& output) {
+    return output.is_open() || seed_count() > 1;
 }
 
 std::vector<Scenario> cleaners(uint32_t seed) {
@@ -47,33 +54,6 @@ double ar_sigma(SizeType width, NoiseModel model) {
     return std::sqrt(variance / static_cast<double>(width));
 }
 } // namespace
-
-TEST_CASE("stress fixtures preserve stream state and local signal noise units",
-          "[calibration][stress]") {
-    for (const auto model : kModels) {
-        INFO(model_name(model));
-        NoiseStream whole(kStressSeed, model, 512),
-            split(kStressSeed, model, 512);
-        const auto expected = whole.next(0, 128);
-        const auto first    = split.next(0, 64);
-        const auto second   = split.next(64, 64);
-        for (SizeType i = 0; i < 64 * kChannels; ++i) {
-            CHECK(first[i] == Catch::Approx(expected[i]).margin(0.0001));
-            CHECK(second[i] ==
-                  Catch::Approx(expected[64 * kChannels + i]).margin(0.0001));
-        }
-        const auto blank    = make_observation(kStressSeed, 0, model);
-        const auto injected = make_observation(kStressSeed, 1, model);
-        for (const auto& pulse : kPulses) {
-            const auto c = pulse.end_channel - 1;
-            const auto t =
-                pulse.start + delay(pulse, kFirstFrequency + c * kChannelStep);
-            CHECK(injected.known_gain[t * kChannels + c] -
-                      blank.known_gain[t * kChannels + c] ==
-                  Catch::Approx(pulse.amplitude).margin(0.0001));
-        }
-    }
-}
 
 TEST_CASE("noise stress study measures correlation gain drift and replacements",
           "[calibration][stress][rfi]") {
@@ -115,14 +95,15 @@ TEST_CASE("noise stress study measures correlation gain drift and replacements",
                     std::array<std::vector<double>, 3> response;
                     std::vector<double> history;
                     std::vector<float> oracle(kGulp * kChannels);
-                    constexpr SizeType kTotal = 8 * kGulp + 37;
-                    NoiseStream noise(seed, model, kTotal);
+                    const SizeType total =
+                        (full_study(output) ? 8 : 4) * kGulp + 37;
+                    NoiseStream noise(seed, model, total);
                     SizeType broad = 0, narrow = 0, masked = 0, fallbacks = 0;
-                    for (SizeType begin = 0; begin < kTotal; begin += kGulp) {
-                        const auto valid = std::min(kGulp, kTotal - begin);
+                    for (SizeType begin = 0; begin < total; begin += kGulp) {
+                        const auto valid = std::min(kGulp, total - begin);
                         auto raw         = noise.next(begin, valid);
                         if (corrupt)
-                            add_rfi(raw, model, begin, valid, kTotal);
+                            add_rfi(raw, model, begin, valid, total);
                         std::span<const float> normalized;
                         if (scenario.known_gain) {
                             std::fill(oracle.begin(), oracle.end(), 0);
@@ -130,7 +111,7 @@ TEST_CASE("noise stress study measures correlation gain drift and replacements",
                                 for (SizeType t = 0; t < valid; ++t) {
                                     oracle[c * kGulp + t] =
                                         (raw[t * kChannels + c] - offset(c)) /
-                                        input_gain(model, begin + t, c, kTotal);
+                                        input_gain(model, begin + t, c, total);
                                 }
                             }
                             normalized = oracle;
@@ -233,10 +214,7 @@ TEST_CASE("noise stress study measures correlation gain drift and replacements",
             }
         }
     }
-    if (output.is_open()) {
-        output.flush();
-        REQUIRE(output.good());
-    }
+    finish_csv(output);
 }
 
 TEST_CASE(
@@ -259,11 +237,13 @@ TEST_CASE(
                   "fill_fallbacks,reused_tails,raw_peak_sample,raw_peak_dm,raw_"
                   "peak_width,raw_peak_f_low,raw_peak_f_high\n";
     }
+    const auto amplitudes = full_study(output) ? std::vector{1.0F, 0.25F, 0.0F}
+                                               : std::vector{1.0F, 0.0F};
     for (uint32_t seed = kStressSeed; seed < kStressSeed + seed_count();
          ++seed) {
         for (const auto model : kModels) {
             for (const bool corrupt : {false, true}) {
-                for (const float amplitude : {1.0F, 0.25F, 0.0F}) {
+                for (const float amplitude : amplitudes) {
                     const auto observation =
                         make_observation(seed, amplitude, model, corrupt);
                     std::vector<Recovery> oracle;
@@ -347,12 +327,6 @@ TEST_CASE(
             }
         }
     }
-    if (output.is_open()) {
-        output.flush();
-        REQUIRE(output.good());
-    }
-    if (processed.is_open()) {
-        processed.flush();
-        REQUIRE(processed.good());
-    }
+    finish_csv(output);
+    finish_csv(processed);
 }

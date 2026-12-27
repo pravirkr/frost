@@ -10,26 +10,21 @@
 
 namespace frost::pipeline::device {
 
-namespace {
+using prepare::rfi::FillMode;
+using prepare::rfi::ZeroDMMode;
 
-__device__ inline int window_of(int t, int window_len, int nwin) {
-    const int w = t / window_len;
-    return w < nwin ? w : nwin - 1;
-}
+namespace {
 
 // Cell states, as RFICleaner's CellState.
 enum : uint8_t { kClean, kUnmeasured, kExcised };
 
 } // namespace
 
-constexpr int kFillNeighbour = 0;
-constexpr int kFillNoise     = 2;
-
 __device__ inline float zero_dm_term(const ApplyParams& p, int c, int t) {
-    if (p.zero_dm == 1) {
+    if (p.zero_dm == ZeroDMMode::kSubtract) {
         return static_cast<float>(p.skeep[t]);
     }
-    if (p.zero_dm == 2) {
+    if (p.zero_dm == ZeroDMMode::kZdot) {
         return (p.zdot_a[c] * static_cast<float>(p.skeep[t])) + p.zdot_b[c];
     }
     return 0.0F;
@@ -38,18 +33,15 @@ __device__ inline float zero_dm_term(const ApplyParams& p, int c, int t) {
 // A value in noise units about the channel's local level, in output units.
 __device__ inline float level(const ApplyParams& p, int w, int c, float v) {
     const int i = (w * p.nchans) + c;
-    return p.equalize != 0 ? p.eq_loc + (p.eq_scale * v)
-                           : p.loc_all[i] + (p.scale_all[i] * v);
+    return p.loc_all[i] + (p.scale_all[i] * v);
 }
 
 __device__ inline float
-noise_fill(const ApplyParams& p, uint64_t stream, int t, int c) {
-    if (p.fill != kFillNoise) {
+noise_fill(const ApplyParams& p, Stream stream, int t, int c) {
+    if (p.fill != FillMode::kNoise) {
         return 0.0F;
     }
-    return normal_deviate(hash5(p.seed, p.block_index,
-                                (stream << 56U) ^ static_cast<uint64_t>(t),
-                                static_cast<uint64_t>(c), 0));
+    return kernels::normal(cell_draw(p.seed, p.block_index, stream, t, c, 0));
 }
 
 // State of cell (t, c) of an unflagged row and, when clean, its value
@@ -122,16 +114,14 @@ __global__ void apply_unflagged(const uint8_t* bytes, ApplyParams p) {
             atomicAdd(p.counters + kind, 1);
         }
         float fill = 0.0F;
-        if (p.fill == kFillNeighbour) {
+        if (p.fill == FillMode::kNeighbour) {
             const int lo = c > p.chan_radius ? c - p.chan_radius : 0;
             const int hi = min(c + p.chan_radius, p.nchans - 1);
             bool found   = false;
             for (int a = 0; a < kMaxDraws && !found; ++a) {
                 const uint64_t h =
-                    hash5(p.seed, p.block_index,
-                          (kStreamCell << 56U) ^ static_cast<uint64_t>(t),
-                          static_cast<uint64_t>(c), static_cast<uint64_t>(a));
-                const int src = uniform_index(h, lo, hi);
+                    cell_draw(p.seed, p.block_index, Stream::kCell, t, c, a);
+                const int src = kernels::uniform_index(h, lo, hi);
                 if (p.mask[src] == 0) {
                     continue;
                 }
@@ -146,7 +136,7 @@ __global__ void apply_unflagged(const uint8_t* bytes, ApplyParams p) {
                 atomicAdd(p.counters + 3, 1);
             }
         } else {
-            fill = noise_fill(p, kStreamNoise, t, c);
+            fill = noise_fill(p, Stream::kNoise, t, c);
         }
         value = level(p, w, c, fill);
     }
@@ -169,21 +159,19 @@ __global__ void apply_flagged(ApplyParams p) {
     // Column 0 holds sample out_t0.
     float* chan = p.out + (static_cast<size_t>(dst) * p.capacity);
     const int o = p.out_t0;
-    if (p.fill != kFillNeighbour) {
-        chan[t - o] = level(p, w, c, noise_fill(p, kStreamNoise, t, c));
+    if (p.fill != FillMode::kNeighbour) {
+        chan[t - o] = level(p, w, c, noise_fill(p, Stream::kNoise, t, c));
         return;
     }
     const int lo = t > p.time_radius ? t - p.time_radius : 0;
     const int hi = min(t + p.time_radius, p.nsamps - 1);
     for (int a = 0; a < kMaxDraws; ++a) {
         const uint64_t h =
-            hash5(p.seed, p.block_index,
-                  (kStreamTime << 56U) ^ static_cast<uint64_t>(t),
-                  static_cast<uint64_t>(c), static_cast<uint64_t>(a));
-        const int src = uniform_index(h, lo, hi);
+            cell_draw(p.seed, p.block_index, Stream::kTime, t, c, a);
+        const int src = kernels::uniform_index(h, lo, hi);
         if (p.time_flags[src] == 0) {
             const int ws = window_of(src, p.window_len, p.nwin);
-            if (ws == w || p.equalize != 0) {
+            if (ws == w) {
                 chan[t - o] = chan[src - o];
             } else {
                 // Across a calibration window: the source's noise units
@@ -204,26 +192,21 @@ __global__ void apply_flagged(ApplyParams p) {
 // spectrum cancels like every kept one. One block per row.
 __device__ inline float
 rezero_value(const ApplyParams& p, int t, int c, bool& missed) {
-    if (p.fill != kFillNeighbour) {
-        return noise_fill(p, kStreamNoise, t, c);
+    if (p.fill != FillMode::kNeighbour) {
+        return noise_fill(p, Stream::kNoise, t, c);
     }
     const int lo  = t > p.time_radius ? t - p.time_radius : 0;
     const int hi  = min(t + p.time_radius, p.nsamps - 1);
     const int dst = p.flip != 0 ? p.nchans - 1 - c : c;
     for (int a = 0; a < kMaxDraws; ++a) {
         const uint64_t h =
-            hash5(p.seed, p.block_index,
-                  (kStreamTime << 56U) ^ static_cast<uint64_t>(t),
-                  static_cast<uint64_t>(c), static_cast<uint64_t>(a));
-        const int src = uniform_index(h, lo, hi);
+            cell_draw(p.seed, p.block_index, Stream::kTime, t, c, a);
+        const int src = kernels::uniform_index(h, lo, hi);
         if (p.time_flags[src] != 0) {
             continue;
         }
         const float out =
             p.out[(static_cast<size_t>(dst) * p.capacity) + (src - p.out_t0)];
-        if (p.equalize != 0) {
-            return (out - p.eq_loc) / p.eq_scale;
-        }
         const int i = (window_of(src, p.window_len, p.nwin) * p.nchans) + c;
         return (out - p.loc_all[i]) * p.inv_all[i];
     }
@@ -320,7 +303,6 @@ void DeviceRfi::Impl::apply(cudaStream_t q,
                             q));
     }
 
-    const auto zdm = m_cfg.zero_dm;
     ApplyParams p{};
     p.stride      = row;
     p.nsamps      = nsamps;
@@ -330,20 +312,15 @@ void DeviceRfi::Impl::apply(cudaStream_t q,
     p.window_len  = window_len(nsamps);
     p.nwin        = nwin;
     p.clip        = m_clip;
-    p.narrow      = m_narrow ? 1 : 0;
+    p.narrow      = m_geom.narrow ? 1 : 0;
     p.kspec       = m_cfg.kadane_spectrum.enabled ? 1 : 0;
     p.kchan       = m_cfg.kadane_channel.enabled ? 1 : 0;
-    p.fill        = static_cast<int>(m_cfg.fill);
-    p.zero_dm     = zdm == prepare::rfi::ZeroDMMode::kSubtract ? 1
-                    : zdm == prepare::rfi::ZeroDMMode::kZdot   ? 2
-                                                               : 0;
-    p.transform   = m_transform ? 1 : 0;
-    p.equalize    = m_cfg.equalize ? 1 : 0;
-    p.eq_loc      = m_eq_loc;
-    p.eq_scale    = m_eq_scale;
-    p.chan_radius = as_int(m_chan_radius, "chan radius");
+    p.fill        = m_cfg.fill;
+    p.zero_dm     = m_cfg.zero_dm;
+    p.transform   = m_geom.transform ? 1 : 0;
+    p.chan_radius = as_int(m_geom.chan_fill_radius, "chan radius");
     p.time_radius = static_cast<int>(
-        std::min(m_time_radius, static_cast<SizeType>(nsamps)));
+        std::min(m_geom.time_fill_radius, static_cast<SizeType>(nsamps)));
     p.seed        = m_cfg.seed;
     p.block_index = m_block_index;
     p.loc_all     = raw(m_loc);
@@ -352,8 +329,8 @@ void DeviceRfi::Impl::apply(cudaStream_t q,
     p.mask        = raw(m_mask);
     p.time_flags  = raw(m_time_flags);
     p.skeep       = raw(m_skeep);
-    p.zdot_a      = p.zero_dm == 2 ? raw(m_zdot_a) : nullptr;
-    p.zdot_b      = p.zero_dm == 2 ? raw(m_zdot_b) : nullptr;
+    p.zdot_a      = p.zero_dm == ZeroDMMode::kZdot ? raw(m_zdot_a) : nullptr;
+    p.zdot_b      = p.zero_dm == ZeroDMMode::kZdot ? raw(m_zdot_b) : nullptr;
     p.kspec_pos   = p.kspec != 0 ? raw(m_kspec_pos) : nullptr;
     p.kspec_neg   = p.kspec != 0 ? raw(m_kspec_neg) : nullptr;
     p.seg_pos     = p.kchan != 0 ? raw(m_seg_pos) : nullptr;
@@ -396,7 +373,7 @@ template <DataType D> void DeviceRfi::Impl::apply_range(cudaStream_t q) {
         check_launch();
     }
     if (nflagged > 0) {
-        if (m_rezero) {
+        if (m_geom.transform) {
             apply_flagged_rezero<<<nflagged, kThreads, 0, q>>>(p);
         } else {
             apply_flagged<<<dim3(blocks_for(nflagged), p.nchans), kThreads, 0,
@@ -528,11 +505,7 @@ __global__ void normalize_short_transform(const uint8_t* in,
                                           int valid,
                                           int flip,
                                           float clip,
-                                          int zero_dm,
-                                          int transform,
-                                          int equalize,
-                                          float eq_loc,
-                                          float eq_scale,
+                                          ZeroDMMode zero_dm,
                                           const uint8_t* mask,
                                           const float* tail_loc,
                                           const float* tail_scale,
@@ -565,16 +538,14 @@ __global__ void normalize_short_transform(const uint8_t* in,
         const float z = (x - tail_loc[c]) *
                         (tail_scale[c] > 0.0F ? 1.0F / tail_scale[c] : 1.0F);
         float term    = 0.0F;
-        if (zero_dm == 1) {
+        if (zero_dm == ZeroDMMode::kSubtract) {
             term = band_mean;
-        } else if (zero_dm == 2) {
+        } else if (zero_dm == ZeroDMMode::kZdot) {
             term = (zdot_a[c] * band_mean) + zdot_b[c];
         }
         const float transformed =
-            tail_scale[c] <= 0.0F ? x
-            : equalize != 0       ? eq_loc + (eq_scale * (z - term))
-            : transform != 0      ? tail_loc[c] + (tail_scale[c] * (z - term))
-                                  : x;
+            tail_scale[c] > 0.0F ? tail_loc[c] + (tail_scale[c] * (z - term))
+                                 : x;
         const float scale = out_scale[c] > 0.0F ? 1.0F / out_scale[c] : 1.0F;
         const int dst     = flip != 0 ? nchans - 1 - c : c;
         dest[(static_cast<size_t>(dst) * capacity) + t] =
@@ -589,8 +560,6 @@ __global__ void normalize_kernel(const uint8_t* in,
                                  int block_n,
                                  int valid,
                                  int flip,
-                                 int window_len,
-                                 int nwin,
                                  int calibration_windows,
                                  const uint8_t* mask,
                                  const float* loc,
@@ -601,7 +570,7 @@ __global__ void normalize_kernel(const uint8_t* in,
     // Warm short tails retain the preceding window's bandpass and mask.
     // Only a cold start falls back to measuring the short block itself.
     float short_mean = 0.0F, short_std = 0.0F;
-    const bool cold = valid < kMinBlockSamps && calibration_windows == 0;
+    const bool cold = calibration_windows == 0;
     if (cold) {
         double mean = 0.0, variance = 0.0;
         for (int t = 0; t < valid; ++t) {
@@ -617,9 +586,7 @@ __global__ void normalize_kernel(const uint8_t* in,
     for (int t = static_cast<int>(threadIdx.x); t < block_n; t += blockDim.x) {
         float value = 0.0F;
         if (t < valid && mask[c]) {
-            const int w       = valid < kMinBlockSamps && !cold
-                                    ? calibration_windows - 1
-                                    : min(t / window_len, nwin - 1);
+            const int w       = cold ? 0 : calibration_windows - 1;
             const float mean  = cold ? short_mean : loc[w * nchans + c];
             const float sigma = cold ? short_std : scale[w * nchans + c];
             const float x =
@@ -694,7 +661,7 @@ __global__ void poly_subtract(float* x,
 }
 
 int DeviceRfi::Impl::prepare_polynomial(cudaStream_t q, int nchans, bool flip) {
-    if (m_cfg.zero_dm != prepare::rfi::ZeroDMMode::kPoly) {
+    if (m_cfg.zero_dm != ZeroDMMode::kPoly) {
         return 0;
     }
     const auto n = static_cast<std::size_t>(nchans);
@@ -761,12 +728,10 @@ void DeviceRfi::Impl::remove_polynomial(
     FROST_CUDA_CHECK(cudaStreamSynchronize(q));
 }
 
-dmt::DeviceSpan<const float>
-DeviceRfi::Impl::normalize_to_fdmt(SizeType nchans,
+void DeviceRfi::Impl::check_output(SizeType nchans,
                                    SizeType nsamps,
                                    SizeType valid,
-                                   bool flip,
-                                   dmt::Stream stream) {
+                                   bool flip) const {
     if (!m_have_block || nchans != m_layout.nchans || nsamps != m_block ||
         valid != m_nsamps) {
         throw std::invalid_argument(
@@ -776,6 +741,15 @@ DeviceRfi::Impl::normalize_to_fdmt(SizeType nchans,
         throw std::invalid_argument(
             "device normalization must flip exactly when df < 0");
     }
+}
+
+dmt::DeviceSpan<const float>
+DeviceRfi::Impl::normalize_to_fdmt(SizeType nchans,
+                                   SizeType nsamps,
+                                   SizeType valid,
+                                   bool flip,
+                                   dmt::Stream stream) {
+    check_output(nchans, nsamps, valid, flip);
     // A chunked 8-bit clean never sizes m_normalized, whatever the block's
     // state.
     if (m_codes && m_chunk.chunk > 0) {
@@ -791,18 +765,18 @@ DeviceRfi::Impl::normalize_to_fdmt(SizeType nchans,
         normalize_cleaned<<<dim3(blocks_for(i_valid), i_nch), kThreads, 0, q>>>(
             raw(m_normalized), i_nch, i_cap, 0, 0, i_valid, flip ? 1 : 0,
             window_len(i_valid), window_count(i_valid), raw(m_mask),
-            m_transform ? raw(m_out_loc) : raw(m_loc),
-            m_transform ? raw(m_out_scale) : raw(m_scale));
+            m_geom.transform ? raw(m_out_loc) : raw(m_loc),
+            m_geom.transform ? raw(m_out_scale) : raw(m_scale));
         check_launch();
         remove_polynomial(q, i_nch, i_cap, i_valid, flip);
         return {
-            raw(m_normalized), nchans * nsamps, {gpu_backend(), m_device_id}};
+            raw(m_normalized), nchans * nsamps, {gpu::kBackend, m_device_id}};
     }
     // A block too short to clean: calibrate the raw samples directly, with
     // the preceding block's last window when there is one.
     fit(m_normalized, nchans * nsamps);
     normalize_short(q, raw(m_normalized), i_cap, i_nch, i_valid, flip);
-    return {raw(m_normalized), nchans * nsamps, {gpu_backend(), m_device_id}};
+    return {raw(m_normalized), nchans * nsamps, {gpu::kBackend, m_device_id}};
 }
 
 void DeviceRfi::Impl::normalize_short(cudaStream_t q,
@@ -811,10 +785,8 @@ void DeviceRfi::Impl::normalize_short(cudaStream_t q,
                                       int nchans,
                                       int valid,
                                       bool flip) {
-    const int window = window_len(valid);
-    const int nwin   = window_count(valid);
-    const bool warm  = m_calibration_windows > 0;
-    if (warm && m_transform) {
+    const bool warm = m_calibration_windows > 0;
+    if (warm && m_geom.transform) {
         const auto last =
             (m_calibration_windows - 1) * static_cast<SizeType>(nchans);
         FROST_CUDA_CHECK(
@@ -827,25 +799,19 @@ void DeviceRfi::Impl::normalize_short(cudaStream_t q,
         }
         dispatch_dtype(m_layout.dtype, [&]<DataType D>() {
             normalize_short_transform<D><<<blocks_for(valid), kThreads, 0, q>>>(
-                raw(m_bytes), as_int(m_row_bytes, "row"), nchans, capacity,
-                valid, flip ? 1 : 0, m_clip,
-                m_cfg.zero_dm == prepare::rfi::ZeroDMMode::kSubtract ? 1
-                : m_cfg.zero_dm == prepare::rfi::ZeroDMMode::kZdot   ? 2
-                                                                     : 0,
-                m_transform ? 1 : 0, m_cfg.equalize ? 1 : 0, m_eq_loc,
-                m_eq_scale, raw(m_mask), raw(m_loc) + last, raw(m_scale) + last,
-                raw(m_out_loc) + last, raw(m_out_scale) + last,
-                m_cfg.zero_dm == prepare::rfi::ZeroDMMode::kZdot ? raw(m_zdot_a)
-                                                                 : nullptr,
-                m_cfg.zero_dm == prepare::rfi::ZeroDMMode::kZdot ? raw(m_zdot_b)
-                                                                 : nullptr,
+                raw(m_bytes), as_int(m_geom.row_bytes, "row"), nchans, capacity,
+                valid, flip ? 1 : 0, m_clip, m_cfg.zero_dm, raw(m_mask),
+                raw(m_loc) + last, raw(m_scale) + last, raw(m_out_loc) + last,
+                raw(m_out_scale) + last,
+                m_cfg.zero_dm == ZeroDMMode::kZdot ? raw(m_zdot_a) : nullptr,
+                m_cfg.zero_dm == ZeroDMMode::kZdot ? raw(m_zdot_b) : nullptr,
                 dest);
         });
     } else {
         dispatch_dtype(m_layout.dtype, [&]<DataType D>() {
             normalize_kernel<D><<<nchans, kThreads, 0, q>>>(
-                raw(m_bytes), as_int(m_row_bytes, "row"), nchans, capacity,
-                valid, flip ? 1 : 0, window, nwin,
+                raw(m_bytes), as_int(m_geom.row_bytes, "row"), nchans, capacity,
+                valid, flip ? 1 : 0,
                 as_int(m_calibration_windows, "calibration windows"),
                 raw(m_mask), raw(m_loc), raw(m_scale), dest);
         });
@@ -897,15 +863,7 @@ DeviceRfi::Impl::codes_to_fdmt(SizeType nchans,
     if (!m_codes) {
         throw std::logic_error("DeviceRfi was not built for 8-bit codes");
     }
-    if (!m_have_block || nchans != m_layout.nchans || nsamps != m_block ||
-        valid != m_nsamps) {
-        throw std::invalid_argument(
-            "device normalization does not match the cleaned block");
-    }
-    if (flip != (m_layout.df < 0.0)) {
-        throw std::invalid_argument(
-            "device normalization must flip exactly when df < 0");
-    }
+    check_output(nchans, nsamps, valid, flip);
     FROST_CUDA_CHECK(cudaSetDevice(m_device_id));
     const auto q      = queue_of(stream);
     const int i_nch   = as_int(nchans, "nchans");
@@ -936,9 +894,9 @@ DeviceRfi::Impl::codes_to_fdmt(SizeType nchans,
                 i_block);
             check_launch();
         }
-        return {raw(m_codes_out), cells, {gpu_backend(), m_device_id}};
+        return {raw(m_codes_out), cells, {gpu::kBackend, m_device_id}};
     }
-    // Zero-DM subtract, zdot or equalise: the whole float block first.
+    // Zero-DM subtract or zdot: the whole float block first.
     const auto floats = normalize_to_fdmt(nchans, nsamps, valid, flip, stream);
     fit(m_codes_out, floats.size());
     const auto blocks = static_cast<unsigned>((floats.size() + kThreads - 1) /
@@ -946,7 +904,7 @@ DeviceRfi::Impl::codes_to_fdmt(SizeType nchans,
     quantise_kernel<<<blocks, kThreads, 0, q>>>(floats.data(), floats.size(),
                                                 raw(m_codes_out));
     check_launch();
-    return {raw(m_codes_out), floats.size(), {gpu_backend(), m_device_id}};
+    return {raw(m_codes_out), floats.size(), {gpu::kBackend, m_device_id}};
 }
 
 dmt::DeviceSpan<const uint8_t>
@@ -1010,7 +968,7 @@ DeviceRfi::Impl::chunked_codes(cudaStream_t q,
     }
     m_apply_pending = false;
     finish_apply(q, start, report);
-    return {raw(m_codes_out), cells, {gpu_backend(), m_device_id}};
+    return {raw(m_codes_out), cells, {gpu::kBackend, m_device_id}};
 }
 
 #define FROST_RFI_INSTANTIATE_APPLY(d)                                         \

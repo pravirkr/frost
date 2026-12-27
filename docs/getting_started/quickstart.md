@@ -12,10 +12,10 @@ frost --file obs.fil --dm-max 1000 --output-dir out -v
 
 | Option | Meaning |
 |---|---|
-| `--file obs.fil` | The input: a sigproc filterbank, or a Breakthrough Listen HDF5 file (`.h5`). |
+| `--file obs.fil` | The input: a sigproc filterbank, search-mode PSRFITS (`.sf`, `.fits`) or Breakthrough Listen HDF5 (`.h5`) file. |
 | `--dm-max 1000` | Search DMs from 0 to 1000 pc cm⁻³. |
 | `--output-dir out` | Write candidates to `out/`, creating it if needed. |
-| `-v` | Log memory planning and one line per gulp. |
+| `-v` | Log the plan and memory, and print a table of stage times at the end. |
 
 frost reads the file in *gulps* of up to 262144 samples. For each gulp it
 excises RFI, calibrates every channel to zero mean and unit noise,
@@ -51,8 +51,9 @@ layout:
 | 7 | `members` | Number of detections merged into this row |
 | 8, 9 | `begin`, `end` | First and last above-threshold sample |
 
-Fourteen more columns describe the frequency band of the detection; see
-[Candidates](../user_guide/candidates.md).
+Fourteen more columns describe the frequency band of the detection. In a
+sub-band search, rank by `snr_best` (column 14) and `dm_best` (column 20)
+instead; see [Candidates](../user_guide/candidates.md).
 
 To list the ten brightest candidates:
 

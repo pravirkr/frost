@@ -41,11 +41,10 @@ export CC="$(brew --prefix llvm)/bin/clang" CXX="$(brew --prefix llvm)/bin/clang
 
 For clusters and other machines without root access, or with a system
 compiler older than GCC 11, `environment.yml` in the repository provides the
-compilers, CMake, HDF5, FFTW and OpenMP from conda-forge:
+compilers, CMake, HDF5, FFTW and OpenMP from conda-forge. In a clone of the
+repository:
 
 ```bash
-git clone https://github.com/pravirkr/frost.git
-cd frost
 conda env create -f environment.yml   # or mamba / micromamba
 conda activate frost
 ```

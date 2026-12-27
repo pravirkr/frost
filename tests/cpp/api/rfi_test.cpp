@@ -9,24 +9,21 @@
 #include <stdexcept>
 #include <vector>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <omp.h>
 #include <psrio/packed.hpp>
 
-#include <frost/common/numeric.hpp>
 #include <frost/common/policies.hpp>
 #include <frost/prepare/rfi.hpp>
+
+#include "support/test_helpers.hpp"
 
 using frost::DataType;
 using frost::IndexType;
 using frost::SizeType;
-using frost::prepare::rfi::apply_manual_killmask;
 using frost::prepare::rfi::BlockLayout;
 using frost::prepare::rfi::ChannelRange;
 using frost::prepare::rfi::FillMode;
@@ -114,7 +111,7 @@ Block unpack(const std::vector<uint8_t>& data,
     Block b{nsamps, nchans, std::vector<float>(nsamps * nchans), {}, {}};
     const auto bytes = std::as_bytes(std::span(data));
     const psrio::DataExtractor extractor(bytes, nsamps, nchans,
-                                         frost::to_sample_type(dtype));
+                                         frost::test::sample_type(dtype));
     for (SizeType t = 0; t < nsamps; ++t) {
         for (SizeType c = 0; c < nchans; ++c) {
             b.at(t, c) = extractor.extract_sample(t, c);
@@ -144,20 +141,24 @@ RfiConfig quiet() {
 
 struct Result {
     Block out;
-    std::vector<uint8_t> packed;
     frost::prepare::rfi::RfiReport report;
     std::vector<uint8_t> mask;
 };
+
+// `in` as frost reads it at `dtype`, in float.
+Block sampled(const Block& in, DataType dtype) {
+    return unpack(pack(in, dtype), in.nchans, dtype);
+}
 
 Result clean(const Block& in,
              const RfiConfig& cfg,
              DataType dtype        = DataType::kUInt8,
              float baseline_length = 1.0F) {
-    auto data = pack(in, dtype);
+    auto out = sampled(in, dtype);
     RFICleaner cleaner(cfg, layout_for(in, dtype), baseline_length);
-    cleaner.execute(data);
+    cleaner.execute(out.x);
     const auto mask = cleaner.channel_mask();
-    return {unpack(data, in.nchans, dtype), data, cleaner.report(),
+    return {std::move(out), cleaner.report(),
             std::vector<uint8_t>(mask.begin(), mask.end())};
 }
 
@@ -194,27 +195,11 @@ double slope(const std::vector<double>& y, const std::vector<double>& x) {
 
 } // namespace
 
-TEST_CASE("apply_manual_killmask zeros channels within given ranges", "[rfi]") {
-    std::vector<uint8_t> killmask(16, 1U);
-    const std::vector<ChannelRange> zaps = {{2, 4}, {10, 10}};
-    apply_manual_killmask(killmask, zaps);
-    const std::vector<uint8_t> expected = {1, 1, 0, 0, 0, 1, 1, 1,
-                                           1, 1, 0, 1, 1, 1, 1, 1};
-    CHECK(killmask == expected);
-}
-
-TEST_CASE("apply_manual_killmask clamps an out-of-range end index", "[rfi]") {
-    std::vector<uint8_t> killmask(4, 1U);
-    const std::vector<ChannelRange> zaps = {{2, 100}, {50, 60}};
-    apply_manual_killmask(killmask, zaps);
-    CHECK(killmask == std::vector<uint8_t>{1, 1, 0, 0});
-}
-
 TEST_CASE("iqrm_mask matches Morello et al. (2022) on synthetic channels",
           "[rfi][iqrm]") {
     // Seeded standard-normal draws (rounded to 1/256) with injected
     // outliers at 10, 11, 40, 50..53 and 63; expected masks follow
-    // Morello et al. (2022, MNRAS 511, 1116).
+    // Morello et al. (2022, MNRAS 510, 1393).
     const std::vector<float> x = {
         0.12500000F,  -0.13281250F, 0.64062500F,  0.10546875F,  -0.53515625F,
         0.36328125F,  1.30468750F,  0.94531250F,  -0.70312500F, -1.26562500F,
@@ -290,9 +275,9 @@ TEST_CASE("RFICleaner with every strategy off leaves the block bit-exact",
         const auto in     = dtype == DataType::kUInt2
                                 ? make_noise(3000, 32, 2, 1.5F, 0.8F)
                                 : make_noise(3000, 32, 2);
-        const auto packed = pack(in, dtype);
+        const auto packed = sampled(in, dtype).x;
         const auto r      = clean(in, quiet(), dtype);
-        CHECK(r.packed == packed);
+        CHECK(r.out.x == packed);
         CHECK(r.report.chans_masked == 0);
         CHECK(r.report.samps_flagged == 0);
     }
@@ -309,12 +294,12 @@ TEST_CASE("RFICleaner defaults have a Gaussian false-positive "
     SizeType changed = 0;
     for (unsigned seed = 100; seed < 110; ++seed) {
         const auto in     = make_noise(8192, 64, seed);
-        const auto packed = pack(in, DataType::kUInt8);
+        const auto packed = sampled(in, DataType::kUInt8).x;
         const auto r      = clean(in, RfiConfig{});
         samps += r.report.samps_flagged;
         cells += r.report.cells_narrow;
         for (SizeType i = 0; i < packed.size(); ++i) {
-            changed += packed[i] != r.packed[i] ? 1 : 0;
+            changed += packed[i] != r.out.x[i] ? 1 : 0;
         }
     }
     CHECK(samps <= 1);
@@ -340,7 +325,7 @@ TEST_CASE("Narrow-band excision replaces intermittent spikes from "
     }
     auto cfg           = quiet();
     cfg.narrow.enabled = true;
-    const auto packed  = pack(in, DataType::kUInt8);
+    const auto packed  = sampled(in, DataType::kUInt8).x;
     const auto r       = clean(in, cfg);
 
     CHECK(r.report.cells_narrow >= nspikes);
@@ -355,7 +340,7 @@ TEST_CASE("Narrow-band excision replaces intermittent spikes from "
                       5.0F * in.sigma[c]);
             } else if (std::abs(in.at(t, c) - in.base[c]) <
                        4.0F * in.sigma[c]) {
-                REQUIRE(r.packed[i] == packed[i]);
+                REQUIRE(r.out.x[i] == packed[i]);
             }
         }
     }
@@ -367,7 +352,7 @@ TEST_CASE("Narrow-band excision replaces intermittent spikes from "
         }
         const auto r4 = clean(small, cfg, DataType::kUInt4);
         CHECK(r4.report.cells_narrow == 0);
-        CHECK(r4.packed == pack(small, DataType::kUInt4));
+        CHECK(r4.out.x == sampled(small, DataType::kUInt4).x);
     }
 }
 
@@ -462,8 +447,8 @@ TEST_CASE("Static zaps and dead channels are masked and filled with the "
         for (SizeType t = 0; t < in.nsamps; ++t) {
             vals.push_back(r.out.at(t, c));
         }
-        std::sort(vals.begin(), vals.end());
-        vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+        std::ranges::sort(vals);
+        vals.erase(std::ranges::unique(vals).begin(), vals.end());
         CHECK(vals.size() <= 4);
         CHECK(std::abs(vals.front() - in.base[c]) < 2.0F);
     }
@@ -490,12 +475,6 @@ TEST_CASE("Moment outliers mask heavy-tailed and autocorrelated channels",
     CHECK(r.mask[10] == 0);
     CHECK(r.mask[30] == 0);
 
-    SECTION("only the selected statistics are used") {
-        cfg.moments.autocorr = false;
-        const auto r2        = clean(in, cfg);
-        CHECK(r2.mask[10] == 0);
-        CHECK(r2.mask[30] == 1);
-    }
     SECTION("absolute kurtosis limit") {
         cfg.moments.threshold    = 1000.0F;
         cfg.moments.kurtosis_max = 3.0F;
@@ -539,7 +518,7 @@ TEST_CASE("Kadane along time flags a weak long-lived step but not a short "
     }
     auto cfg                   = quiet();
     cfg.kadane_channel.enabled = true;
-    const auto packed          = pack(in, DataType::kUInt8);
+    const auto packed          = sampled(in, DataType::kUInt8).x;
     const auto r = clean(in, cfg, DataType::kUInt8, /*baseline_length=*/4.0F);
 
     CHECK(r.report.cells_kadane_channel >= 180);
@@ -548,7 +527,7 @@ TEST_CASE("Kadane along time flags a weak long-lived step but not a short "
         for (SizeType c = 0; c < in.nchans; ++c) {
             const auto i = (t * in.nchans) + c;
             if (c != 12 || t < 1300 || t >= 1900) {
-                REQUIRE(r.packed[i] == packed[i]);
+                REQUIRE(r.out.x[i] == packed[i]);
             }
         }
     }
@@ -663,25 +642,10 @@ TEST_CASE("Zero-DM subtraction removes a common-mode signal; zdot also "
     CHECK(zdot < 0.03);
 }
 
-TEST_CASE("Equalize brings every channel to a common level and rms", "[rfi]") {
-    const auto in = make_noise(4096, 64, 23, 100.0F, 6.0F);
-    auto cfg      = quiet();
-    cfg.equalize  = true;
-    const auto u8 = clean(in, cfg);
-    const auto f  = clean(in, cfg, DataType::kFloat32);
-    for (SizeType c = 0; c < in.nchans; ++c) {
-        CHECK(std::abs(channel_mean(u8.out, c, 0, in.nsamps) - 128.0) < 1.0);
-        CHECK(std::abs(channel_std(u8.out, c, 0, in.nsamps) - 16.0) < 1.5);
-        CHECK(std::abs(channel_mean(f.out, c, 0, in.nsamps)) < 0.06);
-        CHECK(std::abs(channel_std(f.out, c, 0, in.nsamps) - 1.0) < 0.06);
-    }
-}
-
 TEST_CASE("With zero-DM on, refilled spectra cancel across the band like "
           "kept ones",
           "[rfi][zero_dm]") {
     const auto mode = GENERATE(ZeroDMMode::kSubtract, ZeroDMMode::kZdot);
-    const bool eq   = GENERATE(false, true);
     auto in         = make_noise(4096, 64, 31);
     for (SizeType t = 2000; t < 2004; ++t) {
         for (SizeType c = 0; c < in.nchans; ++c) {
@@ -691,7 +655,6 @@ TEST_CASE("With zero-DM on, refilled spectra cancel across the band like "
     auto cfg          = quiet();
     cfg.broad.enabled = true;
     cfg.zero_dm       = mode;
-    cfg.equalize      = eq;
     const auto r      = clean(in, cfg);
     REQUIRE(r.report.samps_broad >= 4);
 
@@ -774,33 +737,21 @@ TEST_CASE("RFICleaner is deterministic: independent of thread count and of "
     cfg.kadane_channel.enabled  = true;
     cfg.kadane_spectrum.enabled = true;
     cfg.zero_dm                 = ZeroDMMode::kZdot;
-    const auto data             = pack(in, DataType::kUInt8);
+    const auto data             = sampled(in, DataType::kUInt8).x;
     const auto layout           = layout_for(in, DataType::kUInt8);
 
     const auto run = [&](int threads) {
-#ifdef _OPENMP
-        const int saved = omp_get_max_threads();
+        const frost::test::RestoreThreads restore;
         omp_set_num_threads(threads);
-#else
-        (void)threads;
-#endif
         auto copy = data;
         RFICleaner cleaner(cfg, layout, 1.0F);
         cleaner.execute(copy);
-#ifdef _OPENMP
-        omp_set_num_threads(saved);
-#endif
         return copy;
     };
     const auto one  = run(1);
     const auto four = run(4);
     CHECK(one != data);
     CHECK(one == four);
-
-    RFICleaner cleaner(cfg, layout, 1.0F);
-    std::vector<uint8_t> out(data.size() + 100, 0);
-    cleaner.execute(data, out);
-    CHECK(std::equal(one.begin(), one.end(), out.begin()));
 
     cfg.seed = 7;
     CHECK(run(4) != one);
@@ -827,17 +778,15 @@ TEST_CASE("RFICleaner cleans every dtype and leaves unflagged samples of "
                 in.at(t, c) = k.burst;
             }
         }
-        const auto packed = pack(in, k.dtype);
+        const auto packed = sampled(in, k.dtype).x;
         const auto r      = clean(in, RfiConfig{}, k.dtype);
         CHECK(r.report.samps_broad >= 4);
-        const SizeType row_bytes =
-            in.nchans * static_cast<SizeType>(frost::bits_of(k.dtype)) / 8;
         for (SizeType t = 0; t < 900; ++t) {
-            bool same = true;
-            for (SizeType b = 0; b < row_bytes; ++b) {
-                same = same && packed[(t * row_bytes) + b] ==
-                                   r.packed[(t * row_bytes) + b];
-            }
+            const auto row = static_cast<std::ptrdiff_t>(t * in.nchans);
+            const auto end = row + static_cast<std::ptrdiff_t>(in.nchans);
+            const bool same =
+                std::equal(packed.begin() + row, packed.begin() + end,
+                           r.out.x.begin() + row);
             if (!same) {
                 // Only narrow-band outliers may change an unflagged row.
                 REQUIRE(r.report.cells_narrow > 0);
@@ -853,21 +802,21 @@ TEST_CASE("RFICleaner accepts shorter blocks and rejects malformed input or "
           "config",
           "[rfi]") {
     const auto in = make_noise(2048, 32, 28);
-    auto data     = pack(in, DataType::kUInt8);
+    auto data     = sampled(in, DataType::kUInt8).x;
     auto layout   = layout_for(in, DataType::kUInt8);
     RFICleaner cleaner(RfiConfig{}, layout, 1.0F);
 
-    std::vector<uint8_t> half(data.begin(), data.begin() + (1024 * 32));
+    std::vector<float> half(data.begin(), data.begin() + (1024 * 32));
     CHECK_NOTHROW(cleaner.execute(half));
     CHECK(cleaner.report().nsamps == 1024);
-    std::vector<uint8_t> tiny(data.begin(), data.begin() + (3 * 32));
+    std::vector<float> tiny(data.begin(), data.begin() + (3 * 32));
     const auto tiny_copy = tiny;
     cleaner.execute(tiny);
     CHECK(tiny == tiny_copy);
     // A short tail has too few spectra for robust statistics. A channel that
     // is constant over 40 samples must not be declared dead, and the block
     // is left as it was.
-    std::vector<uint8_t> tail(data.begin(), data.begin() + (40 * 32));
+    std::vector<float> tail(data.begin(), data.begin() + (40 * 32));
     for (SizeType t = 0; t < 40; ++t) {
         tail[(t * 32) + 7] = 100;
     }
@@ -877,12 +826,10 @@ TEST_CASE("RFICleaner accepts shorter blocks and rejects malformed input or "
     CHECK(cleaner.report().chans_dead == 0);
     CHECK(std::ranges::all_of(cleaner.channel_mask(),
                               [](uint8_t m) { return m != 0; }));
-    std::vector<uint8_t> partial(data.begin(), data.end() - 1);
+    std::vector<float> partial(data.begin(), data.end() - 1);
     CHECK_THROWS_AS(cleaner.execute(partial), std::invalid_argument);
-    std::vector<uint8_t> oversized(data.size() + 32, 100);
+    std::vector<float> oversized(data.size() + 32, 100);
     CHECK_THROWS_AS(cleaner.execute(oversized), std::invalid_argument);
-    std::vector<uint8_t> small_out(10);
-    CHECK_THROWS_AS(cleaner.execute(data, small_out), std::invalid_argument);
 
     const auto rejects = [&](RfiConfig cfg, BlockLayout l, float bl = 1.0F) {
         CHECK_THROWS_AS(RFICleaner(std::move(cfg), l, bl),
@@ -890,12 +837,6 @@ TEST_CASE("RFICleaner accepts shorter blocks and rejects malformed input or "
     };
     rejects(RfiConfig{}, layout, 0.0F);
     RfiConfig bad;
-    bad.narrow.threshold = 0.0F;
-    rejects(bad, layout);
-    bad                  = RfiConfig{};
-    bad.broad.boxcar_max = 0;
-    rejects(bad, layout);
-    bad         = RfiConfig{};
     bad.zero_dm = ZeroDMMode::kSubtract;
     auto l4     = layout;
     l4.dtype    = DataType::kUInt4;
@@ -905,9 +846,6 @@ TEST_CASE("RFICleaner accepts shorter blocks and rejects malformed input or "
     auto no_df    = layout;
     no_df.df      = 0.0;
     rejects(bad, no_df);
-    bad           = RfiConfig{};
-    bad.zap_chans = {{5, 2}};
-    rejects(bad, layout);
     auto odd   = layout;
     odd.nchans = 3;
     odd.dtype  = DataType::kUInt2;
@@ -934,8 +872,9 @@ TEST_CASE("normalized RFI calibrates channel noise and preserves input",
     cfg.narrow.enabled    = false;
     cfg.broad.enabled     = false;
     const SizeType killed = GENERATE(SizeType{0}, SizeType{2});
-    if (killed)
+    if (killed) {
         cfg.zap_chans = {{0, killed - 1}};
+    }
     RFICleaner cleaner(cfg, layout, 10.0F);
     const auto out = cleaner.execute_normalized(bytes);
     REQUIRE(out.size() == b.nsamps * b.nchans);
@@ -1013,7 +952,7 @@ TEST_CASE("broadband RFI does not mistake a late noise majority for outliers",
     }
     auto cfg            = quiet();
     cfg.broad.enabled   = true;
-    auto data           = pack(block, DataType::kFloat32);
+    auto data           = block.x;
     const auto original = data;
     // The long baseline retains the zero-centered zero-DM series, isolating
     // the whole-gulp scale estimate from running-baseline effects.
@@ -1035,11 +974,12 @@ TEST_CASE(
     const auto packed = pack(b, DataType::kFloat32);
     // Deliberately unaligned input: validation must inspect bytes safely.
     std::vector<uint8_t> storage(packed.size() + 1);
-    std::copy(packed.begin(), packed.end(), storage.begin() + 1);
+    std::ranges::copy(packed, storage.begin() + 1);
     auto bytes = std::span<uint8_t>(storage).subspan(1);
-    for (SizeType i = valid * b.nchans; i < kCapacity * b.nchans; ++i)
+    for (SizeType i = valid * b.nchans; i < kCapacity * b.nchans; ++i) {
         std::memcpy(bytes.data() + i * sizeof(invalid), &invalid,
                     sizeof(invalid));
+    }
     RfiConfig cfg;
     cfg.narrow.enabled = cfg.broad.enabled = false;
     RFICleaner cleaner(cfg, layout_for(b, DataType::kFloat32), 1.0F);
@@ -1051,10 +991,10 @@ TEST_CASE(
     const auto expected = "RFI: non-finite float32 input at sample " +
                           std::to_string(valid - 1) + ", channel 3";
     CHECK_THROWS_WITH(cleaner.execute_normalized(bytes, valid), expected);
-    CHECK_THROWS_WITH(
-        cleaner.execute(bytes.first(valid * b.nchans * sizeof(float))),
-        expected);
     CHECK(storage == original);
+    std::vector<float> floats(valid * b.nchans);
+    std::memcpy(floats.data(), bytes.data(), floats.size() * sizeof(float));
+    CHECK_THROWS_WITH(cleaner.execute(floats), expected);
     std::memcpy(bytes.data() + bad_cell * sizeof(float),
                 packed.data() + bad_cell * sizeof(float), sizeof(float));
     CHECK_NOTHROW(cleaner.execute_normalized(bytes, valid));
@@ -1082,8 +1022,9 @@ TEST_CASE("normalized RFI cold-start tails exclude padding from statistics",
     for (SizeType c = 0; c < 8; ++c) {
         CHECK(out[c * 256] == -1.0F);
         CHECK(out[c * 256 + 1] == 1.0F);
-        for (SizeType t = 2; t < 256; ++t)
+        for (SizeType t = 2; t < 256; ++t) {
             CHECK(out[c * 256 + t] == 0.0F);
+        }
     }
     CHECK_THROWS_AS(cleaner.execute_normalized(packed, 257),
                     std::invalid_argument);
@@ -1125,24 +1066,26 @@ TEST_CASE("normalized RFI warm tails preserve pulses using the last window",
             CHECK(out[(c + 1) * b.nsamps - 1] == 0);
         }
     }
-    // Calling the byte API breaks the normalized stream's calibration state.
-    cleaner.execute(data);
+    // An in-place clean breaks the normalized stream's calibration state.
+    auto rows = sampled(b, dtype).x;
+    cleaner.execute(rows);
     Block cold{2, b.nchans, std::vector<float>(2 * b.nchans, 42), {}, {}};
     auto packed           = pack(cold, dtype);
     const auto normalized = cleaner.execute_normalized(packed);
     CHECK_FALSE(cleaner.report().calibration_reused);
-    for (const auto value : normalized)
+    for (const auto value : normalized) {
         CHECK(value == 0);
+    }
 }
 
 TEST_CASE("normalized RFI warm tails retain zero-DM transforms and mask",
           "[rfi][normalized]") {
     auto b = make_noise(8192, 32, 327);
-    for (SizeType t = 0; t < b.nsamps; ++t)
+    for (SizeType t = 0; t < b.nsamps; ++t) {
         b.at(t, 4) = b.base[4];
+    }
     auto cfg      = quiet();
     cfg.zero_dm   = GENERATE(ZeroDMMode::kSubtract, ZeroDMMode::kZdot);
-    cfg.equalize  = GENERATE(false, true);
     cfg.zap_chans = {{0, 3}};
     auto data     = pack(b, DataType::kFloat32);
     auto layout   = layout_for(b, DataType::kFloat32);
@@ -1215,18 +1158,15 @@ TEST_CASE("normalized RFI outputs zeros when every channel is killed",
     cfg.zap_chans = {{0, 7}};
     RFICleaner cleaner(cfg, layout_for(b, DataType::kUInt8), 1.0F);
     const auto out = cleaner.execute_normalized(bytes);
-    CHECK(
-        std::all_of(out.begin(), out.end(), [](float x) { return x == 0.0F; }));
+    CHECK(std::ranges::all_of(out, [](float x) { return x == 0.0F; }));
 }
 
-TEST_CASE("normalized RFI recalibrates zero-DM and equalized output",
-          "[rfi][normalized]") {
+TEST_CASE("normalized RFI recalibrates zero-DM output", "[rfi][normalized]") {
     auto b     = make_noise(8192, 16, 947);
     auto bytes = pack(b, DataType::kFloat32);
     RfiConfig cfg;
     cfg.narrow.enabled = cfg.broad.enabled = false;
-    cfg.zero_dm  = GENERATE(ZeroDMMode::kSubtract, ZeroDMMode::kZdot);
-    cfg.equalize = GENERATE(false, true);
+    cfg.zero_dm = GENERATE(ZeroDMMode::kSubtract, ZeroDMMode::kZdot);
     RFICleaner cleaner(cfg, layout_for(b, DataType::kFloat32), 10.0F);
     const auto out = cleaner.execute_normalized(bytes);
     for (SizeType c = 0; c < b.nchans; ++c) {
@@ -1317,15 +1257,13 @@ TEST_CASE("a rejected block leaves RFICleaner's state and output alone",
     RFICleaner cleaner(quiet(), layout_for(b, DataType::kFloat32), 1.0F);
     auto full = packed;
     cleaner.execute_normalized(full);
-    auto bad                     = packed;
+    auto bad                     = b.x;
     const std::uint32_t nan_bits = 0x7FC00000U;
-    std::memcpy(bad.data() + 40, &nan_bits, sizeof(nan_bits));
-    std::vector<uint8_t> out(bad.size(), 7);
-    CHECK_THROWS_AS(cleaner.execute(std::span<const uint8_t>(bad), out),
-                    std::invalid_argument);
-    CHECK(std::ranges::all_of(out, [](uint8_t v) { return v == 7; }));
-    CHECK_THROWS_AS(cleaner.execute(std::span<uint8_t>(bad)),
-                    std::invalid_argument);
+    std::memcpy(&bad[10], &nan_bits, sizeof(nan_bits));
+    const auto untouched = bad;
+    CHECK_THROWS_AS(cleaner.execute(bad), std::invalid_argument);
+    CHECK(std::memcmp(bad.data(), untouched.data(),
+                      bad.size() * sizeof(float)) == 0);
     auto tail = packed;
     cleaner.execute_normalized(tail, 16);
     CHECK(cleaner.report().calibration_reused);
@@ -1385,5 +1323,26 @@ TEST_CASE("IQRM masks out-of-band receiver rolloff even when >50% of the band "
     }
     for (SizeType c = 84; c < kNchans; ++c) {
         CHECK(mask[c] == 1);
+    }
+}
+
+TEST_CASE("IQRM stops after lagged comparisons saturate at the channel edges",
+          "[rfi][iqrm][contracts]") {
+    for (const SizeType count : {1U, 2U, 3U, 8U, 32U, 97U}) {
+        std::vector<float> values(count);
+        std::vector<uint8_t> ignore(count);
+        for (SizeType i = 0; i < count; ++i) {
+            values[i] = static_cast<float>((i * 17 + 3) % 11);
+        }
+        values[count / 2] += 100;
+        for (const bool ignored_edge : {false, true}) {
+            ignore.back() = static_cast<uint8_t>(ignored_edge);
+            // Every lag >= count-1 makes the same edge-clamped comparisons;
+            // duplicate votes cannot change the result. Two channel counts
+            // include the first such geometric lag without size overflow.
+            const auto expected = iqrm_mask(values, 2 * count, 3, ignore);
+            CHECK(iqrm_mask(values, std::numeric_limits<SizeType>::max(), 3,
+                            ignore) == expected);
+        }
     }
 }

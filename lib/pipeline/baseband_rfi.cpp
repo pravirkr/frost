@@ -13,8 +13,7 @@
 #include <dmt/algorithms/baseband_filterbank.hpp>
 #include <fmt/format.h>
 
-#include <frost/pipeline/baseband.hpp>
-
+#include "lib/internal/rfi_shared.hpp"
 #ifdef FROST_ENABLE_GPU
 #include "lib/internal/device.hpp"
 #endif
@@ -36,12 +35,7 @@ constexpr SizeType kMinViewRows = 256;
 constexpr SizeType kStatSamples    = 16384;
 constexpr SizeType kMinStatSamples = 64;
 
-std::uint64_t mix64(std::uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31U);
-}
+using prepare::rfi::kernels::splitmix64;
 
 // Standard normal deviates, drawn once (Box-Muller on a counter); noise
 // samples pick from them by hash, four elements per 64-bit hash, so a fill
@@ -51,7 +45,7 @@ const std::vector<float>& normal_table() {
     static const std::vector<float> kTable = [] {
         std::vector<float> out(SizeType{1} << kNormalBits);
         for (SizeType i = 0; i < out.size(); i += 2) {
-            const auto h  = mix64(i);
+            const auto h  = splitmix64(i);
             const auto u1 = (static_cast<double>(h >> 40U) + 0.5) / 16777216.0;
             const auto u2 =
                 (static_cast<double>(h & 0xFFFFFFULL) + 0.5) / 16777216.0;
@@ -63,12 +57,6 @@ const std::vector<float>& normal_table() {
         return out;
     }();
     return kTable;
-}
-
-SizeType sample_bytes(const psrio::BasebandSource& source) {
-    return static_cast<SizeType>(source.npol()) *
-           static_cast<SizeType>(source.ndim()) *
-           static_cast<SizeType>(source.nbit()) / 8;
 }
 
 dmt::BasebandFilterbankConfig view_config(const config::PipelineConfig& cfg,
@@ -98,7 +86,6 @@ prepare::rfi::RfiConfig view_rfi_config(const config::PipelineConfig& cfg) {
     r.narrow.enabled         = false;
     r.kadane_channel.enabled = false;
     r.zero_dm                = prepare::rfi::ZeroDMMode::kOff;
-    r.equalize               = false;
     r.fill                   = prepare::rfi::FillMode::kMean;
     return r;
 }
@@ -211,7 +198,7 @@ public:
         : m_geom(geometry(source, plan.get_n_p(), search_stride)),
           m_exec(exec),
           m_nsub(static_cast<SizeType>(source.nchan())),
-          m_slot(sample_bytes(source)),
+          m_slot(subband_sample_bytes(source)),
           m_descending(source.foff() < 0.0),
           m_codec(baseband_format(source, cfg.baseband.sideband)),
           m_seed(cfg.rfi.seed),
@@ -296,8 +283,9 @@ public:
 
     std::span<std::uint8_t> staging(SizeType g) {
 #ifdef FROST_ENABLE_GPU
-        if (m_upload)
+        if (m_upload) {
             return m_upload->host(g);
+        }
 #endif
         return m_staging.at(g);
     }
@@ -365,12 +353,12 @@ public:
     void fill(SizeType m, SizeType t, std::byte* dst, SizeType n) const {
         const auto* mean              = m_mean.data() + (m * kSampleElements);
         const auto* rms               = m_rms.data() + (m * kSampleElements);
-        const auto seed               = mix64(m_seed);
+        const auto seed               = splitmix64(m_seed);
         const auto& table             = normal_table();
         constexpr std::uint64_t kMask = (std::uint64_t{1} << kNormalBits) - 1;
         for (SizeType i = 0; i < n; ++i) {
             auto* sample = dst + (i * m_slot);
-            auto h       = mix64((((t + i) * m_nsub) + m) ^ seed);
+            auto h       = splitmix64((((t + i) * m_nsub) + m) ^ seed);
             for (SizeType e = 0; e < kSampleElements; ++e) {
                 m_codec.encode(sample, e,
                                mean[e] + (rms[e] * table[h & kMask]));
@@ -428,18 +416,19 @@ public:
         }
         if (rows > 0) {
             // The view sees noise where the recorder lost samples.
+            auto t = Clock::now();
             if (!gaps.empty()) {
                 measure(start, valid, gaps);
+                m_totals.stats_s += seconds_since(t);
                 fill_staging(start, gaps);
+                t = Clock::now();
             }
-            auto t = Clock::now();
             run_view(stream);
             m_totals.view_s += seconds_since(t);
 
             t                 = Clock::now();
             const auto nchans = m_fb.get_nchans();
-            m_cleaner.execute({reinterpret_cast<std::uint8_t*>(m_view.data()),
-                               rows * nchans * sizeof(float)});
+            m_cleaner.execute(std::span(m_view).first(rows * nchans));
             m_totals.last    = m_cleaner.report();
             const auto flags = m_cleaner.time_flags();
             for (SizeType r = 0; r < flags.size() && r < rows; ++r) {
@@ -465,15 +454,15 @@ public:
                 entry.start = start;
                 entry.end   = start + (rows * row_step) + overlap;
                 m_flagged.push_back(std::move(entry));
-                ++m_totals.blocks_chan_rfi;
             }
             m_totals.clean_s += seconds_since(t);
         }
         m_totals.rows += rows;
-        ++m_totals.blocks;
+        // The gaps alone were measured before the view, if there was one.
+        const bool flagged = m_spans.size() > gaps.size();
         merge_spans(m_spans);
         const auto t = Clock::now();
-        if (!m_spans.empty()) {
+        if (flagged || (rows == 0 && !gaps.empty())) {
             measure(start, valid, m_spans);
         }
         m_totals.stats_s += seconds_since(t);
@@ -569,7 +558,7 @@ RfiMemory BasebandRfi::estimate_memory(const config::PipelineConfig& cfg,
         view_rfi_config(cfg), layout, cfg.baseline_length,
         static_cast<SizeType>(std::max(exec.nthreads, 1)));
     const auto view    = layout.nchans * geom.rows * sizeof(float);
-    const auto staging = fbc.nsub * geom.block * sample_bytes(source);
+    const auto staging = fbc.nsub * geom.block * subband_sample_bytes(source);
     RfiMemory out;
     out.host = view + cleaner + staging;
     if (exec.backend == dmt::Backend::kCPU) {

@@ -1,5 +1,4 @@
 #include <stdexcept>
-#include <utility>
 #include <vector>
 
 #include "lib/cuda/gpu_utils.cuh"
@@ -7,47 +6,13 @@
 
 namespace frost::pipeline::device {
 
-namespace {
-
-constexpr dmt::Backend kGpuBackend =
-#ifdef FROST_ENABLE_HIP
-    dmt::Backend::kHIP;
-#else
-    dmt::Backend::kCUDA;
-#endif
-
-// Page-locked host memory, so the copy to the device runs asynchronously.
-struct PinnedBytes {
-    explicit PinnedBytes(SizeType n) : size(n) {
-        if (n > 0) {
-            void* raw = nullptr;
-            FROST_CUDA_CHECK(cudaHostAlloc(&raw, n, cudaHostAllocDefault));
-            data = static_cast<std::uint8_t*>(raw);
-        }
-    }
-    PinnedBytes(const PinnedBytes&)            = delete;
-    PinnedBytes& operator=(const PinnedBytes&) = delete;
-    PinnedBytes(PinnedBytes&& other) noexcept
-        : data(std::exchange(other.data, nullptr)),
-          size(std::exchange(other.size, 0)) {}
-    PinnedBytes& operator=(PinnedBytes&&) = delete;
-    ~PinnedBytes() {
-        if (data != nullptr)
-            cudaFreeHost(data);
-    }
-    std::uint8_t* data = nullptr;
-    SizeType size      = 0;
-};
-
-} // namespace
-
 class BasebandUpload::Impl {
 public:
     Impl(dmt::Backend backend,
          int device_id,
          std::span<const SizeType> group_bytes)
         : device{backend, device_id} {
-        if (backend != kGpuBackend)
+        if (backend != gpu::kBackend)
             throw std::invalid_argument("unavailable GPU backend");
         FROST_CUDA_CHECK(cudaSetDevice(device_id));
         host.reserve(group_bytes.size());
@@ -55,13 +20,13 @@ public:
         for (const auto bytes : group_bytes) {
             host.emplace_back(bytes);
             dev.emplace_back(bytes);
+            views.emplace_back(gpu::raw(dev.back()), bytes, device);
             total += bytes;
         }
-        views.resize(group_bytes.size());
     }
 
     dmt::Device device;
-    std::vector<PinnedBytes> host;
+    std::vector<gpu::PinnedBuffer<std::uint8_t>> host;
     std::vector<gpu::DeviceVector<std::uint8_t>> dev;
     std::vector<dmt::DeviceSpan<const std::uint8_t>> views;
     SizeType total = 0;
@@ -87,12 +52,10 @@ BasebandUpload::upload(dmt::Stream stream) {
             "baseband upload needs the pipeline's explicit stream");
     auto* queue = static_cast<cudaStream_t>(stream.native);
     for (std::size_t g = 0; g < m_impl->host.size(); ++g) {
-        auto* dst        = thrust::raw_pointer_cast(m_impl->dev[g].data());
-        const auto bytes = m_impl->host[g].size;
-        FROST_CUDA_CHECK(cudaMemcpyAsync(dst, m_impl->host[g].data, bytes,
-                                         cudaMemcpyHostToDevice, queue));
-        m_impl->views[g] =
-            dmt::DeviceSpan<const std::uint8_t>(dst, bytes, m_impl->device);
+        const auto& pinned = m_impl->host[g];
+        FROST_CUDA_CHECK(cudaMemcpyAsync(gpu::raw(m_impl->dev[g]), pinned.data,
+                                         pinned.size, cudaMemcpyHostToDevice,
+                                         queue));
     }
     return m_impl->views;
 }
@@ -103,7 +66,7 @@ class DeviceFloats::Impl {
 public:
     Impl(dmt::Backend backend, int device_id, SizeType count)
         : device{backend, device_id} {
-        if (backend != kGpuBackend)
+        if (backend != gpu::kBackend)
             throw std::invalid_argument("unavailable GPU backend");
         FROST_CUDA_CHECK(cudaSetDevice(device_id));
         dev.resize(count);
@@ -120,8 +83,7 @@ DeviceFloats& DeviceFloats::operator=(DeviceFloats&&) noexcept = default;
 DeviceFloats::~DeviceFloats()                                  = default;
 
 dmt::DeviceSpan<float> DeviceFloats::device() {
-    return {thrust::raw_pointer_cast(m_impl->dev.data()), m_impl->dev.size(),
-            m_impl->device};
+    return {gpu::raw(m_impl->dev), m_impl->dev.size(), m_impl->device};
 }
 
 void DeviceFloats::download(std::span<float> host, dmt::Stream stream) {
@@ -131,14 +93,10 @@ void DeviceFloats::download(std::span<float> host, dmt::Stream stream) {
     if (host.size() > m_impl->dev.size())
         throw std::invalid_argument("baseband download larger than buffer");
     auto* queue = static_cast<cudaStream_t>(stream.native);
-    FROST_CUDA_CHECK(cudaMemcpyAsync(
-        host.data(), thrust::raw_pointer_cast(m_impl->dev.data()),
-        host.size() * sizeof(float), cudaMemcpyDeviceToHost, queue));
+    FROST_CUDA_CHECK(cudaMemcpyAsync(host.data(), gpu::raw(m_impl->dev),
+                                     host.size() * sizeof(float),
+                                     cudaMemcpyDeviceToHost, queue));
     FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
-}
-
-SizeType DeviceFloats::device_bytes() const noexcept {
-    return m_impl->dev.size() * sizeof(float);
 }
 
 } // namespace frost::pipeline::device

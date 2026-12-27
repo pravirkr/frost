@@ -4,8 +4,8 @@
 #   FROST_DMT_GPU      concrete DMT_GPU value: "CUDA", "HIP" or "OFF"
 #   FROST_GPU_OPTIONS  interface target with the GPU compile options (if any)
 #   FROST_GPU_LIBRARIES  the GPU runtime and thrust targets to link
-# The same CUDA sources are compiled by either toolchain: lib/cuda/gpu_compat.cuh
-# maps the CUDA runtime and thrust names onto HIP and rocThrust.
+# The same CUDA sources are compiled by either toolchain: lib/cuda/gpu_utils.cuh
+# maps the CUDA runtime names onto HIP.
 #
 # Backend resolution happens here once; dmt is then configured with the
 # concrete FROST_DMT_GPU and does not re-probe.
@@ -103,7 +103,7 @@ if(FROST_GPU_BACKEND STREQUAL "CUDA")
 
   # Find CUDA Toolkit for proper include dirs and linking
   find_package(CUDAToolkit REQUIRED)
-  set(FROST_GPU_LIBRARIES CUDA::cuda_driver CUDA::cudart)
+  set(FROST_GPU_LIBRARIES CUDA::cudart)
 
   set(CMAKE_CUDA_STANDARD ${CMAKE_CXX_STANDARD})
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
@@ -134,37 +134,31 @@ endif()
 # HIP
 # ---------------------------------------------------------------------------
 if(FROST_GPU_BACKEND STREQUAL "" AND (FROST_GPU STREQUAL "HIP" OR FROST_GPU STREQUAL "AUTO"))
-  if(CMAKE_VERSION VERSION_LESS 3.21)
-    if(FROST_GPU STREQUAL "HIP")
-      message(FATAL_ERROR "FROST_GPU=HIP requires CMake >= 3.21 (found ${CMAKE_VERSION}).")
+  # ROCm's clang is outside the default PATH; seed HIPCXX before check_language.
+  set(_frost_rocm_roots $ENV{ROCM_PATH} $ENV{HIP_PATH} /opt/rocm)
+  if(NOT DEFINED CMAKE_HIP_COMPILER AND NOT DEFINED ENV{HIPCXX})
+    find_program(
+      FROST_HIP_CLANG clang++
+      HINTS ${_frost_rocm_roots}
+      PATH_SUFFIXES llvm/bin
+      NO_DEFAULT_PATH
+    )
+    if(FROST_HIP_CLANG)
+      set(ENV{HIPCXX} "${FROST_HIP_CLANG}")
     endif()
-  else()
-    # ROCm's clang is outside the default PATH; seed HIPCXX before check_language.
-    set(_frost_rocm_roots $ENV{ROCM_PATH} $ENV{HIP_PATH} /opt/rocm)
-    if(NOT DEFINED CMAKE_HIP_COMPILER AND NOT DEFINED ENV{HIPCXX})
-      find_program(
-        FROST_HIP_CLANG clang++
-        HINTS ${_frost_rocm_roots}
-        PATH_SUFFIXES llvm/bin
-        NO_DEFAULT_PATH
-      )
-      if(FROST_HIP_CLANG)
-        set(ENV{HIPCXX} "${FROST_HIP_CLANG}")
-      endif()
-    endif()
-    # Without a GPU, CMake cannot detect the architectures: always give them.
-    if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
-      set(CMAKE_HIP_ARCHITECTURES ${FROST_HIP_ARCHITECTURES})
-    endif()
-    check_language(HIP)
-    if(CMAKE_HIP_COMPILER)
-      enable_language(HIP)
-      set(FROST_GPU_BACKEND "HIP")
-    elseif(FROST_GPU STREQUAL "HIP")
-      message(FATAL_ERROR "FROST_GPU=HIP but no HIP compiler (ROCm clang) was found. Install "
-                          "ROCm >= 6.2 (set ROCM_PATH) or use FROST_GPU=AUTO/OFF."
-      )
-    endif()
+  endif()
+  # Without a GPU, CMake cannot detect the architectures: always give them.
+  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+    set(CMAKE_HIP_ARCHITECTURES ${FROST_HIP_ARCHITECTURES})
+  endif()
+  check_language(HIP)
+  if(CMAKE_HIP_COMPILER)
+    enable_language(HIP)
+    set(FROST_GPU_BACKEND "HIP")
+  elseif(FROST_GPU STREQUAL "HIP")
+    message(FATAL_ERROR "FROST_GPU=HIP but no HIP compiler (ROCm clang) was found. Install "
+                        "ROCm >= 6.2 (set ROCM_PATH) or use FROST_GPU=AUTO/OFF."
+    )
   endif()
 endif()
 
@@ -177,13 +171,6 @@ if(FROST_GPU_BACKEND STREQUAL "HIP")
   message(STATUS "Found HIP ${hip_VERSION} (${CMAKE_HIP_COMPILER}).")
   find_package(rocthrust CONFIG REQUIRED)
   set(FROST_GPU_LIBRARIES hip::host roc::rocthrust)
-  # libhipcxx (cuda::std on AMD) is optional: frost falls back to std::span
-  # (gpu_compat.cuh) when it is absent.
-  find_package(libhipcxx CONFIG QUIET)
-  if(libhipcxx_FOUND)
-    list(APPEND FROST_GPU_LIBRARIES libhipcxx::libhipcxx)
-    message(STATUS "Using libhipcxx ${libhipcxx_VERSION} for cuda::std.")
-  endif()
 
   if(FROST_GPU STREQUAL "HIP" AND FROST_GPU_CHECK_DEVICE)
     find_program(

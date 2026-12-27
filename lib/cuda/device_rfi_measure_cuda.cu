@@ -1,10 +1,7 @@
-// Device RFI measurement phases (docs/rfi.md "Dataflow and shared statistics",
-// "Broad-band excision", "Replacement"): the remedian bandpass estimate per
-// channel per window, the per-sample detection statistic (sdet) and
-// per-channel min/max feeding build_flags() (device_rfi_cuda.cu), and the
-// FDMT-handoff normalization using the bandpass phase's own loc/scale.
-// measure_bandpass mirrors refine_bandpass in lib/internal/rfi_kernels.hpp;
-// same accumulation order so the two paths agree to float precision.
+// Device RFI measurement phases (docs/rfi.md "Dataflow and shared statistics"):
+// the bandpass of every channel and window, channel moments and the row scan
+// whose reductions feed build_flags() (device_rfi_cuda.cu). One thread owns a
+// channel in refine_window, so sums accumulate in the host's order.
 
 #include <fmt/format.h>
 
@@ -42,8 +39,9 @@ __global__ void remedian5(const float* in, int count, int nchans, float* out) {
     const int c     = i % nchans;
     const int outer = i / nchans;
     const int start = (5 * outer * nchans) + c;
-    out[i] = median5(in[start], in[start + nchans], in[start + (2 * nchans)],
-                     in[start + (3 * nchans)], in[start + (4 * nchans)]);
+    out[i]          = kernels::median5(
+        in[start], in[start + nchans], in[start + (2 * nchans)],
+        in[start + (3 * nchans)], in[start + (4 * nchans)]);
 }
 
 __global__ void abs_diff(
@@ -68,9 +66,10 @@ __global__ void refine_window(const float* samples,
     if (c >= nchans) {
         return;
     }
-    float l         = seed[c];
-    float s         = mad[c] * kMadToStd;
-    const bool ok   = refine_bandpass(samples + c, m, nchans, l, s);
+    float l = seed[c];
+    float s = mad[c] * prepare::rfi::detail::kMadToStd;
+    const bool ok =
+        prepare::rfi::detail::refine_bandpass(samples + c, m, nchans, l, s);
     const float one = ok ? prepare::rfi::detail::inverse_scale(s) : 0.0F;
     loc[c]          = l;
     scale[c]        = one != 0.0F ? s : 0.0F;
@@ -87,8 +86,7 @@ void DeviceRfi::Impl::measure_bandpass(cudaStream_t q,
                                        int row,
                                        prepare::rfi::RfiReport& report) {
     const int nwin    = window_count(nsamps);
-    const auto band_n = static_cast<std::size_t>(kMaxBandpass) *
-                        static_cast<std::size_t>(nchans);
+    const auto band_n = kMaxBandpassRows * static_cast<std::size_t>(nchans);
     fit(m_samples, band_n);
     fit(m_work, band_n);
     fit(m_work2, band_n);
@@ -101,6 +99,21 @@ void DeviceRfi::Impl::measure_bandpass(cudaStream_t q,
         cudaMemsetAsync(raw(m_unmeasured), 0,
                         sizeof(int) * static_cast<std::size_t>(nchans), q));
 
+    // The remedian per channel of the `count` rows in m_work, which it reuses.
+    const auto remedian = [&](int count) {
+        float* cur = raw(m_work);
+        float* alt = raw(m_work2);
+        while (count > 1) {
+            const int next = count / 5;
+            remedian5<<<blocks_for(next * nchans), kThreads, 0, q>>>(
+                cur, count, nchans, alt);
+            check_launch();
+            std::swap(cur, alt);
+            count = next;
+        }
+        return cur;
+    };
+
     const auto t      = Clock::now();
     const int win_len = window_len(nsamps);
     for (int w = 0; w < nwin; ++w) {
@@ -108,11 +121,7 @@ void DeviceRfi::Impl::measure_bandpass(cudaStream_t q,
         const int len   = (w + 1 == nwin) ? (nsamps - begin) : win_len;
         const int m =
             static_cast<int>(frost::prepare::detail::largest_power_of_five_leq(
-                static_cast<SizeType>(std::min(kMaxBandpass, len))));
-        if (m < kMinWindow) {
-            throw std::invalid_argument(
-                "nsamps too small to estimate a bandpass (need >= 5)");
-        }
+                std::min(kMaxBandpassRows, static_cast<SizeType>(len))));
         sample_rows<D><<<dim3(blocks_for(nchans), m), kThreads, 0, q>>>(
             raw(m_bytes), row, nchans, begin, len, m, raw(m_samples));
         check_launch();
@@ -121,37 +130,16 @@ void DeviceRfi::Impl::measure_bandpass(cudaStream_t q,
                             sizeof(float) * static_cast<std::size_t>(m) *
                                 static_cast<std::size_t>(nchans),
                             cudaMemcpyDeviceToDevice, q));
-        float* cur = raw(m_work);
-        float* alt = raw(m_work2);
-        int count  = m;
-        while (count > 1) {
-            const int next = count / 5;
-            remedian5<<<blocks_for(next * nchans), kThreads, 0, q>>>(
-                cur, count, nchans, alt);
-            check_launch();
-            std::swap(cur, alt);
-            count = next;
-        }
         float* loc_row = raw(m_loc) + (w * nchans);
-        FROST_CUDA_CHECK(cudaMemcpyAsync(
-            loc_row, cur, sizeof(float) * static_cast<std::size_t>(nchans),
-            cudaMemcpyDeviceToDevice, q));
+        FROST_CUDA_CHECK(
+            cudaMemcpyAsync(loc_row, remedian(m),
+                            sizeof(float) * static_cast<std::size_t>(nchans),
+                            cudaMemcpyDeviceToDevice, q));
         abs_diff<<<blocks_for(m * nchans), kThreads, 0, q>>>(
             raw(m_samples), loc_row, m * nchans, nchans, raw(m_work));
         check_launch();
-        cur   = raw(m_work);
-        alt   = raw(m_work2);
-        count = m;
-        while (count > 1) {
-            const int next = count / 5;
-            remedian5<<<blocks_for(next * nchans), kThreads, 0, q>>>(
-                cur, count, nchans, alt);
-            check_launch();
-            std::swap(cur, alt);
-            count = next;
-        }
         refine_window<<<blocks_for(nchans), kThreads, 0, q>>>(
-            raw(m_samples), loc_row, cur, m, nchans, loc_row,
+            raw(m_samples), loc_row, remedian(m), m, nchans, loc_row,
             raw(m_scale) + (w * nchans), raw(m_inv) + (w * nchans),
             raw(m_unmeasured));
         check_launch();
@@ -235,29 +223,13 @@ void DeviceRfi::Impl::channel_stats(cudaStream_t q,
     copy_d2h(m_scale_host, raw(m_scale), static_cast<int>(cells), q);
     copy_d2h(m_unmeasured_host, raw(m_unmeasured), nchans, q);
     FROST_CUDA_CHECK(cudaStreamSynchronize(q));
-    std::vector<uint8_t> partly_unmeasured(static_cast<std::size_t>(nchans));
-    for (std::size_t c = 0; c < partly_unmeasured.size(); ++c) {
-        partly_unmeasured[c] = static_cast<uint8_t>(m_unmeasured_host[c] > 0);
-    }
     prepare::rfi::detail::flag_channels_from_moments(
         m_cfg, static_cast<SizeType>(nchans), static_cast<SizeType>(nwin),
-        m_moments_host, m_scale_host, partly_unmeasured, m_mask_host, report);
+        m_moments_host, m_scale_host, m_unmeasured_host, m_mask_host, report);
     report.chans_masked = count_zeros(m_mask_host);
     if (m_cfg.kadane_channel.enabled) {
-        // Clipped mean and inverse std per window and channel, as
-        // RFICleaner::Impl::build_channel_mask computes them.
-        m_clip_mean_host.assign(cells, 0.0F);
-        m_clip_inv_host.assign(cells, 0.0F);
-        for (std::size_t i = 0; i < cells; ++i) {
-            const auto& m = m_moments_host[i];
-            if (m.nc > 1.0) {
-                const double mean   = m.c1 / m.nc;
-                const double var    = (m.c2 / m.nc) - (mean * mean);
-                m_clip_mean_host[i] = static_cast<float>(mean);
-                m_clip_inv_host[i] =
-                    var > 0.0 ? static_cast<float>(1.0 / std::sqrt(var)) : 0.0F;
-            }
-        }
+        prepare::rfi::detail::clipped_moments(m_moments_host, m_clip_mean_host,
+                                              m_clip_inv_host);
         fit(m_clip_mean, cells);
         fit(m_clip_inv, cells);
         FROST_CUDA_CHECK(
@@ -284,9 +256,7 @@ struct ScanParams {
     int nwin;
     float clip;
     int kspec;
-    double kspec_threshold;
-    double min_bw_chans;
-    double whole_chans;
+    prepare::rfi::detail::SpanLimits kspec_limits;
     const float* loc_all;
     const float* inv_all;
     const uint8_t* mask;
@@ -299,34 +269,13 @@ struct ScanParams {
     uint8_t* kspec_whole;
 };
 
-__device__ inline bool accept_span(const prepare::rfi::kernels::Run& r,
-                                   const ScanParams& p,
-                                   prepare::rfi::detail::Span& out) {
-    if (run_length(r) <= 0) {
-        return false;
-    }
-    const auto lo    = static_cast<int>(r.start);
-    const auto hi    = static_cast<int>(r.end);
-    const int count  = p.good_prefix[hi + 1] - p.good_prefix[lo];
-    const auto nspan = static_cast<double>(hi - lo + 1);
-    const double snr = r.sum / sqrt(static_cast<double>(count));
-    if (snr > p.kspec_threshold && nspan >= p.min_bw_chans) {
-        out = {lo, hi};
-        return nspan > p.whole_chans;
-    }
-    return false;
-}
-
 template <DataType D>
 __global__ void scan_rows(const uint8_t* in, ScanParams p) {
     const int t = (blockIdx.x * blockDim.x) + threadIdx.x;
     if (t >= p.nsamps) {
         return;
     }
-    int w = t / p.window_len;
-    if (w >= p.nwin) {
-        w = p.nwin - 1;
-    }
+    const int w        = window_of(t, p.window_len, p.nwin);
     const float* loc   = p.loc_all + (w * p.nchans);
     const float* inv   = p.inv_all + (w * p.nchans);
     const uint8_t* row = in + (static_cast<size_t>(t) * p.stride);
@@ -350,8 +299,8 @@ __global__ void scan_rows(const uint8_t* in, ScanParams p) {
         sx += static_cast<double>(x);
         sxx += static_cast<double>(x) * static_cast<double>(x);
         if (p.kspec != 0) {
-            kadane_append(spec_pos, c, cl);
-            kadane_append(spec_neg, c, -cl);
+            spec_pos.append(c, cl);
+            spec_neg.append(c, -cl);
         }
     }
     const double dn = nmeas < 1.0 ? 1.0 : nmeas;
@@ -362,8 +311,13 @@ __global__ void scan_rows(const uint8_t* in, ScanParams p) {
     if (p.kspec != 0) {
         prepare::rfi::detail::Span pos;
         prepare::rfi::detail::Span neg;
-        bool whole       = accept_span(spec_pos.best, p, pos);
-        whole            = accept_span(spec_neg.best, p, neg) || whole;
+        const auto accept = [&](const kernels::Run& run,
+                                prepare::rfi::detail::Span& out) {
+            return prepare::rfi::detail::accept_span(run, p.good_prefix,
+                                                     p.kspec_limits, out);
+        };
+        bool whole       = accept(spec_pos.best, pos);
+        whole            = accept(spec_neg.best, neg) || whole;
         p.kspec_pos[t]   = pos;
         p.kspec_neg[t]   = neg;
         p.kspec_whole[t] = whole ? 1 : 0;
@@ -388,8 +342,8 @@ __global__ void channel_minmax(const uint8_t* in,
         for (int t = 0; t < nsamps; ++t) {
             const float x =
                 dev_read<D>(in + (static_cast<size_t>(t) * stride), c);
-            lo = ord_min(lo, x);
-            hi = ord_max(hi, x);
+            lo = kernels::ord_min(lo, x);
+            hi = kernels::ord_max(hi, x);
         }
     }
     cmin[c] = lo;
@@ -432,31 +386,26 @@ SizeType DeviceRfi::Impl::scan(cudaStream_t q,
                                          cudaMemcpyHostToDevice, q));
     }
     if (static_good > 0) {
-        const auto& ks = m_cfg.kadane_spectrum;
         ScanParams p{};
-        p.stride          = row;
-        p.nsamps          = nsamps;
-        p.nchans          = nchans;
-        p.window_len      = win_len;
-        p.nwin            = nwin;
-        p.clip            = m_clip;
-        p.kspec           = kspec ? 1 : 0;
-        p.kspec_threshold = ks.threshold;
-        p.min_bw_chans    = kspec ? static_cast<double>(ks.min_bandwidth) /
-                                        std::abs(m_layout.df)
-                                  : 0.0;
-        p.whole_chans     = static_cast<double>(ks.whole_band_fraction) *
-                            static_cast<double>(nchans);
-        p.loc_all         = raw(m_loc);
-        p.inv_all         = raw(m_inv);
-        p.mask            = raw(m_mask);
-        p.good_prefix     = kspec ? raw(m_good_prefix) : nullptr;
-        p.sdet            = raw(m_sdet);
-        p.skeep           = raw(m_skeep);
-        p.rowstd          = raw(m_rowstd);
-        p.kspec_pos       = kspec ? raw(m_kspec_pos) : nullptr;
-        p.kspec_neg       = kspec ? raw(m_kspec_neg) : nullptr;
-        p.kspec_whole     = kspec ? raw(m_kspec_whole) : nullptr;
+        p.stride       = row;
+        p.nsamps       = nsamps;
+        p.nchans       = nchans;
+        p.window_len   = win_len;
+        p.nwin         = nwin;
+        p.clip         = m_clip;
+        p.kspec        = kspec ? 1 : 0;
+        p.kspec_limits = prepare::rfi::detail::span_limits(
+            m_cfg.kadane_spectrum, m_layout.df, static_cast<SizeType>(nchans));
+        p.loc_all     = raw(m_loc);
+        p.inv_all     = raw(m_inv);
+        p.mask        = raw(m_mask);
+        p.good_prefix = kspec ? raw(m_good_prefix) : nullptr;
+        p.sdet        = raw(m_sdet);
+        p.skeep       = raw(m_skeep);
+        p.rowstd      = raw(m_rowstd);
+        p.kspec_pos   = kspec ? raw(m_kspec_pos) : nullptr;
+        p.kspec_neg   = kspec ? raw(m_kspec_neg) : nullptr;
+        p.kspec_whole = kspec ? raw(m_kspec_whole) : nullptr;
         scan_rows<D><<<blocks_for(nsamps), kThreads, 0, q>>>(raw(m_bytes), p);
         check_launch();
         channel_minmax<D><<<blocks_for(nchans), kThreads, 0, q>>>(
@@ -520,10 +469,7 @@ __global__ void chunk_sums_kernel(const uint8_t* in, ChunkParams p) {
         const int t0 = k * p.chunk;
         const int t1 = min(t0 + p.chunk, p.nsamps);
         for (int t = t0; t < t1; ++t) {
-            int w = t / p.window_len;
-            if (w >= p.nwin) {
-                w = p.nwin - 1;
-            }
+            const int w     = window_of(t, p.window_len, p.nwin);
             const int wi    = (w * p.nchans) + c;
             const float inv = p.inv_all[wi];
             float z         = 0.0F;
@@ -544,8 +490,8 @@ __global__ void chunk_sums_kernel(const uint8_t* in, ChunkParams p) {
             if (p.kchan != 0) {
                 const double u =
                     outlier ? 0.0 : (z - p.cmean_all[wi]) * p.cinv_all[wi];
-                kadane_append(kp, t, u);
-                kadane_append(kn, t, -u);
+                kp.append(t, u);
+                kn.append(t, -u);
             }
         }
     }
@@ -634,15 +580,11 @@ __global__ void first_non_finite(const uint8_t* in,
 }
 
 template <DataType D>
-void DeviceRfi::Impl::validate_samples(cudaStream_t q,
-                                       int nsamps,
-                                       int nchans,
-                                       int row) {
+void DeviceRfi::Impl::validate_samples(cudaStream_t q, int nsamps, int nchans) {
     if constexpr (D != DataType::kFloat32) {
         (void)q;
         (void)nsamps;
         (void)nchans;
-        (void)row;
     } else {
         const auto count = static_cast<unsigned long long>(nsamps) *
                            static_cast<unsigned long long>(nchans);
@@ -662,7 +604,6 @@ void DeviceRfi::Impl::validate_samples(cudaStream_t q,
                                          sizeof(first), cudaMemcpyDeviceToHost,
                                          q));
         FROST_CUDA_CHECK(cudaStreamSynchronize(q));
-        (void)row;
         if (first != count) {
             throw std::invalid_argument(fmt::format(
                 "RFI: non-finite float32 input at sample {}, channel {}",
@@ -679,7 +620,7 @@ void DeviceRfi::Impl::validate_samples(cudaStream_t q,
         cudaStream_t, int, int, int, prepare::rfi::RfiReport&);                \
     template SizeType DeviceRfi::Impl::scan<d>(cudaStream_t, int, int, int,    \
                                                prepare::rfi::RfiReport&);      \
-    template void DeviceRfi::Impl::validate_samples<d>(cudaStream_t, int, int, \
+    template void DeviceRfi::Impl::validate_samples<d>(cudaStream_t, int,      \
                                                        int);                   \
     template void DeviceRfi::Impl::chunk_sums<d>(cudaStream_t, int, int, int);
 FROST_RFI_FOR_EACH_DEVICE_CODEC(FROST_RFI_INSTANTIATE_MEASURE)

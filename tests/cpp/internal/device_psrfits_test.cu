@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -9,35 +8,26 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
-#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <psrio/formats/psrfits/reader.hpp>
 
-#include "lib/cuda/gpu_utils.cuh"
-#include "lib/internal/device.hpp"
 #include "lib/internal/psrfits_raw.hpp"
+
+#include "device_fixture.cuh"
 
 using Catch::Matchers::ContainsSubstring;
 using frost::DataType;
 using frost::SizeType;
+using frost::gpu::kBackend;
 using frost::pipeline::device::DevicePsrfitsDecoder;
 using frost::pipeline::device::DeviceRfi;
+using frost::test::have_device;
+using frost::test::Queue;
 using psrio::formats::psrfits::RawCalibration;
 using psrio::formats::psrfits::RawLayout;
 using psrio::formats::psrfits::RawSegment;
 
 namespace {
-
-#if defined(FROST_ENABLE_HIP)
-constexpr auto kBackend = dmt::Backend::kHIP;
-#else
-constexpr auto kBackend = dmt::Backend::kCUDA;
-#endif
-
-bool have_device() {
-    int n = 0;
-    return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
-}
 
 RawCalibration make_calibration(const RawLayout& layout,
                                 std::span<const SizeType> seg_lengths,
@@ -118,13 +108,11 @@ TEST_CASE("GPU PSRFITS raw decode matches psrio::decode_raw across layouts",
          0.0F},
     };
     constexpr SizeType kNchan = 193; // non-multiple of warp/block size
-    const bool fswap          = GENERATE(false, true);
 
-    cudaStream_t queue = nullptr;
-    FROST_CUDA_CHECK(cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+    const Queue queue;
 
     for (const auto& lc : cases) {
-        INFO(lc.name << " fswap=" << fswap);
+        INFO(lc.name);
         RawLayout layout;
         layout.nchan = kNchan;
         layout.npol  = lc.npol;
@@ -156,19 +144,11 @@ TEST_CASE("GPU PSRFITS raw decode matches psrio::decode_raw across layouts",
         psrio::formats::psrfits::decode_raw(
             layout, raw_b, cal_b,
             std::span<float>(ref.data() + (ns_a * kNchan), ns_b * kNchan));
-        if (fswap) {
-            for (SizeType s = 0; s < total; ++s) {
-                std::reverse(ref.begin() +
-                                 static_cast<std::ptrdiff_t>(s * kNchan),
-                             ref.begin() +
-                                 static_cast<std::ptrdiff_t>((s + 1) * kNchan));
-            }
-        }
 
         frost::gpu::DeviceVector<float> d_out(total * kNchan, 0.0F);
         dmt::DeviceSpan<float> out_span(thrust::raw_pointer_cast(d_out.data()),
                                         d_out.size(), {kBackend, 0});
-        DevicePsrfitsDecoder decoder(kBackend, 0, layout, fswap, ns_a, true);
+        DevicePsrfitsDecoder decoder(kBackend, 0, layout, ns_a, true);
         std::memcpy(decoder.pinned_host(0).data(), raw_a.data(), raw_a.size());
         decoder.decode_chunk(0, ns_a, cal_a, out_span, 0, dmt::Stream(queue));
         std::memcpy(decoder.pinned_host(1).data(), raw_b.data(), raw_b.size());
@@ -197,8 +177,6 @@ TEST_CASE("GPU PSRFITS raw decode matches psrio::decode_raw across layouts",
             }
         }
     }
-
-    FROST_CUDA_CHECK(cudaStreamDestroy(queue));
 }
 
 TEST_CASE("GPU PSRFITS decoder ring alternates slots over many chunks",
@@ -251,13 +229,12 @@ TEST_CASE("GPU PSRFITS decoder ring alternates slots over many chunks",
         offset += ns;
     }
 
-    cudaStream_t queue = nullptr;
-    FROST_CUDA_CHECK(cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+    const Queue queue;
     frost::gpu::DeviceVector<float> d_out(total * kNchan, 0.0F);
     dmt::DeviceSpan<float> out_span(thrust::raw_pointer_cast(d_out.data()),
                                     d_out.size(), {kBackend, 0});
     {
-        DevicePsrfitsDecoder decoder(kBackend, 0, layout, false, kChunk, true);
+        DevicePsrfitsDecoder decoder(kBackend, 0, layout, kChunk, true);
         decoder.record_rfi_done(dmt::Stream(queue));
         decoder.wait_rfi_on_decode_stream();
         int slot = 0;
@@ -289,7 +266,6 @@ TEST_CASE("GPU PSRFITS decoder ring alternates slots over many chunks",
             break;
         }
     }
-    FROST_CUDA_CHECK(cudaStreamDestroy(queue));
 }
 
 TEST_CASE("DeviceRfi::execute_device matches execute and rejects NaN",
@@ -322,8 +298,7 @@ TEST_CASE("DeviceRfi::execute_device matches execute and rejects NaN",
     std::vector<uint8_t> bytes(floats.size() * sizeof(float));
     std::memcpy(bytes.data(), floats.data(), bytes.size());
 
-    cudaStream_t queue = nullptr;
-    FROST_CUDA_CHECK(cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+    const Queue queue;
 
     DeviceRfi host_upload(kBackend, 0, cfg, layout, 0.1F);
     const auto r_host = host_upload.execute(bytes, kNchans * sizeof(float),
@@ -365,6 +340,4 @@ TEST_CASE("DeviceRfi::execute_device matches execute and rejects NaN",
     CHECK_THROWS_WITH(
         dev_resident.execute_device(kValid, kBlock, dmt::Stream(queue)),
         ContainsSubstring("non-finite"));
-
-    FROST_CUDA_CHECK(cudaStreamDestroy(queue));
 }

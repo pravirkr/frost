@@ -123,7 +123,6 @@ tiny_config(const std::string& out_dir, bool async_io, SizeType gulp) {
     cfg.search.cand_sep_filter   = 2;
     cfg.search.cand_sep_dm       = 1'000'000;
     cfg.search.cand_sep_dm_smear = 0.0F; // trial-count merge only
-    cfg.search.max_giant_rate    = 0.0F;
     cfg.nsamps_gulp              = gulp;
     cfg.baseline_length          = 1.0F;
     cfg.output.output_dir        = out_dir;
@@ -170,18 +169,14 @@ std::string run_memory(const std::vector<uint8_t>& bytes,
 
 } // namespace
 
-TEST_CASE("format_run_profile prints realtime and wide boxcars", "[profile]") {
+TEST_CASE("format_run_profile prints the realtime factor", "[profile]") {
     frost::pipeline::RunProfile profile;
     profile.wall_s       = 2.0;
     profile.read_s       = 1.0;
     profile.samples_read = 1000;
     profile.tsamp        = 0.001F;
-    profile.wide_boxcars = 2;
-    profile.dedisp_steps.push_back({"execute", 0.25});
-    const auto text = frost::pipeline::format_run_profile(profile);
+    const auto text      = frost::pipeline::format_run_profile(profile);
     CHECK(text.find("1.0x") != std::string::npos);
-    CHECK(text.find("wide boxcars") != std::string::npos);
-    CHECK(text.find("execute") != std::string::npos);
 
     profile.read_s = 3.0;
     profile.wall_s = 2.0;
@@ -216,7 +211,6 @@ TEST_CASE("async reads the next gulp before the first execute returns",
     CHECK(pipeline.profile().read_s > 0.0);
     CHECK(pipeline.profile().dedisp_s > 0.0);
     CHECK(pipeline.profile().wall_s > 0.0);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("synchronous reads stay one gulp behind", "[profile]") {
@@ -228,13 +222,10 @@ TEST_CASE("synchronous reads stay one gulp behind", "[profile]") {
 
     std::atomic<int> reads{0};
     psrio::BlockSource source(CountingSource(kNSamps, kNChan, reads));
-    auto cfg         = tiny_config(dir.string(), /*async_io=*/false, kGulp);
-    auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
-        frost::pipeline::make_dedisp_plan_config(cfg, source));
+    auto cfg = tiny_config(dir.string(), /*async_io=*/false, kGulp);
     frost::pipeline::Pipeline pipeline(cfg, source);
     REQUIRE(pipeline.execute() == kGulp);
     CHECK(reads.load() == 1);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("async and sync runs write the same candidates", "[profile]") {
@@ -262,5 +253,4 @@ TEST_CASE("async and sync runs write the same candidates", "[profile]") {
     CHECK(profile.wall_s > 0.0);
     CHECK(profile.candidates >= 1);
     CHECK(profile.dm_trials >= 1);
-    std::filesystem::remove_all(root);
 }

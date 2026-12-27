@@ -11,6 +11,8 @@
 
 #include <frost/search/postprocess.hpp>
 
+#include "support/test_helpers.hpp"
+
 namespace {
 dmt::RawCandidate peak() {
     dmt::RawCandidate raw;
@@ -36,12 +38,12 @@ TEST_CASE(
     "candidate postprocessor consumes a borrowed view and maps channel order",
     "[postprocess]") {
     frost::config::SearchConfig cfg;
-    cfg.cluster = false;
+    cfg.cluster_mode = frost::search::ClusterMode::kOff;
     for (const double df : {-1.0, 1.0}) {
         frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, df});
         std::vector<dmt::RawCandidate> raw{peak()};
         raw[0].end_sample = 1000;
-        auto result       = plan.execute(view(raw), 200, 200, false, 200);
+        auto result       = plan.execute(view(raw), 200, false, 200);
         REQUIRE(result.candidates.size() == 1);
         CHECK(result.candidates[0].samp_idx == 100);
         CHECK(result.candidates[0].end == 199);
@@ -49,8 +51,31 @@ TEST_CASE(
         CHECK(result.candidates[0].chan_end == (df < 0 ? 6 : 4));
         raw.clear();
         CHECK(result.candidates[0].snr == 10.0F);
-        CHECK(plan.execute({}, 200, 0, true, 200).candidates.empty());
+        CHECK(plan.execute({}, 200, true, 200).candidates.empty());
     }
+}
+TEST_CASE("each cluster is reported once, by its brightest member",
+          "[postprocess]") {
+    frost::config::SearchConfig cfg;
+    cfg.cand_sep_dm_smear = 0.0F;
+    frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, 1.0});
+    std::vector<dmt::RawCandidate> raw(5, peak());
+    raw[0].snr = 5.0F; // three members at one time, two at a later one
+    raw[1].snr = 9.0F;
+    raw[2].snr = 3.0F;
+    for (const std::size_t i : {3U, 4U}) {
+        raw[i].peak_sample += 5000;
+        raw[i].begin_sample += 5000;
+        raw[i].end_sample += 5000;
+        raw[i].snr = i == 3 ? 7.0F : 6.0F;
+    }
+    std::ranges::swap(raw[0], raw[4]); // input order does not matter
+    const auto out = plan.execute(view(raw), 8192, true, 8192).candidates;
+    REQUIRE(out.size() == 2);
+    CHECK(out[0].snr == 9.0F);
+    CHECK(out[0].members == 3);
+    CHECK(out[1].snr == 7.0F);
+    CHECK(out[1].members == 2);
 }
 TEST_CASE("candidate postprocessor retains recent peaks and drains at EOF",
           "[postprocess]") {
@@ -59,19 +84,19 @@ TEST_CASE("candidate postprocessor retains recent peaks and drains at EOF",
     cfg.cand_sep_dm_smear = 0.0F;
     frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, 1.0});
     std::vector<dmt::RawCandidate> raw{peak()};
-    auto first = plan.execute(view(raw), 110, 110, false, 100);
+    auto first = plan.execute(view(raw), 110, false, 100);
     CHECK(first.candidates.empty());
     CHECK(first.pending_candidates == 1);
     raw[0].snr        = 20.0F;
     raw[0].width      = 8;
     raw[0].filter_idx = 1;
     raw[0].end_sample = 111;
-    auto last         = plan.execute(view(raw), 120, 10, true, 120);
+    auto last         = plan.execute(view(raw), 120, true, 120);
     REQUIRE(last.candidates.size() == 1);
     CHECK(last.candidates[0].snr == 20.0F);
     CHECK(last.candidates[0].members == 2);
     CHECK(last.pending_candidates == 0);
-    CHECK(plan.execute({}, 120, 0, true, 120).candidates.empty());
+    CHECK(plan.execute({}, 120, true, 120).candidates.empty());
 }
 
 TEST_CASE(
@@ -89,7 +114,7 @@ TEST_CASE(
           frost::search::CandidatePostprocessPlan::estimate_memory(cfg));
     std::vector<dmt::RawCandidate> raw{peak(), peak()};
     raw[1].dm_idx = 100;
-    CHECK_THROWS_WITH(plan.execute(view(raw), 110, 110, false, 100),
+    CHECK_THROWS_WITH(plan.execute(view(raw), 110, false, 100),
                       "Pending candidate capacity exceeded; increase "
                       "max_pending_candidates or reduce candidate production "
                       "(for a bright periodic source, a longer nsamps_gulp or "
@@ -98,8 +123,8 @@ TEST_CASE(
     CHECK(plan.memory_usage() == reserved);
     frost::search::CandidatePostprocessPlan bounded(cfg, {8, 0.001, 1.0});
     raw.resize(1);
-    bounded.execute(view(raw), 110, 110, false, 110);
-    bounded.execute({}, 200, 90, true, 200);
+    bounded.execute(view(raw), 110, false, 110);
+    bounded.execute({}, 200, true, 200);
     CHECK(bounded.memory_usage() == reserved);
 }
 
@@ -124,7 +149,7 @@ TEST_CASE(
         bridge.begin_sample = 114;
         bridge.end_sample   = 116;
         const std::vector<dmt::RawCandidate> first{strong, bridge};
-        const auto pending = plan.execute(view(first), read, read, false, read);
+        const auto pending = plan.execute(view(first), read, false, read);
         CHECK(pending.candidates.empty());
         CHECK(pending.pending_candidates == 2);
         auto later         = bridge;
@@ -135,8 +160,7 @@ TEST_CASE(
         // The engine may close this excursion in a later call even though
         // its peak refers to previously read input.
         const std::vector<dmt::RawCandidate> last{later};
-        const auto result =
-            plan.execute(view(last), 200, 200 - read, true, 200);
+        const auto result = plan.execute(view(last), 200, true, 200);
         REQUIRE(result.candidates.size() == 1);
         CHECK(result.candidates[0].samp_idx == 100);
         CHECK(result.candidates[0].snr == 20);
@@ -175,7 +199,7 @@ TEST_CASE(
     old.dm_idx                                          = 100;
     old.dm                                              = 100;
     const std::vector<dmt::RawCandidate> first{strong, bridge, old};
-    const auto pending = plan.execute(view(first), 136, 136, false, 136);
+    const auto pending = plan.execute(view(first), 136, false, 136);
     REQUIRE(pending.candidates.size() == 1);
     CHECK(pending.candidates[0].samp_idx == 0);
     CHECK(pending.pending_candidates == 2);
@@ -185,7 +209,7 @@ TEST_CASE(
     later.begin_sample = 107;
     later.end_sample   = 109;
     const std::vector<dmt::RawCandidate> last{later};
-    const auto result = plan.execute(view(last), 200, 64, true, 200);
+    const auto result = plan.execute(view(last), 200, true, 200);
     REQUIRE(result.candidates.size() == 1);
     CHECK(result.candidates[0].samp_idx == 100);
     CHECK(result.candidates[0].dm == 30);
@@ -207,7 +231,7 @@ TEST_CASE(
     second.peak_sample = 101;
     second.end_sample  = 102;
     const std::vector<dmt::RawCandidate> raw{first, second};
-    CHECK_THROWS_WITH(plan.execute(view(raw), 110, 110, false, 100),
+    CHECK_THROWS_WITH(plan.execute(view(raw), 110, false, 100),
                       "Pending candidate capacity exceeded; increase "
                       "max_pending_candidates or reduce candidate production "
                       "(for a bright periodic source, a longer nsamps_gulp or "
@@ -236,8 +260,8 @@ TEST_CASE("postprocessor rejects nonfinite or degenerate observing geometry",
 TEST_CASE("postprocessor rejects malformed excursions and foreign beams",
           "[postprocess][contracts]") {
     frost::config::SearchConfig cfg;
-    cfg.boxcar_max = 16;
-    cfg.cluster    = false;
+    cfg.boxcar_max   = 16;
+    cfg.cluster_mode = frost::search::ClusterMode::kOff;
     frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, 1});
     auto bad = peak();
     SECTION("foreign beam") { bad.beam_idx = 1; }
@@ -246,31 +270,12 @@ TEST_CASE("postprocessor rejects malformed excursions and foreign beams",
     SECTION("begin after peak") { bad.begin_sample = 101; }
     SECTION("end before peak") { bad.end_sample = 99; }
     const std::vector<dmt::RawCandidate> invalid{bad};
-    CHECK_THROWS_AS(plan.execute(view(invalid), 200, 200, false, 200),
+    CHECK_THROWS_AS(plan.execute(view(invalid), 200, false, 200),
                     std::invalid_argument);
     const std::vector<dmt::RawCandidate> valid{peak()};
-    const auto result = plan.execute(view(valid), 200, 200, false, 200);
+    const auto result = plan.execute(view(valid), 200, false, 200);
     REQUIRE(result.candidates.size() == 1);
     CHECK(result.candidates[0].samp_idx == 100);
-}
-
-TEST_CASE("postprocessor rate circuit breakers are independent per plane",
-          "[postprocess][rate_limiter]") {
-    frost::config::SearchConfig cfg;
-    cfg.cluster        = false;
-    cfg.max_giant_rate = 60; // One row per second, then retain the trip row.
-    cfg.subband_levels = 1;
-    frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, 1});
-    std::vector<dmt::RawCandidate> raw(4, peak());
-    raw[1].peak_sample = raw[1].end_sample = 110;
-    raw[2].peak_sample = raw[2].end_sample = 120;
-    raw[3].subband_level                   = 1;
-    raw[3].chan_end                        = 3;
-    const auto result = plan.execute(view(raw), 1000, 1000, true, 1000);
-    REQUIRE(result.candidates.size() == 3);
-    CHECK(result.candidates[0].samp_idx == 100);
-    CHECK(result.candidates[1].samp_idx == 110);
-    CHECK(result.candidates[2].plane != result.candidates[0].plane);
 }
 
 TEST_CASE("postprocessor releases groups at the engine candidate frontier",
@@ -283,15 +288,15 @@ TEST_CASE("postprocessor releases groups at the engine candidate frontier",
     const std::vector<dmt::RawCandidate> raw{peak()};
     // Input has advanced far past the peak, but an excursion that began
     // at sample 90 is still open: a later peak could join this group.
-    auto held = plan.execute(view(raw), 100'000, 100'000, false, 90);
+    auto held = plan.execute(view(raw), 100'000, false, 90);
     CHECK(held.candidates.empty());
     CHECK(held.pending_candidates == 1);
     // Still within (cand_sep_time + 1) * boxcar_max = 32 of the frontier.
-    held = plan.execute({}, 100'000, 0, false, 101 + 32);
+    held = plan.execute({}, 100'000, false, 101 + 32);
     CHECK(held.candidates.empty());
     CHECK(held.pending_candidates == 1);
     // Once the frontier passes that reach the group is final.
-    const auto released = plan.execute({}, 100'000, 0, false, 101 + 33);
+    const auto released = plan.execute({}, 100'000, false, 101 + 33);
     REQUIRE(released.candidates.size() == 1);
     CHECK(released.candidates[0].samp_idx == 100);
     CHECK(released.pending_candidates == 0);
@@ -328,10 +333,10 @@ TEST_CASE("sub-band dedup merges a narrow row with a wide row of a later call",
     wide.subband_idx     = 0;
     // Pass 1 has finished with the narrow row, but the wide row of the
     // same pulse can still come.
-    auto first = plan.execute(view({narrow}), 1100, 1100, false, 1100);
+    auto first = plan.execute(view({narrow}), 1100, false, 1100);
     CHECK(first.candidates.empty());
     CHECK(first.pending_candidates == 1);
-    auto second = plan.execute(view({wide}), 5000, 3900, false, 5000);
+    auto second = plan.execute(view({wide}), 5000, false, 5000);
     REQUIRE(second.candidates.size() == 1);
     CHECK(second.candidates[0].samp_idx == 1203);
     CHECK(second.candidates[0].chan_begin == 0);
@@ -355,7 +360,7 @@ TEST_CASE("sub-band dedup releases a narrow row no wider row can join",
     narrow.subband_level = 1;
     narrow.subband_idx   = 1;
     // The frontier is past the delay to the bottom edge plus the window.
-    const auto released = plan.execute(view({narrow}), 2000, 2000, false, 2000);
+    const auto released = plan.execute(view({narrow}), 2000, false, 2000);
     REQUIRE(released.candidates.size() == 1);
     CHECK(released.pending_candidates == 0);
     CHECK_THROWS(frost::search::CandidatePostprocessPlan(cfg, {8, 0.001, 1.0}));
@@ -453,7 +458,7 @@ TEST_CASE("seeded clustering gives the same rows in any call split",
                 }
             }
             const bool final = f == frontiers.back();
-            const auto r     = plan.execute(view(call), 20'000, 0, final, f);
+            const auto r     = plan.execute(view(call), 20'000, final, f);
             rows.insert(rows.end(), r.candidates.begin(), r.candidates.end());
         }
         std::ranges::sort(rows, [](const auto& a, const auto& b) {
@@ -509,36 +514,26 @@ TEST_CASE("parallel per-plane clustering matches single-threaded output",
         cfg.boxcar_max     = 128;
         cfg.subband_levels = 2;
         cfg.cluster_mode   = mode;
-        cfg.subband_dedup  = mode == frost::search::ClusterMode::kSeeded
-                                 ? frost::search::SubbandDedupMode::kSeeded
-                                 : frost::search::SubbandDedupMode::kTransitive;
         cfg.max_candidates = 1U << 16U;
 
         const auto run_with = [&](int threads) {
-            const int saved = omp_get_max_threads();
+            const frost::test::RestoreThreads restore;
             omp_set_num_threads(threads);
             std::vector<frost::search::Giant> rows;
-            try {
-                frost::search::CandidatePostprocessPlan plan(cfg, layout);
-                std::vector<std::uint8_t> sent(multi_plane.size(), 0);
-                for (const frost::SizeType f : {4000U, 8000U, 12000U, 20000U}) {
-                    std::vector<dmt::RawCandidate> call;
-                    for (std::size_t i = 0; i < multi_plane.size(); ++i) {
-                        if (sent[i] == 0 && multi_plane[i].begin_sample < f) {
-                            call.push_back(multi_plane[i]);
-                            sent[i] = 1;
-                        }
+            frost::search::CandidatePostprocessPlan plan(cfg, layout);
+            std::vector<std::uint8_t> sent(multi_plane.size(), 0);
+            for (const frost::SizeType f : {4000U, 8000U, 12000U, 20000U}) {
+                std::vector<dmt::RawCandidate> call;
+                for (std::size_t i = 0; i < multi_plane.size(); ++i) {
+                    if (sent[i] == 0 && multi_plane[i].begin_sample < f) {
+                        call.push_back(multi_plane[i]);
+                        sent[i] = 1;
                     }
-                    const auto r =
-                        plan.execute(view(call), 20000, 0, f == 20000U, f);
-                    rows.insert(rows.end(), r.candidates.begin(),
-                                r.candidates.end());
                 }
-            } catch (...) {
-                omp_set_num_threads(saved);
-                throw;
+                const auto r = plan.execute(view(call), 20000, f == 20000U, f);
+                rows.insert(rows.end(), r.candidates.begin(),
+                            r.candidates.end());
             }
-            omp_set_num_threads(saved);
             return rows;
         };
 
@@ -608,14 +603,13 @@ TEST_CASE("post-processing skips heavily-masked sub-band slivers but keeps "
     kept_sub.subband_level = 1;
     kept_sub.subband_idx   = 1;
 
-    const auto out = plan.execute(view({full, sliver, kept_sub}), 2000, 2000,
-                                  true, 2000, mask);
+    const auto out =
+        plan.execute(view({full, sliver, kept_sub}), 2000, true, 2000, mask);
     REQUIRE(out.candidates.size() == 2);
     CHECK(out.candidates[0].samp_idx == 200);
     CHECK(out.candidates[1].samp_idx == 1400);
 
     std::vector<uint8_t> bad_mask(8, 1);
-    CHECK_THROWS_AS(
-        plan.execute(view({full}), 2000, 2000, true, 2000, bad_mask),
-        std::invalid_argument);
+    CHECK_THROWS_AS(plan.execute(view({full}), 2000, true, 2000, bad_mask),
+                    std::invalid_argument);
 }

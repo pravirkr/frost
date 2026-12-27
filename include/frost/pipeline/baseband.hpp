@@ -2,30 +2,13 @@
 
 #include <memory>
 
-#include <dmt/algorithms/cfdmt_boxcar.hpp>
-#include <dmt/common/baseband.hpp>
+#include <dmt/common/plans.hpp>
 #include <psrio/baseband.hpp>
 
 #include <frost/common/config.hpp>
 #include <frost/pipeline/profile.hpp>
 
 namespace frost::pipeline {
-
-/** dmt's description of `source` as frost reads it: recorded subband order
- * (`descending` when the channel width is negative), one group per
- * stitched band, sample encoding from the header, and the sideband, which
- * headers do not record. */
-dmt::BasebandFormat baseband_format(const psrio::BasebandSource& source,
-                                    config::Sideband sideband);
-
-/** The CohFDMTBoxcar configuration of `cfg` against `source`: skewed input,
- * normalised channels, the automatic block within `max_memory_bytes`
- * (0: no limit), the time resolution `cfg.baseband.tsamp` and the search
- * settings of `cfg.search`. */
-dmt::CohFDMTBoxcarConfig
-make_cohfdmt_config(const config::PipelineConfig& cfg,
-                    const psrio::BasebandSource& source,
-                    SizeType max_memory_bytes);
 
 /**
  * Coherent search of a baseband stream (`frost baseband`): psrio reads raw

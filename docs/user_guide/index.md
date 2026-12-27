@@ -10,7 +10,8 @@ frost --file obs.fil --dm-max 2000
 
 Each gulp of data passes through the same stages:
 
-1. **Read** a gulp of spectra from a [filterbank file or PSRDADA ring](inputs.md).
+1. **Read** a gulp of spectra from a [filterbank, PSRFITS or HDF5 file, or a
+   PSRDADA ring](inputs.md).
 2. **Clean** it: [RFI excision](rfi.md), then calibrate every channel to
    zero mean and unit noise.
 3. **Search** it: dedisperse every DM trial with FDMT, matched-filter each
@@ -20,6 +21,9 @@ Each gulp of data passes through the same stages:
    and merge sub-band detections of the same event.
 5. **Write** the rows to a [`.cand` file](candidates.md).
 
+`frost baseband` searches [raw voltages](baseband.md) instead, with coherent
+dedispersion, and writes the same rows.
+
 Settings come from three places, later ones winning:
 
 1. frost's built-in defaults;
@@ -28,18 +32,17 @@ Settings come from three places, later ones winning:
 
 The pages in this guide:
 
-- [Practical usage and recommended settings](usage.md): receiver-agnostic
-  recipes and tuning rules for RFI, sub-bands, coherent DM, and batch runs.
 - [Inputs](inputs.md): file formats, PSRDADA, beams and channel order.
 - [Configuration files](configuration.md): the TOML format and every key.
 - [RFI excision](rfi.md): what is on by default, and the other strategies.
 - [The search](search.md): DM trials, widths, thresholds and sub-bands.
 - [Candidates](candidates.md): clustering and the `.cand` format.
+- [Recipes and tuning](usage.md): a starting point, and what to change for
+  your band and RFI.
 - [GPU runs](gpu.md): building and running on CUDA or HIP.
 - [Baseband search](baseband.md): coherent search of raw voltages
   (`frost baseband`).
 - [Memory and performance](resources.md): gulps, memory limits, profiles,
   provenance and the benchmark.
-- [Quirks and gotchas](quirks.md): things that are easy to trip over.
 
 The [CLI reference](../reference/cli.md) lists every option.

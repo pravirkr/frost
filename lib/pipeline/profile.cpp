@@ -46,9 +46,6 @@ std::string format_run_profile(const RunProfile& profile) {
     out += fmt::format("  {:<14} {:10.4f}\n", "apply", profile.rfi_apply_s);
     append_stage(out, "fdmt+boxcar", profile.dedisp_s, profile.wall_s,
                  observed);
-    for (const auto& step : profile.dedisp_steps) {
-        out += fmt::format("  {:<14} {:10.4f}\n", step.name, step.seconds);
-    }
     append_stage(out, "cluster", profile.cluster_s, profile.wall_s, observed);
     append_stage(out, "dedup", profile.dedup_s, profile.wall_s, observed);
     append_stage(out, "write", profile.write_s, profile.wall_s, observed);
@@ -64,8 +61,6 @@ std::string format_run_profile(const RunProfile& profile) {
         "full-band DM trials {}  threads {}  candidates {}\n",
         profile.samples_read, profile.samples_searched, profile.tsamp,
         profile.gulps, profile.dm_trials, profile.threads, profile.candidates);
-    out += fmt::format("wide boxcars (width >= {}) {}\n", kWideBoxcarSamples,
-                       profile.wide_boxcars);
     out += fmt::format(
         "memory capacities (MiB): input {:.2f}, host RFI {:.2f}, engine "
         "reported {:.2f}, postprocess {:.2f}; peak pending {}\n",

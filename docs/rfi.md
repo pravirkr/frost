@@ -18,14 +18,15 @@ naming the sample within the gulp and its channel. Input bytes remain
 unchanged; no automatic replacement is applied. Padding is excluded from
 validation as well as statistics.
 
-The byte-cleaning `execute` API remains available for in-place cleaning
-and applies the same float32 input validation. It publishes a per-channel
-mask for callers that need it.
+`RFICleaner::execute_normalized()` reads any sample depth in float and
+returns the normalized block. `RFICleaner::execute()` cleans float32 data in
+place, in their own units, with the same input validation; the baseband
+search uses it on its zero-DM view.
 
 Every strategy has its own switch. By default narrow-band and broad-band
 excision are enabled, with random-neighbour replacement; everything else
-is opt-in. In the byte-cleaning API, unflagged samples are left bit-exact
-unless a transform (`zero_dm`, `equalize`) is enabled.
+is opt-in. In an in-place clean, unflagged samples are left bit-exact
+unless a transform (`zero_dm`) is enabled.
 
 `RfiConfig::validate()` checks all strategies, including disabled ones.
 Thresholds must be positive and finite; minimum duration, bandwidth and
@@ -56,7 +57,6 @@ and baseline-to-sample conversion before allocation or integer casts.
 | Zero-DM subtraction | Eatough et al. 2009 | transform | off | `rfi.zero_dm = "subtract"` |
 | zdot | Men et al. 2019 | transform | off | `rfi.zero_dm = "zdot"` |
 | Polynomial zero-DM | — | transform | off | `rfi.zero_dm = "poly"` |
-| Equalisation | — | transform | off | `rfi.equalize` |
 
 Static zaps (channel ranges, frequency ranges or a kill file) are removed
 from every statistic and filled (see "Replacement"); they are not merely
@@ -74,20 +74,22 @@ skipped by dedispersion.
   statistics of the robustly normalised samples
   `z = (x - loc) / scale`: mean, std, skewness, excess kurtosis and
   lag-1 autocorrelation. They are aggregated over the block. A channel is
-  masked if any selected statistic lies more than `threshold`
+  masked if any of them lies more than `threshold`
   inter-quartile ranges outside `[Q1, Q3]` across channels. With
   `kurtosis_max > 0`, a channel is also masked if its `|excess kurtosis|`
   exceeds that absolute limit. Spectral kurtosis finds non-Gaussian
   (bursty or CW) channels; autocorrelation finds slowly varying ones.
 - **IQRM** (Morello et al. 2022). IQRM runs on each channel's standard
   deviation in data units, following Morello et al. (2022):
-  - lagged differences at lags ±1, ±2, ±3, ±4, ±6, ... up to `radius`
-    (default `nchans/10`);
+  - lagged differences at lags ±1, ±2, ±3, ±4, ±6, ... up to
+    `nchans/10`;
   - a one-sided Tukey rule, `(d - median) > threshold * IQR / 1.349`;
   - a vote in which a channel is flagged when some channel that flagged
     it was itself flagged by fewer channels.
 
-  Masked and unmeasured channels are ignored. `iqrm_mask` is also a public
+  Channels whose noise is below 5% of the 90th percentile of the active
+  channels (receiver rolloff) are masked too. Masked and unmeasured channels
+  are ignored. `iqrm_mask` is also a public
   free function and is tested on deterministic lagged-difference cases.
   Once a lag reaches the channel span, every larger lag repeats the same
   edge-clamped comparisons, so frost stops after the first such lag; the
@@ -163,11 +165,8 @@ skipped by dedispersion.
   kept 89% of a 2 ms pulse at DM 150, raising the sensitivity at that width
   from 0.56 to 0.85 of an ideal white-noise search. Higher degrees whiten
   more and keep less signal. It runs on the normalized float output after
-  flagging and filling (`execute_normalized()`); the byte-cleaning
-  `execute()` rejects it.
-- **Equalisation** rewrites every channel to a common level and rms:
-  0 and 1 for float data, and `2^(nbits-1)` and `2^nbits / 16` for
-  integer data (128 and 16 for 8-bit).
+  flagging and filling (`execute_normalized()`); the in-place `execute()`
+  rejects it.
 
 Every zero-DM mode removes the DM-0 signal by construction, so DM ≈ 0
 candidates become meaningless. They also cost S/N for low-DM, wide pulses
@@ -194,7 +193,7 @@ Flagged data is replaced according to `fill`:
 - `noise`: Gaussian noise at the channel's local level and rms.
 
 Masked channels are filled with their local mean, or with noise when
-`fill = "noise"` in the byte-cleaning API. The normalized FDMTBoxcar
+`fill = "noise"` in an in-place clean. The normalized FDMTBoxcar
 handoff zeros them, leaves active channels at unit noise, and passes the
 gulp's channel mask to dmt, which excludes masked channels from each
 plane/DM/width's analytical variance. Controlled tests measure unit noise sigma and no excess
@@ -258,83 +257,18 @@ file made for another receiver or channelisation fails rather than masking
 the wrong channels. The killed channels are merged into `rfi.zap_chans`,
 so opt-in provenance records the effective ranges.
 
-`zap_chans` index the channels as delivered to the pipeline, which `--fswap`
-reverses; the kill file is mirrored accordingly, so one file serves both.
+`zap_chans` index the channels in stored order, as the kill file does.
 For masks reused across observations with different channelisations, prefer
 `--zap-freqs`, which is independent of channel order and count.
 
 ## Configuration
 
-TOML (`PipelineConfig::from_toml`). The zap ranges are examples (the
-default is none); every other value shown is the default:
-
-```toml
-[rfi]
-zap_chans = [[0, 10], [250, 255]]    # inclusive channel ranges
-zap_freqs = [[1420.0, 1421.0]]       # inclusive MHz ranges
-fill      = "neighbour"              # neighbour | mean | noise
-zero_dm   = "off"                    # off | subtract | zdot | poly
-zero_dm_degree = 8                   # degree of zero_dm = "poly"
-equalize  = false
-mask_grow = 0
-seed      = 24301                    # 0x5EED
-
-[rfi.narrow]
-enabled   = true
-threshold = 5.0      # also the outlier clip for zero-DM and Kadane
-
-[rfi.broad]
-enabled    = true
-threshold  = 5.0
-boxcar_max = 1       # widest zero-DM boxcar searched
-
-[rfi.dropout]
-enabled          = false
-min_std_fraction = 0.1
-
-[rfi.moments]
-enabled      = false
-threshold    = 4.0   # IQRs outside [Q1, Q3]
-mean         = true
-std          = true
-skewness     = true
-kurtosis     = true
-autocorr     = true
-kurtosis_max = 0.0   # 0 disables the absolute test
-
-[rfi.iqrm]
-enabled   = false
-threshold = 3.0
-radius    = 0        # 0 = nchans / 10
-
-[rfi.kadane_channel]
-enabled      = false
-threshold    = 7.0
-min_duration = 0.05  # seconds
-
-[rfi.kadane_spectrum]
-enabled             = false
-threshold           = 7.0
-min_bandwidth       = 10.0   # MHz
-whole_band_fraction = 0.8
-```
-
-CLI flags on `frost`:
-
-| Flag | Effect |
-|---|---|
-| `--clean-narrow` / `--no-clean-narrow` | `narrow.enabled` |
-| `--clean-broad` / `--no-clean-broad` | `broad.enabled` |
-| `--rfi-tol` | sets both `narrow.threshold` and `broad.threshold` |
-| `--rfi-broad-boxcar-max` | `broad.boxcar_max` |
-| `--zap-chans START END`, `--zap-freqs LO HI` | static zaps (both repeatable) |
-| `--kill-file PATH` | channel kill file, merged into `zap_chans` (see "Channel kill file" above) |
-| `--rfi-fill`, `--rfi-seed` | `fill`, `seed` |
-| `--rfi-zero-dm`, `--rfi-equalize` | transforms |
-| `--rfi-dropout`, `--rfi-moments`, `--rfi-iqrm`, `--rfi-kadane-channel`, `--rfi-kadane-spectrum` | enable a strategy (each has a `--no-` form) |
-| `--rfi-mask-grow N` | `mask_grow` |
-
-Thresholds other than the narrow/broad pair are set through TOML.
+Every key and default is in
+[the configuration guide](user_guide/configuration.md#every-key-and-its-default),
+and every option in [the CLI reference](reference/cli.md#rfi-excision).
+`--rfi-thresh` sets both `narrow.threshold` and `broad.threshold`, and
+`narrow.threshold` is also the outlier clip of the zero-DM and Kadane
+statistics. `--kill-file` is merged into `zap_chans`.
 
 ## Caveats and known limits
 
@@ -346,17 +280,17 @@ Thresholds other than the narrow/broad pair are set through TOML.
   `min_duration` or a lower threshold.
 - The moment and IQRM statistics are aggregated over the whole block
   (gulp), so a channel is masked for the whole block.
-- Byte-cleaning blocks shorter than 64 spectra are left untouched because
+- In-place blocks shorter than 64 spectra are left untouched because
   robust channel statistics are unreliable at that size. After a reliable
   normalized block, short tails reuse its last window's raw/output
-  calibration, channel mask and zdot regression. Zero-DM/zdot and equalization
+  calibration, channel mask and zdot regression. Zero-DM/zdot
   still apply; automatic time/cell excision and mask estimation do not.
-  `RfiReport::calibration_reused` identifies this path. The device integer
-  path also retains the last window and mask. Padding is always zero and
+  `RfiReport::calibration_reused` identifies this path. The device
+  retains the last window and mask too, for every sample type. Padding is always zero and
   excluded. A cold start without a preceding calibration still uses the
   short block's own mean/std and skips transforms; a pulse can bias that
   fallback. Retained calibration assumes gain remains stable into the tail.
-  Byte-cleaning calls invalidate the host normalized calibration cache.
+  In-place cleans invalidate the host normalized calibration cache.
 - Every strategy runs on CUDA/HIP as well (`DeviceRfi`), matching
   `RFICleaner::execute_normalized` within `kFloatFillAbsTol`. HIP has not
   been compiled yet (see the [roadmap](roadmap.md)).

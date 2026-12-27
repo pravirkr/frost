@@ -38,15 +38,7 @@ std::vector<ChannelRange> read_kill_file(const std::filesystem::path& path,
                                          SizeType nchans);
 
 /**
- * Zeros out `killmask[c]` for every channel in each range of
- * `channel_zaps` (channels already zero stay zero). `killmask` has one
- * entry per channel (1 = keep, 0 = killed).
- */
-void apply_manual_killmask(std::span<uint8_t> killmask,
-                           std::span<const ChannelRange> channel_zaps);
-
-/**
- * IQRM (Morello et al. 2022, MNRAS 511, 1116): flags channels whose
+ * IQRM (Morello et al. 2022, MNRAS 510, 1393): flags channels whose
  * per-channel statistic `x` (larger = more contaminated, e.g. the
  * standard deviation) is a high outlier relative to its neighbours at a
  * geometric series of channel lags up to `radius`, via a Tukey-rule vote.
@@ -117,27 +109,23 @@ struct DropoutConfig {
     bool operator==(const DropoutConfig&) const = default;
 };
 
-/** Per-channel spectral-moment outliers: a channel is masked if any selected
- * statistic of its robustly-normalised samples lies more than `threshold`
+/** Per-channel spectral-moment outliers: a channel is masked if the mean,
+ * standard deviation, skewness, excess kurtosis or lag-1 autocorrelation of
+ * its robustly-normalised samples lies more than `threshold`
  * interquartile ranges outside [Q1, Q3] across channels, or its
  * |excess kurtosis| exceeds `kurtosis_max` (0 disables that test). */
 struct MomentsConfig {
     bool enabled                                = false;
     float threshold                             = 4.0F;
-    bool mean                                   = true;
-    bool std                                    = true;
-    bool skewness                               = true;
-    bool kurtosis                               = true;
-    bool autocorr                               = true; // lag-1 autocorrelation
     float kurtosis_max                          = 0.0F;
     bool operator==(const MomentsConfig&) const = default;
 };
 
-/** IQRM on the per-channel standard deviation (data units). */
+/** IQRM on the per-channel standard deviation (data units), over channel
+ * lags up to nchans / 10, the reference recommendation. */
 struct IqrmConfig {
-    bool enabled    = false;
-    float threshold = 3.0F;
-    SizeType radius = 0; // 0: nchans / 10, the reference recommendation
+    bool enabled                             = false;
+    float threshold                          = 3.0F;
     bool operator==(const IqrmConfig&) const = default;
 };
 
@@ -189,11 +177,8 @@ struct RfiConfig {
     // at most kMaxZeroDmDegree.
     SizeType zero_dm_degree                    = 8;
     static constexpr SizeType kMaxZeroDmDegree = 64;
-    // Rewrite every channel to a common level and rms: 0 and 1 for float
-    // data, 2^(nbits-1) and 2^nbits/16 for integer data.
-    bool equalize = false;
-    FillMode fill = FillMode::kNeighbour;
-    uint64_t seed = 0x5EED;
+    FillMode fill                              = FillMode::kNeighbour;
+    uint64_t seed                              = 0x5EED;
 
     /** Rejects non-finite or out-of-range settings, including disabled
      * strategies. Observing-layout constraints are checked by the cleaner. */
@@ -239,15 +224,16 @@ struct RfiReport {
 
 /**
  * The RFI-excision stage: cleans one block of channelised intensity data
- * (row-major, time-then-channel, packed at `BlockLayout::dtype`) in place,
- * before dedispersion.
+ * (row-major, time-then-channel) before dedispersion. Packed input of any
+ * `BlockLayout::dtype` is read in float and returned normalized; float32 data
+ * can also be cleaned in place.
  *
  * All enabled strategies share one set of statistics, computed in a small
- * fixed number of passes over the packed block: a robust per-window
+ * fixed number of passes over the block: a robust per-window
  * bandpass (sampled), per-channel moments (only if a channel statistic
  * needs them), one row scan feeding every time- and cell-level detector,
  * and one apply pass that replaces what was flagged and applies the
- * zero-DM/equalisation transforms. Unflagged samples are left bit-exact
+ * zero-DM transforms. Unflagged samples are left bit-exact
  * unless a transform is enabled. Results are deterministic for a given
  * seed and independent of the OpenMP thread count.
  */
@@ -263,12 +249,9 @@ public:
     RFICleaner& operator=(RFICleaner&&) noexcept;
     ~RFICleaner();
 
-    /** Cleans `block` (a whole number of rows, at most `max_nsamps`) in
-     * place. Non-finite float32 input throws before statistics are measured. */
-    void execute(std::span<uint8_t> block);
-
-    /** Copies `in` to the front of `out`, then cleans that copy. */
-    void execute(std::span<const uint8_t> in, std::span<uint8_t> out);
+    /** Cleans float32 rows ([time][channel], at most `max_nsamps`) in place,
+     * in their own units. Non-finite input throws before anything changes. */
+    void execute(std::span<float> block);
 
     /** Cleans in float precision and returns calibrated float32 in
      * [channel][time] order, low frequency first, with contiguous time.
@@ -280,9 +263,9 @@ public:
      * Tails below 64 rows reuse the last normalized block's final calibration
      * window and channel mask, applying transforms but no new automatic
      * excision. With no preceding calibration they use their own mean/std.
-     * The byte-cleaning execute() API invalidates this retained calibration.
+     * execute() invalidates this retained calibration.
      * The returned storage is valid until the next call. Input is unchanged. */
-    std::span<const float> execute_normalized(std::span<uint8_t> block,
+    std::span<const float> execute_normalized(std::span<const uint8_t> block,
                                               SizeType nsamps = 0);
 
     /** Per channel, 1 = good, 0 = masked in the last block (static zaps
@@ -296,7 +279,6 @@ public:
     std::span<const uint8_t> time_flags() const;
 
     const RfiReport& report() const;
-    const RfiConfig& config() const;
     [[nodiscard]] SizeType memory_usage() const noexcept;
 
     /** Conservative bound for normalized work, statistics and temporary

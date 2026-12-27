@@ -2,14 +2,11 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <limits>
-#include <memory>
 #include <random>
-#include <sstream>
+#include <span>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -21,8 +18,6 @@
 #include <dmt/common/backend.hpp>
 #include <fmt/format.h>
 #include <omp.h>
-#include <spdlog/sinks/ostream_sink.h>
-#include <spdlog/spdlog.h>
 
 #include <frost/common/config.hpp>
 #include <frost/pipeline/dedisp.hpp>
@@ -31,166 +26,36 @@
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/prepare/rfi.hpp>
 
+#include "support/cand_reader.hpp"
 #include "support/fake_filterbank.hpp"
 #include "support/temp_dir.hpp"
+#include "support/test_helpers.hpp"
 
 using frost::SizeType;
+using frost::test::brightest_row;
+using frost::test::CandRow;
+using frost::test::LogCapture;
+using frost::test::read_cand;
 
 namespace {
 
-void write_string_field(std::ostream& os, const std::string& s) {
-    const auto len = static_cast<int32_t>(s.size());
-    os.write(reinterpret_cast<const char*>(&len), sizeof(len));
-    os.write(s.data(), len);
-}
-
-template <typename T>
-void write_kv(std::ostream& os, const std::string& key, const T& value) {
-    write_string_field(os, key);
-    os.write(reinterpret_cast<const char*>(&value), sizeof(T));
-}
-
-// Writes a synthetic 8-bit sigproc filterbank: a flat per-channel
-// baseline plus a boxcar-shaped pulse injected identically across every
-// channel at `pulse_start`, `pulse_width` samples wide.
-std::string
-make_filterbank_path(SizeType nchans,
-                     SizeType nsamps,
-                     SizeType pulse_start,
-                     SizeType pulse_width,
-                     uint8_t baseline,
-                     uint8_t amplitude,
-                     const std::string& name = "pipeline_test.fil") {
-    const std::string path =
-        (frost::test::unique_temp_dir("pipeline_fil") / name).string();
-    std::ofstream os(path, std::ios::binary);
-
-    write_string_field(os, "HEADER_START");
-    write_kv(os, "telescope_id", 4);
-    write_kv(os, "machine_id", 10);
-    write_kv(os, "data_type", 1);
-    write_kv(os, "fch1", 1400.0);
-    write_kv(os, "foff", -1.0);
-    write_kv(os, "nchans", static_cast<int>(nchans));
-    write_kv(os, "nbits", 8);
-    write_kv(os, "nifs", 1);
-    write_kv(os, "tsamp", 0.001);
-    write_kv(os, "tstart", 58000.0);
-    write_kv(os, "ibeam", 0);
-    write_string_field(os, "HEADER_END");
-
-    std::vector<uint8_t> row(nchans, baseline);
-    for (SizeType t = 0; t < nsamps; ++t) {
-        if (t >= pulse_start && t < pulse_start + pulse_width) {
-            std::fill(row.begin(), row.end(),
-                      static_cast<uint8_t>(baseline + amplitude));
-        } else {
-            std::fill(row.begin(), row.end(), baseline);
-        }
-        os.write(reinterpret_cast<const char*>(row.data()),
-                 static_cast<std::streamsize>(row.size()));
-    }
-    return path;
+// Noiseless filterbank with one zero-DM pulse per entry of `starts`.
+std::string write_pulses(const std::filesystem::path& path,
+                         SizeType nchans,
+                         SizeType nsamps,
+                         const std::vector<SizeType>& starts,
+                         SizeType width,
+                         float amplitude) {
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = nchans;
+    spec.nsamps = nsamps;
+    std::vector<frost::testing::InjectedPulse> pulses;
+    for (const auto start : starts)
+        pulses.push_back({start, width, amplitude});
+    return frost::testing::write_fake_filterbank(path.string(), spec, pulses);
 }
 
 } // namespace
-
-TEST_CASE("Pipeline runs a synthetic filterbank end to end and writes a "
-          "candidate for an injected pulse",
-          "[pipeline]") {
-    constexpr SizeType kNChans     = 32;
-    constexpr SizeType kNSamps     = 8192;
-    constexpr SizeType kPulseStart = 4000;
-    constexpr SizeType kPulseWidth = 4;
-
-    const auto fil_path = make_filterbank_path(kNChans, kNSamps, kPulseStart,
-                                               kPulseWidth, /*baseline=*/100,
-                                               /*amplitude=*/60);
-
-    frost::config::PipelineConfig cfg;
-    cfg.input.files = {fil_path};
-    // Isolate the boxcar/giant-finder/clustering wiring being tested here
-    // from RFI cleaning, which is already covered by rfi_test.cpp.
-    cfg.rfi.broad.enabled  = false;
-    cfg.rfi.narrow.enabled = false;
-
-    cfg.dedisp.dm_min         = 0.0F;
-    cfg.dedisp.dm_max         = 50.0F;
-    cfg.dedisp.dm_pulse_width = 1000.0F;
-
-    cfg.search.boxcar_max      = 32;
-    cfg.search.detect_thresh   = 5.0F;
-    cfg.search.cand_sep_time   = 5;
-    cfg.search.cand_sep_filter = 2;
-    // An undispersed pulse lands on every low-DM trial. A generous
-    // cand_sep_dm merges those per-trial detections into one candidate.
-    cfg.search.cand_sep_dm       = 1'000'000;
-    cfg.search.cand_sep_dm_smear = 0.0F; // trial-count merge only
-    cfg.search.max_giant_rate    = 0.0F;
-
-    cfg.nsamps_gulp       = kNSamps;
-    cfg.baseline_length   = 1.0F;
-    const auto out_dir    = frost::test::unique_temp_dir("pipeline_out");
-    cfg.output.output_dir = out_dir.string();
-
-    const std::string cand_path = (out_dir / "candidates.cand").string();
-
-    {
-        auto source = frost::pipeline::open_input(cfg.input);
-
-        auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
-            frost::pipeline::make_dedisp_plan_config(cfg, source));
-        REQUIRE(kNSamps > dedisperser.get_dt_max() + cfg.search.boxcar_max);
-
-        frost::pipeline::Pipeline pipeline(cfg, source);
-
-        SizeType gulps = 0;
-        while (pipeline.execute() != 0) {
-            ++gulps;
-        }
-        CHECK(gulps == 1); // one full gulp; the run stops at EOF after it
-    }
-
-    std::ifstream cand_file(cand_path);
-    REQUIRE(cand_file.is_open());
-
-    std::string line;
-    std::vector<std::string> lines;
-    while (std::getline(cand_file, line)) {
-        if (!line.empty()) {
-            lines.push_back(line);
-        }
-    }
-    REQUIRE_FALSE(lines.empty());
-
-    float best_snr           = -1.0F;
-    SizeType best_samp_idx   = 0;
-    SizeType best_filter_idx = 0;
-    for (const auto& row : lines) {
-        std::istringstream iss(row);
-        float snr           = 0.0F;
-        SizeType samp_idx   = 0;
-        float time          = 0.0F;
-        SizeType filter_idx = 0;
-        iss >> snr >> samp_idx >> time >> filter_idx;
-        if (snr > best_snr) {
-            best_snr        = snr;
-            best_samp_idx   = samp_idx;
-            best_filter_idx = filter_idx;
-        }
-    }
-
-    CHECK(best_snr > cfg.search.detect_thresh);
-    // filter_idx = log2(filter_width); the injected pulse is 4 samples
-    // wide, so the peak should land on filter_idx == 2 (width 4).
-    CHECK(best_filter_idx == 2);
-    // The peak should land within the injected pulse's time span.
-    CHECK(best_samp_idx >= kPulseStart);
-    CHECK(best_samp_idx < kPulseStart + kPulseWidth + cfg.search.boxcar_max);
-
-    std::remove(fil_path.c_str());
-    std::remove(cand_path.c_str());
-}
 
 TEST_CASE("FDMT pipeline merges peaks that close in different gulps",
           "[pipeline]") {
@@ -204,26 +69,9 @@ TEST_CASE("FDMT pipeline merges peaks that close in different gulps",
     constexpr SizeType kPulseA = kGulp - (kBoxcar / 2);
     constexpr SizeType kPulseB = 400;
 
-    const auto fil_path = make_filterbank_path(
-        kNChans, kNSamps, kPulseA, /*pulse_width=*/4, /*baseline=*/100,
-        /*amplitude=*/60, "pipeline_boundary.fil");
-    // Second pulse, written by re-opening would be messy. Inject both by
-    // rebuilding: the helper writes one pulse. Overlay pulse B below.
-    {
-        std::fstream os(fil_path,
-                        std::ios::binary | std::ios::in | std::ios::out);
-        REQUIRE(os);
-        os.seekg(0, std::ios::end);
-        const auto file_end   = os.tellg();
-        const auto data_bytes = static_cast<std::streamoff>(kNSamps * kNChans);
-        const auto data_start = file_end - data_bytes;
-        std::vector<uint8_t> row(kNChans, static_cast<uint8_t>(100 + 60));
-        os.seekp(data_start + static_cast<std::streamoff>(kPulseB * kNChans));
-        for (SizeType t = 0; t < 4; ++t) {
-            os.write(reinterpret_cast<const char*>(row.data()),
-                     static_cast<std::streamsize>(row.size()));
-        }
-    }
+    const auto out_dir  = frost::test::unique_temp_dir("pipeline_out");
+    const auto fil_path = write_pulses(out_dir / "boundary.fil", kNChans,
+                                       kNSamps, {kPulseA, kPulseB}, 4, 60.0F);
 
     frost::config::PipelineConfig cfg;
     cfg.input.files              = {fil_path};
@@ -238,13 +86,9 @@ TEST_CASE("FDMT pipeline merges peaks that close in different gulps",
     cfg.search.cand_sep_filter   = 2;
     cfg.search.cand_sep_dm       = 1'000'000;
     cfg.search.cand_sep_dm_smear = 0.0F; // trial-count merge only
-    cfg.search.max_giant_rate    = 0.0F;
     cfg.nsamps_gulp              = kGulp;
     cfg.baseline_length          = 0.05F;
-    const auto out_dir           = frost::test::unique_temp_dir("pipeline_out");
     cfg.output.output_dir        = out_dir.string();
-
-    const std::string cand_path = (out_dir / "candidates.cand").string();
 
     SizeType searched = 0;
     {
@@ -264,21 +108,10 @@ TEST_CASE("FDMT pipeline merges peaks that close in different gulps",
         CHECK(searched == kNSamps - dedisperser.get_dt_max());
     }
 
-    std::ifstream cand_file(cand_path);
-    REQUIRE(cand_file.is_open());
-    std::string line;
     std::vector<SizeType> times;
-    while (std::getline(cand_file, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        std::istringstream iss(line);
-        float snr         = 0.0F;
-        SizeType samp_idx = 0;
-        float time        = 0.0F;
-        iss >> snr >> samp_idx >> time;
-        if (snr > cfg.search.detect_thresh) {
-            times.push_back(samp_idx);
+    for (const auto& row : read_cand(out_dir / "candidates.cand")) {
+        if (row.snr > cfg.search.detect_thresh) {
+            times.push_back(row.samp_idx);
         }
     }
 
@@ -293,51 +126,9 @@ TEST_CASE("FDMT pipeline merges peaks that close in different gulps",
     };
     CHECK(near(kPulseA) == 1);
     CHECK(near(kPulseB) == 1);
-
-    std::remove(fil_path.c_str());
-    std::remove(cand_path.c_str());
 }
 
 namespace {
-
-struct ExtentRow {
-    float snr           = 0.0F;
-    float dm            = 0.0F;
-    SizeType samp       = 0;
-    SizeType chan_begin = 0;
-    SizeType chan_end   = 0;
-};
-
-std::vector<ExtentRow> read_extent_rows(const std::filesystem::path& path) {
-    std::vector<ExtentRow> rows;
-    std::ifstream in(path);
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        std::istringstream iss(line);
-        ExtentRow row;
-        float time       = 0.0F;
-        float dm         = 0.0F;
-        float f_low      = 0.0F;
-        float f_high     = 0.0F;
-        SizeType samp    = 0;
-        SizeType filter  = 0;
-        SizeType dm_idx  = 0;
-        SizeType members = 0;
-        SizeType begin   = 0;
-        SizeType end     = 0;
-        iss >> row.snr >> samp >> time >> filter >> dm_idx >> dm >> members >>
-            begin >> end >> f_low >> f_high >> row.chan_begin >> row.chan_end;
-        row.samp = samp;
-        row.dm   = dm;
-        if (iss) {
-            rows.push_back(row);
-        }
-    }
-    return rows;
-}
 
 std::filesystem::path run_to_dir(frost::config::PipelineConfig cfg,
                                  const std::string& fil,
@@ -347,12 +138,18 @@ std::filesystem::path run_to_dir(frost::config::PipelineConfig cfg,
     frost::config::InputConfig input = cfg.input;
     input.files                      = {fil};
     auto source                      = frost::pipeline::open_input(input);
-    auto dedisperser                 = frost::pipeline::make_dmt_fdmt_plan(
-        frost::pipeline::make_dedisp_plan_config(cfg, source));
     frost::pipeline::Pipeline pipeline(cfg, source);
     while (pipeline.execute() != 0) {
     }
     return dir / "candidates.cand";
+}
+
+SizeType span_of(const CandRow& row) {
+    return row.chan_end - row.chan_begin + 1;
+}
+
+CandRow strongest(const std::filesystem::path& path) {
+    return brightest_row(read_cand(path));
 }
 
 } // namespace
@@ -361,9 +158,9 @@ TEST_CASE("Pipeline writes every detection when clustering is off",
           "[pipeline]") {
     constexpr SizeType kNChans = 32;
     constexpr SizeType kNSamps = 4096;
-    const auto fil             = make_filterbank_path(
-        kNChans, kNSamps, /*pulse_start=*/2000, /*pulse_width=*/4,
-        /*baseline=*/100, /*amplitude=*/60, "pipeline_nocluster.fil");
+    const auto root            = frost::test::unique_temp_dir("nocluster");
+    const auto fil =
+        write_pulses(root / "in.fil", kNChans, kNSamps, {2000}, 4, 60.0F);
 
     frost::config::PipelineConfig cfg;
     cfg.input.files              = {fil};
@@ -376,31 +173,22 @@ TEST_CASE("Pipeline writes every detection when clustering is off",
     cfg.search.detect_thresh     = 5.0F;
     cfg.search.cand_sep_dm       = 1'000'000;
     cfg.search.cand_sep_dm_smear = 0.0F; // trial-count merge only
-    cfg.search.max_giant_rate    = 0.0F;
     cfg.nsamps_gulp              = kNSamps;
     cfg.baseline_length          = 0.5F;
 
-    const auto root    = frost::test::unique_temp_dir("nocluster");
-    cfg.search.cluster = true;
-    const auto clustered =
-        read_extent_rows(run_to_dir(cfg, fil, root / "clustered"));
-    cfg.search.cluster = false;
-    const auto raw     = read_extent_rows(run_to_dir(cfg, fil, root / "raw"));
+    cfg.search.cluster_mode = frost::search::ClusterMode::kChain;
+    const auto clustered = read_cand(run_to_dir(cfg, fil, root / "clustered"));
+    cfg.search.cluster_mode = frost::search::ClusterMode::kOff;
+    const auto raw          = read_cand(run_to_dir(cfg, fil, root / "raw"));
 
     REQUIRE_FALSE(clustered.empty());
     REQUIRE(raw.size() > clustered.size());
-    const auto span_of = [](const ExtentRow& row) {
-        return row.chan_end - row.chan_begin + 1;
-    };
     for (const auto& row : clustered) {
         CHECK(span_of(row) == kNChans);
     }
     for (const auto& row : raw) {
         CHECK(span_of(row) == kNChans);
     }
-
-    std::filesystem::remove_all(root);
-    std::filesystem::remove(fil);
 }
 
 TEST_CASE("trapezoid filters reach the fused search", "[pipeline]") {
@@ -409,9 +197,9 @@ TEST_CASE("trapezoid filters reach the fused search", "[pipeline]") {
     // lower on the same analytical noise scale.
     constexpr SizeType kNChans = 32;
     constexpr SizeType kNSamps = 4096;
-    const auto fil             = make_filterbank_path(
-        kNChans, kNSamps, /*pulse_start=*/2000, /*pulse_width=*/8,
-        /*baseline=*/100, /*amplitude=*/60, "pipeline_trapezoid.fil");
+    const auto root            = frost::test::unique_temp_dir("trapezoid");
+    const auto fil =
+        write_pulses(root / "in.fil", kNChans, kNSamps, {2000}, 8, 60.0F);
 
     frost::config::PipelineConfig cfg;
     cfg.input.files           = {fil};
@@ -423,37 +211,26 @@ TEST_CASE("trapezoid filters reach the fused search", "[pipeline]") {
     cfg.search.boxcar_max     = 16;
     cfg.search.wtsp           = 1.0F;
     cfg.search.detect_thresh  = 6.0F;
-    cfg.search.max_giant_rate = 0.0F;
     cfg.nsamps_gulp           = kNSamps;
     cfg.baseline_length       = 0.5F;
 
-    const auto root = frost::test::unique_temp_dir("trapezoid");
-    const auto best = [](const std::filesystem::path& path) {
-        const auto rows = read_extent_rows(path);
-        REQUIRE_FALSE(rows.empty());
-        return *std::ranges::max_element(
-            rows, {}, [](const ExtentRow& row) { return row.snr; });
-    };
-    const auto boxcar        = best(run_to_dir(cfg, fil, root / "boxcar"));
+    const auto boxcar        = strongest(run_to_dir(cfg, fil, root / "boxcar"));
     cfg.search.use_trapezoid = true;
-    const auto trapezoid     = best(run_to_dir(cfg, fil, root / "trapezoid"));
+    const auto trapezoid = strongest(run_to_dir(cfg, fil, root / "trapezoid"));
 
     INFO("boxcar " << boxcar.snr << " trapezoid " << trapezoid.snr);
     CHECK(trapezoid.snr < boxcar.snr);
     CHECK(trapezoid.snr > 0.85F * boxcar.snr);
     CHECK(trapezoid.dm == boxcar.dm);
-
-    std::filesystem::remove_all(root);
-    std::filesystem::remove(fil);
 }
 
 TEST_CASE("Pipeline sub-band search collapses nested hits when clustering",
           "[pipeline]") {
     constexpr SizeType kNChans = 16;
     constexpr SizeType kNSamps = 4096;
-    const auto fil             = make_filterbank_path(
-        kNChans, kNSamps, /*pulse_start=*/2000, /*pulse_width=*/4,
-        /*baseline=*/100, /*amplitude=*/80, "pipeline_subband.fil");
+    const auto root            = frost::test::unique_temp_dir("subband_search");
+    const auto fil =
+        write_pulses(root / "in.fil", kNChans, kNSamps, {2000}, 4, 80.0F);
 
     frost::config::PipelineConfig cfg;
     cfg.input.files              = {fil};
@@ -468,17 +245,11 @@ TEST_CASE("Pipeline sub-band search collapses nested hits when clustering",
     cfg.search.cand_sep_filter   = 3;
     cfg.search.cand_sep_dm       = 1'000'000;
     cfg.search.cand_sep_dm_smear = 0.0F; // trial-count merge only
-    cfg.search.max_giant_rate    = 0.0F;
     cfg.search.subband_levels    = 2;
     cfg.nsamps_gulp              = kNSamps;
     cfg.baseline_length          = 0.5F;
 
-    const auto root = frost::test::unique_temp_dir("subband_search");
-
-    const auto span_of = [](const ExtentRow& row) {
-        return row.chan_end - row.chan_begin + 1;
-    };
-    const auto has_span = [&](const std::vector<ExtentRow>& rows, bool narrow) {
+    const auto has_span = [&](const std::vector<CandRow>& rows, bool narrow) {
         for (const auto& row : rows) {
             const SizeType span = span_of(row);
             if (narrow) {
@@ -492,20 +263,16 @@ TEST_CASE("Pipeline sub-band search collapses nested hits when clustering",
         return false;
     };
 
-    cfg.search.cluster = true;
-    const auto clustered =
-        read_extent_rows(run_to_dir(cfg, fil, root / "clustered"));
+    cfg.search.cluster_mode = frost::search::ClusterMode::kChain;
+    const auto clustered = read_cand(run_to_dir(cfg, fil, root / "clustered"));
     REQUIRE_FALSE(clustered.empty());
     CHECK(has_span(clustered, /*narrow=*/false));
     CHECK_FALSE(has_span(clustered, /*narrow=*/true));
 
-    cfg.search.cluster = false;
-    const auto raw     = read_extent_rows(run_to_dir(cfg, fil, root / "raw"));
+    cfg.search.cluster_mode = frost::search::ClusterMode::kOff;
+    const auto raw          = read_cand(run_to_dir(cfg, fil, root / "raw"));
     CHECK(has_span(raw, /*narrow=*/false));
     CHECK(has_span(raw, /*narrow=*/true));
-
-    std::filesystem::remove_all(root);
-    std::filesystem::remove(fil);
 }
 
 TEST_CASE("Pipeline finds a pulse across the half-band boundary",
@@ -527,17 +294,15 @@ TEST_CASE("Pipeline finds a pulse across the half-band boundary",
     cfg.rfi.narrow.enabled    = false;
     cfg.dedisp.dm_max         = 100.0F;
     cfg.search.boxcar_max     = 16;
-    cfg.search.max_giant_rate = 0.0F;
-    cfg.search.cluster        = false;
+    cfg.search.cluster_mode   = frost::search::ClusterMode::kOff;
     cfg.search.subband_levels = 1;
     cfg.nsamps_gulp           = spec.nsamps;
-    const auto rows = read_extent_rows(run_to_dir(cfg, fil, root / "out"));
+    const auto rows           = read_cand(run_to_dir(cfg, fil, root / "out"));
     // Only the staggered half spans original channels [4, 11]. Tree halves
     // split this pulse at channel 8; no output format change is required.
-    CHECK(std::any_of(rows.begin(), rows.end(), [](const ExtentRow& row) {
+    CHECK(std::any_of(rows.begin(), rows.end(), [](const CandRow& row) {
         return row.chan_begin == 4 && row.chan_end == 11;
     }));
-    std::filesystem::remove_all(root);
 }
 
 TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
@@ -561,8 +326,9 @@ TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
     pulse.amplitude = 80.0F;
     pulse.dm        = kDm;
 
-    const auto fil = frost::testing::write_fake_filterbank(
-        "pipeline_subband_dm.fil", spec, {pulse});
+    const auto root = frost::test::unique_temp_dir("subband_dm_curve");
+    const auto fil  = frost::testing::write_fake_filterbank(
+        (root / "in.fil").string(), spec, {pulse});
 
     frost::config::PipelineConfig cfg;
     cfg.input.files              = {fil};
@@ -577,7 +343,6 @@ TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
     cfg.search.cand_sep_filter   = 3;
     cfg.search.cand_sep_dm       = 1'000'000;
     cfg.search.cand_sep_dm_smear = 0.0F; // trial-count merge only
-    cfg.search.max_giant_rate    = 0.0F;
     cfg.search.subband_levels    = 2;
     cfg.nsamps_gulp              = kNSamps;
     cfg.baseline_length          = 0.5F;
@@ -591,22 +356,16 @@ TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
         REQUIRE(kNSamps > dedisperser.get_dt_max() + cfg.search.boxcar_max);
     }
 
-    const auto root = frost::test::unique_temp_dir("subband_dm_curve");
-
     // Wide enough to cover the top-channel arrival and the full-band
     // bottom-edge arrival. A missing dispersion shift leaves the
     // earlier sub-band row inside this window.
-    const auto in_window = [](const ExtentRow& row) {
-        return row.samp >= 1800 && row.samp <= 2600 &&
+    const auto in_window = [](const CandRow& row) {
+        return row.samp_idx >= 1800 && row.samp_idx <= 2600 &&
                std::abs(row.dm - kDm) < 30.0F;
     };
-    const auto span_of = [](const ExtentRow& row) {
-        return row.chan_end - row.chan_begin + 1;
-    };
 
-    cfg.search.cluster = true;
-    const auto clustered =
-        read_extent_rows(run_to_dir(cfg, fil, root / "clustered"));
+    cfg.search.cluster_mode = frost::search::ClusterMode::kChain;
+    const auto clustered = read_cand(run_to_dir(cfg, fil, root / "clustered"));
     SizeType full_in_window   = 0;
     SizeType narrow_in_window = 0;
     for (const auto& row : clustered) {
@@ -622,10 +381,10 @@ TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
     CHECK(full_in_window == 1);
     CHECK(narrow_in_window == 0);
 
-    cfg.search.cluster = false;
-    const auto raw     = read_extent_rows(run_to_dir(cfg, fil, root / "raw"));
-    bool raw_full      = false;
-    bool raw_narrow    = false;
+    cfg.search.cluster_mode = frost::search::ClusterMode::kOff;
+    const auto raw          = read_cand(run_to_dir(cfg, fil, root / "raw"));
+    bool raw_full           = false;
+    bool raw_narrow         = false;
     for (const auto& row : raw) {
         if (!in_window(row)) {
             continue;
@@ -638,9 +397,6 @@ TEST_CASE("Pipeline merges a dispersed sub-band pulse onto the full band",
     }
     CHECK(raw_full);
     CHECK(raw_narrow);
-
-    std::filesystem::remove_all(root);
-    std::filesystem::remove(fil);
 }
 
 TEST_CASE(
@@ -665,8 +421,9 @@ TEST_CASE(
     pulse.amplitude = 80.0F;
     pulse.dm        = kDm;
 
-    const auto fil = frost::testing::write_fake_filterbank(
-        "pipeline_uneven_subband.fil", spec, {pulse});
+    const auto root = frost::test::unique_temp_dir("uneven_subband");
+    const auto fil  = frost::testing::write_fake_filterbank(
+        (root / "in.fil").string(), spec, {pulse});
 
     frost::config::PipelineConfig cfg;
     cfg.input.files              = {fil};
@@ -681,22 +438,16 @@ TEST_CASE(
     cfg.search.cand_sep_filter   = 3;
     cfg.search.cand_sep_dm       = 1'000'000;
     cfg.search.cand_sep_dm_smear = 0.0F; // trial-count merge only
-    cfg.search.max_giant_rate    = 0.0F;
     cfg.nsamps_gulp              = kNSamps;
     cfg.baseline_length          = 0.5F;
 
-    const auto root = frost::test::unique_temp_dir("uneven_subband");
-
-    const auto near_pulse = [](const ExtentRow& row) {
-        return row.samp >= 1800 && row.samp <= 2600;
+    const auto near_pulse = [](const CandRow& row) {
+        return row.samp_idx >= 1800 && row.samp_idx <= 2600;
     };
-    const auto dm_near = [](const ExtentRow& row) {
+    const auto dm_near = [](const CandRow& row) {
         return std::abs(row.dm - kDm) < 30.0F;
     };
-    const auto span_of = [](const ExtentRow& row) {
-        return row.chan_end - row.chan_begin + 1;
-    };
-    const auto has_channels = [&](const std::vector<ExtentRow>& rows,
+    const auto has_channels = [&](const std::vector<CandRow>& rows,
                                   SizeType begin, SizeType end,
                                   bool dm_window) {
         for (const auto& row : rows) {
@@ -712,17 +463,15 @@ TEST_CASE(
     };
 
     cfg.search.subband_levels = 0;
-    cfg.search.cluster        = true;
-    const auto full_only =
-        read_extent_rows(run_to_dir(cfg, fil, root / "full"));
+    cfg.search.cluster_mode   = frost::search::ClusterMode::kChain;
+    const auto full_only      = read_cand(run_to_dir(cfg, fil, root / "full"));
     CHECK(has_channels(full_only, 0, kNChans - 1, /*dm_window=*/true));
 
     // The new top-down tree balances 24 channels into two halves of 12
     // and four quarters of 6, plus staggered bands across their boundaries.
     // Local DM grids are coarse, so match narrow rows in time only.
     cfg.search.subband_levels = 2;
-    const auto clustered =
-        read_extent_rows(run_to_dir(cfg, fil, root / "clustered"));
+    const auto clustered = read_cand(run_to_dir(cfg, fil, root / "clustered"));
     CHECK(has_channels(clustered, 0, kNChans - 1, /*dm_window=*/true));
     for (const auto& row : clustered) {
         if (!near_pulse(row)) {
@@ -732,8 +481,8 @@ TEST_CASE(
         CHECK(row.chan_end == kNChans - 1);
     }
 
-    cfg.search.cluster = false;
-    const auto raw     = read_extent_rows(run_to_dir(cfg, fil, root / "raw"));
+    cfg.search.cluster_mode = frost::search::ClusterMode::kOff;
+    const auto raw          = read_cand(run_to_dir(cfg, fil, root / "raw"));
     CHECK(has_channels(raw, 0, kNChans - 1, /*dm_window=*/true));
     for (const auto begin : {0U, 6U, 12U, 18U}) {
         CHECK(has_channels(raw, begin, begin + 5, /*dm_window=*/false));
@@ -751,45 +500,9 @@ TEST_CASE(
         const SizeType span = span_of(row);
         CHECK((span == 6 || span == 12 || span == kNChans));
     }
-
-    std::filesystem::remove_all(root);
-    std::filesystem::remove(fil);
 }
 
 namespace {
-
-// Default CLI verbosity is warnings. Capture that level so an info-only
-// "max delay" line cannot satisfy the test.
-class WarnCapture {
-public:
-    WarnCapture() {
-        previous_ = spdlog::default_logger();
-        auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(
-            stream_, /*force_flush=*/true);
-        logger_ = std::make_shared<spdlog::logger>("cold-prefix", sink);
-        logger_->set_level(spdlog::level::warn);
-        logger_->set_pattern("%v");
-        spdlog::set_default_logger(logger_);
-    }
-
-    ~WarnCapture() {
-        spdlog::set_default_logger(previous_);
-        logger_.reset();
-    }
-
-    WarnCapture(const WarnCapture&)            = delete;
-    WarnCapture& operator=(const WarnCapture&) = delete;
-
-    std::string text() {
-        logger_->flush();
-        return stream_.str();
-    }
-
-private:
-    std::ostringstream stream_;
-    std::shared_ptr<spdlog::logger> logger_;
-    std::shared_ptr<spdlog::logger> previous_;
-};
 
 struct ColdPrefixRun {
     SizeType delay      = 0;
@@ -815,12 +528,7 @@ ColdPrefixRun run_cold_prefix_band(SizeType nsamps) {
     spec.noise_sigma = 0.0F;
 
     const auto root = frost::test::unique_temp_dir("cold_prefix");
-    std::filesystem::create_directories(root);
-    struct RemoveTree {
-        std::filesystem::path path;
-        ~RemoveTree() { std::filesystem::remove_all(path); }
-    } cleanup{root};
-    const auto fil = frost::testing::write_fake_filterbank(
+    const auto fil  = frost::testing::write_fake_filterbank(
         (root / "cold.fil").string(), spec, {});
 
     frost::config::PipelineConfig cfg;
@@ -832,14 +540,13 @@ ColdPrefixRun run_cold_prefix_band(SizeType nsamps) {
     cfg.dedisp.dm_pulse_width = 10000.0F;
     cfg.search.boxcar_max     = 16;
     cfg.search.detect_thresh  = 6.0F;
-    cfg.search.max_giant_rate = 0.0F;
     cfg.nsamps_gulp           = kGulp;
     cfg.baseline_length       = 0.5F;
     cfg.output.output_dir     = root.string();
 
     ColdPrefixRun out;
     {
-        WarnCapture capture;
+        const LogCapture capture;
         auto source      = frost::pipeline::open_input(cfg.input);
         auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, source));
@@ -891,91 +598,6 @@ TEST_CASE("Pipeline does not warn when samples remain after the cold prefix",
     CHECK(run.log.find("left nothing to search") == std::string::npos);
 }
 
-TEST_CASE("fswap dedisperses on the swapped frequency axis", "[pipeline]") {
-    // File A is descending (1400 MHz first). File B holds the same samples
-    // with every spectrum reversed under an ascending header, so reading B
-    // with fswap hands over exactly A's channel order. The dispersion model
-    // must follow the channel order the reader delivers: both runs give the
-    // same candidates, and the pulse is found at its DM.
-    constexpr SizeType kNChans = 128;
-    constexpr SizeType kNSamps = 4096;
-    constexpr float kDm        = 100.0F;
-
-    frost::testing::FakeFilterbankSpec spec;
-    spec.nchans      = kNChans;
-    spec.nsamps      = kNSamps;
-    spec.tsamp       = 0.001;
-    spec.fch1        = 1400.0;
-    spec.foff        = -4.0;
-    spec.baseline    = 100;
-    spec.noise_sigma = 6.0F;
-
-    frost::testing::InjectedPulse pulse;
-    pulse.start     = 1500;
-    pulse.width     = 4;
-    pulse.amplitude = 20.0F;
-    pulse.dm        = kDm;
-
-    const auto root  = frost::test::unique_temp_dir("pipeline_fswap");
-    const auto fil_a = (root / "descending.fil").string();
-    const auto fil_b = (root / "ascending_reversed.fil").string();
-    frost::testing::write_fake_filterbank(fil_a, spec, {pulse});
-
-    auto spec_b   = spec;
-    spec_b.fch1   = spec.fch1 + (static_cast<double>(kNChans - 1) * spec.foff);
-    spec_b.foff   = -spec.foff;
-    spec_b.nsamps = 0; // header only; the reversed samples are appended
-    frost::testing::write_fake_filterbank(fil_b, spec_b, {});
-    {
-        std::ifstream in(fil_a, std::ios::binary);
-        const std::vector<char> bytes((std::istreambuf_iterator<char>(in)),
-                                      std::istreambuf_iterator<char>());
-        REQUIRE(bytes.size() > kNSamps * kNChans);
-        const auto data =
-            bytes.end() - static_cast<std::ptrdiff_t>(kNSamps * kNChans);
-        std::ofstream out(fil_b, std::ios::binary | std::ios::app);
-        for (SizeType t = 0; t < kNSamps; ++t) {
-            std::vector<char> row(
-                data + static_cast<std::ptrdiff_t>(t * kNChans),
-                data + static_cast<std::ptrdiff_t>((t + 1) * kNChans));
-            std::reverse(row.begin(), row.end());
-            out.write(row.data(), static_cast<std::streamsize>(row.size()));
-        }
-    }
-
-    frost::config::PipelineConfig cfg;
-    cfg.rfi.broad.enabled     = false;
-    cfg.rfi.narrow.enabled    = false;
-    cfg.dedisp.dm_min         = 0.0F;
-    cfg.dedisp.dm_max         = 200.0F;
-    cfg.dedisp.dm_pulse_width = 1000.0F;
-    cfg.search.boxcar_max     = 16;
-    cfg.search.detect_thresh  = 7.0F;
-    cfg.search.max_giant_rate = 0.0F;
-    cfg.nsamps_gulp           = kNSamps;
-    cfg.baseline_length       = 0.5F;
-
-    const auto read_all = [](const std::filesystem::path& path) {
-        std::ifstream in(path);
-        return std::string((std::istreambuf_iterator<char>(in)),
-                           std::istreambuf_iterator<char>());
-    };
-
-    const auto cand_a = run_to_dir(cfg, fil_a, root / "a");
-    cfg.input.fswap   = true;
-    const auto cand_b = run_to_dir(cfg, fil_b, root / "b");
-
-    const auto rows = read_extent_rows(cand_a);
-    REQUIRE_FALSE(rows.empty());
-    const auto best = std::ranges::max_element(
-        rows, {}, [](const ExtentRow& row) { return row.snr; });
-    CHECK(best->snr > 10.0F);
-    CHECK(std::abs(best->dm - kDm) < 10.0F);
-    CHECK(read_all(cand_b) == read_all(cand_a));
-
-    std::filesystem::remove_all(root);
-}
-
 namespace {
 constexpr SizeType kMaskChans = 128;
 
@@ -995,39 +617,22 @@ frost::testing::FakeFilterbankSpec mask_order_spec(SizeType nsamps) {
 // and `fil_b`: the same spectra reversed under an ascending header. Returns
 // A's samples.
 template <typename Edit>
-std::vector<char>
+std::vector<uint8_t>
 write_mask_order_pair(const frost::testing::FakeFilterbankSpec& spec,
                       const frost::testing::InjectedPulse& pulse,
                       const std::string& fil_a,
                       const std::string& fil_b,
                       Edit edit) {
-    const auto n = static_cast<std::ptrdiff_t>(spec.nsamps * kMaskChans);
-    frost::testing::write_fake_filterbank(fil_a, spec, {pulse});
-    std::vector<char> bytes;
-    {
-        std::ifstream in(fil_a, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in),
-                     std::istreambuf_iterator<char>());
-    }
-    REQUIRE(bytes.size() > static_cast<std::size_t>(n));
-    std::vector<char> data(bytes.end() - n, bytes.end());
+    auto data = frost::testing::fake_samples(spec, {pulse});
     edit(data);
-    std::copy(data.begin(), data.end(), bytes.end() - n);
-    std::ofstream(fil_a, std::ios::binary)
-        .write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    frost::testing::write_sigproc(fil_a, spec, data);
     auto spec_b = spec;
     spec_b.fch1 = spec.fch1 + (static_cast<double>(kMaskChans - 1) * spec.foff);
     spec_b.foff = -spec.foff;
-    spec_b.nsamps = 0; // header only; the reversed samples are appended
-    frost::testing::write_fake_filterbank(fil_b, spec_b, {});
-    std::ofstream out(fil_b, std::ios::binary | std::ios::app);
-    for (SizeType t = 0; t < spec.nsamps; ++t) {
-        const auto row =
-            data.begin() + static_cast<std::ptrdiff_t>(t * kMaskChans);
-        std::vector<char> reversed(row, row + kMaskChans);
-        std::reverse(reversed.begin(), reversed.end());
-        out.write(reversed.data(), static_cast<std::streamsize>(kMaskChans));
-    }
+    auto reversed = data;
+    for (auto row = reversed.begin(); row != reversed.end(); row += kMaskChans)
+        std::reverse(row, row + kMaskChans);
+    frost::testing::write_sigproc(fil_b, spec_b, reversed);
     return data;
 }
 
@@ -1040,29 +645,56 @@ frost::config::PipelineConfig mask_order_config(SizeType gulp) {
     cfg.dedisp.dm_pulse_width = 1000.0F;
     cfg.search.boxcar_max     = 16;
     cfg.search.detect_thresh  = 7.0F;
-    cfg.search.max_giant_rate = 0.0F;
     cfg.nsamps_gulp           = gulp;
     cfg.baseline_length       = 0.5F;
     return cfg;
 }
 
-ExtentRow strongest(const std::filesystem::path& path) {
-    const auto rows = read_extent_rows(path);
-    REQUIRE_FALSE(rows.empty());
-    return *std::ranges::max_element(
-        rows, {}, [](const ExtentRow& row) { return row.snr; });
-}
-
 // Frequency-order-independent candidate coordinates.
-std::vector<std::tuple<SizeType, float, float>>
+std::vector<std::tuple<SizeType, double, double>>
 search_rows(const std::filesystem::path& path) {
-    std::vector<std::tuple<SizeType, float, float>> out;
-    for (const auto& row : read_extent_rows(path))
-        out.emplace_back(row.samp, row.dm, row.snr);
+    std::vector<std::tuple<SizeType, double, double>> out;
+    for (const auto& row : read_cand(path))
+        out.emplace_back(row.samp_idx, row.dm, row.snr);
     std::ranges::sort(out);
     return out;
 }
 } // namespace
+
+TEST_CASE("ascending and descending channels give the same candidates",
+          "[pipeline]") {
+    // File A is descending (1400 MHz first). File B holds the same samples
+    // with every spectrum reversed under an ascending header. The dispersion
+    // model must follow the header's axis: both runs give the same
+    // candidates, and the pulse is found at its DM.
+    constexpr SizeType kNSamps = 4096;
+    frost::testing::InjectedPulse pulse;
+    pulse.start     = 1500;
+    pulse.width     = 4;
+    pulse.amplitude = 20.0F;
+    pulse.dm        = 100.0F;
+
+    const auto root  = frost::test::unique_temp_dir("pipeline_channel_order");
+    const auto fil_a = (root / "descending.fil").string();
+    const auto fil_b = (root / "ascending_reversed.fil").string();
+    write_mask_order_pair(mask_order_spec(kNSamps), pulse, fil_a, fil_b,
+                          [](std::vector<uint8_t>&) {});
+    const auto cfg = mask_order_config(kNSamps);
+
+    const auto read_all = [](const std::filesystem::path& path) {
+        std::ifstream in(path);
+        return std::string((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    };
+
+    const auto cand_a = run_to_dir(cfg, fil_a, root / "a");
+    const auto cand_b = run_to_dir(cfg, fil_b, root / "b");
+
+    const auto best = strongest(cand_a);
+    CHECK(best.snr > 10.0F);
+    CHECK(std::abs(best.dm - pulse.dm) < 10.0F);
+    CHECK(read_all(cand_b) == read_all(cand_a));
+}
 
 TEST_CASE("static channel zaps reach dmt in its frequency order",
           "[pipeline][rfi]") {
@@ -1083,7 +715,7 @@ TEST_CASE("static channel zaps reach dmt in its frequency order",
     const auto fil_a = (root / "descending.fil").string();
     const auto fil_b = (root / "ascending.fil").string();
     write_mask_order_pair(mask_order_spec(kNSamps), pulse, fil_a, fil_b,
-                          [](std::vector<char>&) {});
+                          [](std::vector<uint8_t>&) {});
 
     auto cfg          = mask_order_config(kNSamps);
     const auto full   = strongest(run_to_dir(cfg, fil_a, root / "full"));
@@ -1093,14 +725,12 @@ TEST_CASE("static channel zaps reach dmt in its frequency order",
 
     CHECK(a.snr == b.snr);
     CHECK(a.dm == b.dm);
-    CHECK(a.samp == b.samp);
+    CHECK(a.samp_idx == b.samp_idx);
     CHECK(std::abs(a.dm - pulse.dm) < 10.0F);
     const double ratio = a.snr / full.snr;
     INFO("full " << full.snr << " half " << a.snr);
     CHECK(ratio > 0.55);
     CHECK(ratio < 0.85);
-
-    std::filesystem::remove_all(root);
 }
 
 TEST_CASE("per-gulp RFI masks reach dmt in its frequency order",
@@ -1122,7 +752,7 @@ TEST_CASE("per-gulp RFI masks reach dmt in its frequency order",
     const auto root  = frost::test::unique_temp_dir("pipeline_gulp_masks");
     const auto fil_a = (root / "descending.fil").string();
     const auto fil_b = (root / "ascending.fil").string();
-    const auto kill  = [](std::vector<char>& data, SizeType gulp,
+    const auto kill  = [](std::vector<uint8_t>& data, SizeType gulp,
                           SizeType first) {
         for (SizeType t = gulp * kGulp; t < (gulp + 1) * kGulp; ++t) {
             for (SizeType c = first; c < first + kDead; ++c)
@@ -1130,7 +760,7 @@ TEST_CASE("per-gulp RFI masks reach dmt in its frequency order",
         }
     };
     auto data = write_mask_order_pair(mask_order_spec(kNSamps), pulse, fil_a,
-                                      fil_b, [&](std::vector<char>& d) {
+                                      fil_b, [&](std::vector<uint8_t>& d) {
                                           kill(d, 1, 10);
                                           kill(d, 2, 100);
                                       });
@@ -1162,8 +792,6 @@ TEST_CASE("per-gulp RFI masks reach dmt in its frequency order",
     const auto best = strongest(root / "a" / "candidates.cand");
     CHECK(best.snr > 10.0F);
     CHECK(std::abs(best.dm - pulse.dm) < 10.0F);
-
-    std::filesystem::remove_all(root);
 }
 
 TEST_CASE("fused search warns once on candidate truncation", "[pipeline]") {
@@ -1179,20 +807,19 @@ TEST_CASE("fused search warns once on candidate truncation", "[pipeline]") {
     cfg.dedisp.dm_max           = 100.0F;
     cfg.search.boxcar_max       = 8;
     cfg.search.detect_thresh    = 0.1F;
-    cfg.search.cluster          = false;
+    cfg.search.cluster_mode     = frost::search::ClusterMode::kOff;
     cfg.search.peak_mode        = dmt::PeakFindingMode::kAllAboveThreshold;
     cfg.search.max_candidates   = 2;
     cfg.search.max_cands_per_dm = 1;
-    cfg.search.overflow_policy  = dmt::OverflowPolicy::kDropNew;
     cfg.rfi.narrow.enabled = cfg.rfi.broad.enabled = false;
-    WarnCapture capture;
+    const LogCapture capture;
     const auto path     = run_to_dir(cfg, fil, dir / "out");
     const auto warnings = capture.text();
     const auto first    = warnings.find("candidate capacity exceeded");
     REQUIRE(first != std::string::npos);
     CHECK(warnings.find("candidate capacity exceeded", first + 1) ==
           std::string::npos);
-    const auto rows = read_extent_rows(path);
+    const auto rows = read_cand(path);
     REQUIRE_FALSE(rows.empty());
     CHECK(rows.size() <= 8);
 }
@@ -1213,11 +840,10 @@ TEST_CASE("the profile counts candidates per searched plane",
     cfg.dedisp.dm_max           = 40.0F;
     cfg.search.boxcar_max       = 8;
     cfg.search.detect_thresh    = 0.5F;
-    cfg.search.cluster          = false;
+    cfg.search.cluster_mode     = frost::search::ClusterMode::kOff;
     cfg.search.subband_levels   = 1;
     cfg.search.max_cands_per_dm = 1;
     cfg.search.max_candidates   = 4;
-    cfg.search.overflow_policy  = dmt::OverflowPolicy::kDropNew;
     cfg.rfi.narrow.enabled = cfg.rfi.broad.enabled = false;
     std::filesystem::create_directories(cfg.output.output_dir);
     auto source = frost::pipeline::open_input(cfg.input);
@@ -1247,7 +873,6 @@ TEST_CASE("the profile counts candidates per searched plane",
               profile.planes, [](const auto& p) { return p.staggered; }) == 1);
     const auto text = frost::pipeline::format_run_profile(profile);
     CHECK(text.find("drop/global") != std::string::npos);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("the CPU's 8-bit waterfall counts as input memory", "[pipeline]") {
@@ -1273,7 +898,6 @@ TEST_CASE("the CPU's 8-bit waterfall counts as input memory", "[pipeline]") {
         return pipeline.profile().input_reserved_bytes;
     };
     CHECK(reserved(8) >= reserved(32) + (spec.nchans * cfg.nsamps_gulp));
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("an 8-bit waterfall finds the float waterfall's pulses",
@@ -1307,21 +931,20 @@ TEST_CASE("an 8-bit waterfall finds the float waterfall's pulses",
         cfg.dedisp.device          = backend;
         cfg.search.waterfall_nbits = 32;
         const auto float_rows =
-            read_extent_rows(run_to_dir(cfg, fil, dir / (name + "_f32")));
+            read_cand(run_to_dir(cfg, fil, dir / (name + "_f32")));
         cfg.search.waterfall_nbits = 8;
         const auto code_rows =
-            read_extent_rows(run_to_dir(cfg, fil, dir / (name + "_u8")));
+            read_cand(run_to_dir(cfg, fil, dir / (name + "_u8")));
         REQUIRE(float_rows.size() >= 3);
         REQUIRE(code_rows.size() == float_rows.size());
         for (SizeType i = 0; i < float_rows.size(); ++i) {
-            INFO("row " << i << " sample " << float_rows[i].samp);
-            CHECK(code_rows[i].samp == float_rows[i].samp);
+            INFO("row " << i << " sample " << float_rows[i].samp_idx);
+            CHECK(code_rows[i].samp_idx == float_rows[i].samp_idx);
             CHECK(code_rows[i].dm == float_rows[i].dm);
             CHECK(code_rows[i].snr ==
                   Catch::Approx(float_rows[i].snr).epsilon(0.01));
         }
     }
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("pipeline flushes a peak at the exact final sample once",
@@ -1333,10 +956,10 @@ TEST_CASE("pipeline flushes a peak at the exact final sample once",
     const auto fil = frost::testing::write_fake_filterbank(
         (dir / "last.fil").string(), spec, {{511, 1, 60.0F, 0.0F}});
     frost::config::PipelineConfig cfg;
-    cfg.nsamps_gulp        = 512;
-    cfg.dedisp.dm_max      = 100.0F;
-    cfg.search.boxcar_max  = 8;
-    cfg.search.cluster     = false;
+    cfg.nsamps_gulp         = 512;
+    cfg.dedisp.dm_max       = 100.0F;
+    cfg.search.boxcar_max   = 8;
+    cfg.search.cluster_mode = frost::search::ClusterMode::kOff;
     cfg.rfi.narrow.enabled = cfg.rfi.broad.enabled = false;
     cfg.output.output_dir                          = (dir / "out").string();
     auto source_cfg                                = cfg.input;
@@ -1348,22 +971,18 @@ TEST_CASE("pipeline flushes a peak at the exact final sample once",
     const auto count = pipeline.profile().candidates;
     CHECK(pipeline.execute() == 0);
     CHECK(pipeline.profile().candidates == count);
-    const auto rows = read_extent_rows(dir / "out" / "candidates.cand");
+    const auto rows = read_cand(dir / "out" / "candidates.cand");
     REQUIRE_FALSE(rows.empty());
     CHECK(std::any_of(rows.begin(), rows.end(),
-                      [](const auto& row) { return row.samp == 511; }));
+                      [](const auto& row) { return row.samp_idx == 511; }));
     CHECK(std::all_of(rows.begin(), rows.end(),
-                      [](const auto& row) { return row.samp <= 511; }));
+                      [](const auto& row) { return row.samp_idx <= 511; }));
 }
 
 TEST_CASE("Pipeline rejects non-finite float input before normalized search",
           "[pipeline][numeric][robust]") {
     constexpr SizeType kChans = 16, kSamples = 2048, kGulp = 512;
     const auto root = frost::test::unique_temp_dir("pipeline_nonfinite");
-    struct RemoveTree {
-        std::filesystem::path path;
-        ~RemoveTree() { std::filesystem::remove_all(path); }
-    } cleanup{root};
     std::mt19937 rng(1523);
     std::normal_distribution<float> noise(0.0F, 1.0F);
     std::vector<std::uint32_t> samples(kChans * kSamples);
@@ -1376,23 +995,13 @@ TEST_CASE("Pipeline rejects non-finite float input before normalized search",
             samples[t * kChans + c] = std::bit_cast<std::uint32_t>(value);
         }
     }
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans                 = kChans;
+    spec.nbits                  = 32;
     const auto write_float_file = [&](const char* name) {
-        const auto path = root / name;
-        std::ofstream out(path, std::ios::binary);
-        write_string_field(out, "HEADER_START");
-        write_kv(out, "data_type", 1);
-        write_kv(out, "nchans", static_cast<int>(kChans));
-        write_kv(out, "nbits", 32);
-        write_kv(out, "nifs", 1);
-        write_kv(out, "fch1", 1400.0);
-        write_kv(out, "foff", -1.0);
-        write_kv(out, "tsamp", 0.001);
-        write_kv(out, "tstart", 58000.0);
-        write_string_field(out, "HEADER_END");
-        out.write(reinterpret_cast<const char*>(samples.data()),
-                  static_cast<std::streamsize>(samples.size() *
-                                               sizeof(std::uint32_t)));
-        return path.string();
+        return frost::testing::write_sigproc(
+            (root / name).string(), spec,
+            std::as_bytes(std::span<const std::uint32_t>(samples)));
     };
     const auto valid_file       = write_float_file("valid.fil");
     samples[kGulp * kChans + 2] = 0x7FC00000U;
@@ -1405,43 +1014,22 @@ TEST_CASE("Pipeline rejects non-finite float input before normalized search",
     cfg.search.detect_thresh = 7.0F;
     cfg.rfi.narrow.enabled = cfg.rfi.broad.enabled = false;
     const auto valid_path = run_to_dir(cfg, valid_file, root / "valid");
-    REQUIRE_FALSE(read_extent_rows(valid_path).empty());
+    REQUIRE_FALSE(read_cand(valid_path).empty());
     CHECK_THROWS_WITH(run_to_dir(cfg, damaged_file, root / "damaged"),
                       "RFI: non-finite float32 input at sample 0, channel 2");
 }
 
 namespace {
 
-// One .cand row keyed as dmt reports it: band extent, DM row, width trial
-// and peak sample.
-struct KeyedRow {
-    std::tuple<SizeType, SizeType, SizeType, SizeType, SizeType> key;
-    float snr = 0.0F;
-};
-
-std::vector<KeyedRow> read_keyed_rows(const std::filesystem::path& path) {
-    std::vector<KeyedRow> rows;
-    std::ifstream in(path);
-    std::string line;
-    while (std::getline(in, line)) {
-        std::istringstream iss(line);
-        KeyedRow row;
-        float time = 0.0F, dm = 0.0F, f_low = 0.0F, f_high = 0.0F;
-        SizeType samp = 0, filter = 0, dm_idx = 0, members = 0, begin = 0,
-                 end = 0, chan_begin = 0, chan_end = 0;
-        iss >> row.snr >> samp >> time >> filter >> dm_idx >> dm >> members >>
-            begin >> end >> f_low >> f_high >> chan_begin >> chan_end;
-        if (!iss)
-            continue;
-        row.key = {chan_begin, chan_end, dm_idx, filter, samp};
-        rows.push_back(row);
-    }
-    std::ranges::sort(rows, {}, &KeyedRow::key);
-    return rows;
+// A row's key as dmt reports it: band extent, DM row, width trial and peak
+// sample.
+auto key(const CandRow& row) {
+    return std::tuple(row.chan_begin, row.chan_end, row.dm_idx, row.filter_idx,
+                      row.samp_idx);
 }
 
 struct BudgetRun {
-    std::vector<KeyedRow> rows;
+    std::vector<CandRow> rows; // sorted by key()
     frost::pipeline::RunProfile profile;
 };
 
@@ -1454,7 +1042,9 @@ BudgetRun run_with_profile(const frost::config::PipelineConfig& cfg,
     frost::pipeline::Pipeline pipeline(run, source);
     while (pipeline.execute() != 0) {
     }
-    return {read_keyed_rows(dir / "candidates.cand"), pipeline.profile()};
+    auto rows = read_cand(dir / "candidates.cand");
+    std::ranges::sort(rows, {}, key);
+    return {std::move(rows), pipeline.profile()};
 }
 
 } // namespace
@@ -1467,11 +1057,6 @@ BudgetRun run_with_profile(const frost::config::PipelineConfig& cfg,
 TEST_CASE("a small memory budget reports the default path's candidates",
           "[pipeline][memory]") {
     const auto root = frost::test::unique_temp_dir("skewed_budget");
-    std::filesystem::create_directories(root);
-    struct RemoveTree {
-        std::filesystem::path path;
-        ~RemoveTree() { std::filesystem::remove_all(path); }
-    } cleanup{root};
 
     // A wide band at 1 ms: DM 500 is a delay of about 3100 samples, so the
     // tree history dominates the engine's memory.
@@ -1514,7 +1099,6 @@ TEST_CASE("a small memory budget reports the default path's candidates",
     cfg.search.boxcar_max     = 16;
     cfg.search.detect_thresh  = 7.0F;
     cfg.search.subband_levels = 2;
-    cfg.search.max_giant_rate = 0.0F;
     cfg.search.max_candidates = 4096; // raised to every plane's rows below
     cfg.nsamps_gulp           = 4096;
     {
@@ -1531,7 +1115,7 @@ TEST_CASE("a small memory budget reports the default path's candidates",
         search.max_boxcar       = at.search.boxcar_max;
         search.max_candidates   = at.search.max_candidates;
         search.max_cands_per_dm = at.search.max_cands_per_dm;
-        search.overflow_policy  = at.search.overflow_policy;
+        search.overflow_policy  = dmt::OverflowPolicy::kKeepBrightestByWidth;
         search.per_call_masks   = true;
         return dmt::algorithms::FDMTBoxcar(
             frost::pipeline::make_dmt_fdmt_plan(
@@ -1567,9 +1151,10 @@ TEST_CASE("a small memory budget reports the default path's candidates",
 
     for (const bool cluster : {false, true}) {
         INFO("cluster=" << cluster);
-        cfg.search.cluster   = cluster;
-        cfg.memory_limit_mib = 0;
-        const auto tree      = run_with_profile(
+        cfg.search.cluster_mode = cluster ? frost::search::ClusterMode::kChain
+                                          : frost::search::ClusterMode::kOff;
+        cfg.memory_limit_mib    = 0;
+        const auto tree         = run_with_profile(
             cfg, root / (cluster ? "tree_clustered" : "tree_raw"));
         cfg.memory_limit_mib = small_mib;
         const auto skewed    = run_with_profile(
@@ -1589,10 +1174,10 @@ TEST_CASE("a small memory budget reports the default path's candidates",
 
         REQUIRE(skewed.rows.size() == tree.rows.size());
         for (SizeType i = 0; i < tree.rows.size(); ++i) {
-            const auto& [b, e, dm, w, t] = tree.rows[i].key;
+            const auto& [b, e, dm, w, t] = key(tree.rows[i]);
             INFO("row " << i << ": channels " << b << "-" << e << " dm_idx "
                         << dm << " filter " << w << " sample " << t);
-            CHECK(skewed.rows[i].key == tree.rows[i].key);
+            CHECK(key(skewed.rows[i]) == key(tree.rows[i]));
             // The paths sum the same samples in a different order.
             CHECK(std::abs(skewed.rows[i].snr - tree.rows[i].snr) <=
                   1e-4F * tree.rows[i].snr);
@@ -1603,15 +1188,7 @@ TEST_CASE("a small memory budget reports the default path's candidates",
 TEST_CASE("Pipeline honours dedisp.nthreads over OMP_NUM_THREADS on CPU",
           "[pipeline][threads]") {
     const auto root = frost::test::unique_temp_dir("pipeline_nthreads");
-    std::filesystem::create_directories(root);
-    struct RemoveTree {
-        std::filesystem::path path;
-        ~RemoveTree() { std::filesystem::remove_all(path); }
-    } cleanup{root};
-    struct RestoreThreads {
-        int count = omp_get_max_threads();
-        ~RestoreThreads() { omp_set_num_threads(count); }
-    } restore;
+    const frost::test::RestoreThreads restore;
 
     frost::testing::FakeFilterbankSpec spec;
     spec.nchans      = 32;
@@ -1649,7 +1226,7 @@ TEST_CASE("Pipeline honours dedisp.nthreads over OMP_NUM_THREADS on CPU",
     REQUIRE_FALSE(one.rows.empty());
     REQUIRE(two.rows.size() == one.rows.size());
     for (SizeType i = 0; i < one.rows.size(); ++i) {
-        CHECK(two.rows[i].key == one.rows[i].key);
+        CHECK(key(two.rows[i]) == key(one.rows[i]));
         CHECK(two.rows[i].snr == one.rows[i].snr);
     }
 }
@@ -1680,25 +1257,13 @@ TEST_CASE("Pipeline warns when rfi.broad.boxcar_max spans >25% of the "
         cfg.output.output_dir =
             (root / ("out_" + std::to_string(broad_max))).string();
         std::filesystem::create_directories(cfg.output.output_dir);
-        std::ostringstream captured;
-        auto previous = spdlog::default_logger();
-        auto logger   = std::make_shared<spdlog::logger>(
-            "broad_warn",
-            std::make_shared<spdlog::sinks::ostream_sink_mt>(captured));
-        logger->set_level(spdlog::level::warn);
-        spdlog::set_default_logger(logger);
-        struct Restore {
-            std::shared_ptr<spdlog::logger> prev;
-            ~Restore() { spdlog::set_default_logger(prev); }
-        } restore{std::move(previous)};
+        const LogCapture capture;
         auto source = frost::pipeline::open_input(cfg.input);
         frost::pipeline::Pipeline pipeline(cfg, source);
-        logger->flush();
-        return captured.str();
+        return capture.text();
     };
 
     CHECK_THAT(capture_for(64),
                Catch::Matchers::ContainsSubstring("rfi.broad.boxcar_max"));
     CHECK(capture_for(1).find("rfi.broad.boxcar_max") == std::string::npos);
-    std::filesystem::remove_all(root);
 }

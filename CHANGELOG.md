@@ -14,13 +14,45 @@ the library API.
   longer read as a number, nor a number as a boolean, nor a float as an
   integer. A whole number is still a valid float.
 - `frost baseband` refuses `output.beam` and the RFI settings it never used
-  (`rfi.fill`, `rfi.zero_dm`, `rfi.zero_dm_degree`, `rfi.equalize`,
+  (`rfi.fill`, `rfi.zero_dm`, `rfi.zero_dm_degree`,
   `rfi.kadane_channel`).
 - `--benchmark` takes only the device, threads, async I/O and verbosity from
   the command line and configuration file; no other option alters it.
+- `--cluster-mode off|chain|seeded` (`search.cluster_mode`) replaces
+  `--cluster`, `--cluster-mode` and `--subband-dedup`. `seeded` also selects
+  the seeded sub-band merging; `off` replaces `--no-cluster`.
+- `-v` prints the stage profile at the end of the run, as `--profile` did.
+- `frost --help` groups the options by topic, one line each, with their
+  defaults.
+- An option given more than once takes its last value instead of failing.
+- `--rfi-narrow` and `--rfi-broad` replace `--clean-narrow` and
+  `--clean-broad`, `--rfi-thresh` replaces `--rfi-tol`, and
+  `--no-per-gulp-files` replaces `--single-file`.
+- Configuration files: `device`, `device_id`, `nthreads` (from `[dedisp]`) and
+  `memory_limit_mib` are in a new `[device]` table, and `baseline_length` is in
+  `[rfi]`.
+- `--benchmark` searches the DM trials of `--dm-max-snr-loss 0.1` and keeps
+  the brightest 16 detections per DM trial, as a search does, so its timings
+  do not compare with those of 0.2.0 and its candidates are repeatable.
+- Repeating `-k`/`--dada-key` searches several beams, as `--beam-dada-keys`
+  did.
+- These settings keep their configuration key but have no option any more:
+  `--cand-sep-time`, `--cand-sep-filter`, `--cand-sep-dm`,
+  `--cand-sep-dm-smear`, `--max-candidates`, `--max-pending-candidates`,
+  `--rfi-fill`, `--rfi-seed`, `--rfi-dropout`, `--rfi-mask-grow`,
+  `--rfi-kadane-channel`, `--rfi-kadane-spectrum`, `--dm-pulse-width`,
+  `--subband-max-snr-loss`, `--trapezoid`, `--async-io` and `--beam`.
+
+- Library: `<frost/config/config.hpp>` is `<frost/common/config.hpp>`, and
+  `<frost/dedisp/dedisp.hpp>` is `<frost/pipeline/dedisp.hpp>`, in namespace
+  `frost::pipeline`. `run_benchmark()` is in `<frost/pipeline/pipeline.hpp>`.
+- Library: `RFICleaner::execute()` cleans float32 data in place; it no longer
+  takes packed integers. `execute_normalized()` still reads every depth.
 
 ### Fixed
 
+- `frost baseband` caps `--memory-mib` by the memory that is available, as
+  the other searches do.
 - `nsamps_gulp = 262144` in a configuration file is kept as given, not
   shortened like the default.
 - `--config` both before and after `baseband` is an error; both files used
@@ -36,9 +68,31 @@ the library API.
 
 ### Removed
 
+- `--fswap` (`input.fswap`): it reversed the channels together with their
+  frequencies, so it only renumbered channels. frost reads either order.
+- `--rfi-equalize` (`rfi.equalize`): the search calibrates every channel
+  afterwards, so it changed nothing that was searched.
+- `--max-giant-rate` (`search.max_giant_rate`): it dropped detections in
+  arrival order, whatever their S/N.
+- `--overflow-policy` (`search.overflow_policy`): the brightest detections
+  are always kept.
+- The 0.1 names `--dedisp-backend` (use `--device`) and `[input].sigproc_file`
+  (use `files`).
+- The switches of the single channel moments (`rfi.moments.mean`, `std`,
+  `skewness`, `kurtosis`, `autocorr`) and `rfi.iqrm.radius`: all five are
+  always used, and IQRM compares channels up to a tenth of the band apart.
 - Legacy `--dm-tol` (`dedisp.dm_tol`) and `--dm-nbits` (`dedisp.dm_nbits` /
   `DedispConfig::dm_dtype` / `dm_dtype_from_nbits()`): DM trial spacing now
   always uses `--dm-max-snr-loss` in `(0, 1)`, and FDMT always writes float32.
+
+- Library: the headers `search/merge.hpp`, `search/rate_limiter.hpp`,
+  `prepare/spectra.hpp` and `utils/stats.hpp`; `estimate_host_memory()`,
+  `check_host_memory()` (use `check_memory()`) and `max_gulp_within()`;
+  `RFICleaner::config()` and its copying `execute(in, out)`;
+  `data_frequency_axis()`; `RunProfile::dedisp_steps`;
+  `SearchConfig::overflow_policy`; the unused types, `from_nbits()`, `to_nbits()`
+  and `to_sample_type()` of `common/policies.hpp`; and helpers that only frost
+  itself used.
 
 ## [0.2.0] - 2026-12-10
 

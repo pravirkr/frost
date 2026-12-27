@@ -82,9 +82,6 @@ inline std::vector<Scenario> scenarios() {
     out.push_back({"zero_dm", cfg});
     cfg.zero_dm = ZeroDMMode::kZdot;
     out.push_back({"zdot", cfg});
-    cfg          = quiet;
-    cfg.equalize = true;
-    out.push_back({"equalize", cfg});
     out.push_back({"default_rfi", RfiConfig{}});
     cfg                 = RfiConfig{};
     cfg.moments.enabled = true;
@@ -117,13 +114,11 @@ inline std::span<uint8_t> bytes(std::vector<float>& block) {
             block.size() * sizeof(float)};
 }
 
-// Seeds per study. Ordinary test runs use a few, which keeps every assertion
+// Seeds per study. Ordinary test runs use one, which keeps every assertion
 // on the full pipeline; a study reproduces at scale with ``variable`` set,
 // e.g. FROST_CALIBRATION_RECOVERY_SEEDS=16.
-inline uint32_t study_seeds(const char* variable,
-                            uint32_t fallback,
-                            uint32_t minimum,
-                            uint32_t maximum) {
+inline uint32_t
+study_seeds(const char* variable, uint32_t fallback, uint32_t maximum) {
     const char* value = std::getenv(variable);
     if (value == nullptr) {
         return fallback;
@@ -133,10 +128,10 @@ inline uint32_t study_seeds(const char* variable,
     const auto parsed =
         std::from_chars(text.data(), text.data() + text.size(), count);
     if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
-        count < minimum || count > maximum) {
-        throw std::invalid_argument(
-            std::string(variable) + " must be an integer in [" +
-            std::to_string(minimum) + "," + std::to_string(maximum) + "]");
+        count == 0 || count > maximum) {
+        throw std::invalid_argument(std::string(variable) +
+                                    " must be an integer in [1," +
+                                    std::to_string(maximum) + "]");
     }
     return count;
 }
@@ -154,6 +149,13 @@ inline std::ofstream csv(const char* name) {
     REQUIRE(out.good());
     out << std::setprecision(10);
     return out;
+}
+
+inline void finish_csv(std::ofstream& out) {
+    if (out.is_open()) {
+        out.flush();
+        REQUIRE(out.good());
+    }
 }
 
 struct Moments {
@@ -177,14 +179,6 @@ struct Moments {
     }
 };
 
-struct NoiseTrial {
-    SizeType plane;
-    SizeType dm;
-    SizeType filter;
-    Moments values;
-    double predicted_variance_sum = 0;
-    bool active                   = false; // Some gulp left it channels.
-};
 struct Injection {
     const char* name;
     SizeType start;
@@ -284,15 +278,17 @@ public:
           m_total(total) {
         if (model == NoiseModel::kAr1) {
             std::normal_distribution<float> gaussian;
-            for (auto& value : m_previous)
+            for (auto& value : m_previous) {
                 value = gaussian(m_rng);
+            }
         }
     }
 
     std::vector<float> next(SizeType begin, SizeType valid) {
         auto raw = noise_block(m_rng, valid);
-        if (m_model == NoiseModel::kWhite)
+        if (m_model == NoiseModel::kWhite) {
             return raw;
+        }
         for (SizeType t = 0; t < valid; ++t) {
             for (SizeType c = 0; c < kChannels; ++c) {
                 float z = (raw[t * kChannels + c] - offset(c)) / gain(c);
@@ -351,8 +347,9 @@ inline Observation make_observation(uint32_t seed,
     for (SizeType begin = 0; begin < out.nsamps; begin += kGulp) {
         const auto valid = std::min(kGulp, out.nsamps - begin);
         auto raw         = noise.next(begin, valid);
-        if (corrupt)
+        if (corrupt) {
             add_rfi(raw, model, begin, valid, out.nsamps);
+        }
         for (const auto& pulse : kPulses) {
             for (SizeType c = pulse.first_channel; c < pulse.end_channel; ++c) {
                 const auto start =
@@ -431,7 +428,7 @@ inline RecoveryRun run_recovery(
     std::vector<Recovery> recovered(std::size(kPulses));
     SizeType raw_count = 0, final_count = 0, masked = 0, broad = 0;
     auto consume = [&](dmt::CandidateResultView found, SizeType end,
-                       SizeType duration, bool final) {
+                       bool final) {
         REQUIRE_FALSE(found.overflowed());
         raw_count += found.candidates.size();
         for (const auto& peak : found.candidates) {
@@ -447,15 +444,16 @@ inline RecoveryRun run_recovery(
             }
         }
         const auto result = postprocess.execute(
-            found, end, duration, final, engine.get_candidate_frontier());
+            found, end, final, engine.get_candidate_frontier());
         if (final) {
             REQUIRE(result.pending_candidates == 0);
         }
         final_count += result.candidates.size();
         for (const auto& peak : result.candidates) {
             const auto best = peak.strongest_location();
-            if (record)
+            if (record) {
                 record(peak);
+            }
             for (SizeType i = 0; i < recovered.size(); ++i) {
                 if (matches(kPulses[i], best.samp_idx, best.dm, best.f_low,
                             best.f_high, best.filter_width)) {
@@ -477,7 +475,7 @@ inline RecoveryRun run_recovery(
     SizeType narrow = 0, fallbacks = 0, reused = 0;
     for (SizeType begin = 0; begin < observation.nsamps; begin += kGulp) {
         const auto valid = std::min(kGulp, observation.nsamps - begin);
-        std::fill(raw.begin(), raw.end(), 0.0F);
+        std::ranges::fill(raw, 0.0F);
         std::copy_n(observation.raw.begin() + begin * kChannels,
                     valid * kChannels, raw.begin());
         std::span<const float> normalized;
@@ -485,7 +483,7 @@ inline RecoveryRun run_recovery(
         // its noise model (ascending frequencies, so no reversal).
         std::span<const uint8_t> kill_mask;
         if (scenario.known_gain) {
-            std::fill(known.begin(), known.end(), 0.0F);
+            std::ranges::fill(known, 0.0F);
             for (SizeType c = 0; c < kChannels; ++c) {
                 for (SizeType t = 0; t < valid; ++t) {
                     known[c * kGulp + t] =
@@ -504,16 +502,17 @@ inline RecoveryRun run_recovery(
         }
         if (codes_per_sigma > 0.0F) {
             codes.resize(normalized.size());
-            for (SizeType i = 0; i < normalized.size(); ++i)
+            for (SizeType i = 0; i < normalized.size(); ++i) {
                 codes[i] = waterfall_code(normalized[i], codes_per_sigma);
+            }
             consume(engine.execute(std::span<const uint8_t>(codes), kill_mask),
-                    begin + valid, valid, false);
+                    begin + valid, false);
         } else {
-            consume(engine.execute(normalized, kill_mask), begin + valid, valid,
+            consume(engine.execute(normalized, kill_mask), begin + valid,
                     false);
         }
     }
-    consume(engine.drain(), observation.nsamps, 0, true);
+    consume(engine.drain(), observation.nsamps, true);
     return {std::move(recovered),
             raw_count,
             final_count,

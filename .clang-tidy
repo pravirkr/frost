@@ -1,11 +1,40 @@
 # Run with the ci-tidy compile database. Keep suppressions check-specific
 # and explain them; tests/.clang-tidy relaxes Catch2-only diagnostics.
+#
+# False positives:
+#   bugprone-incorrect-roundings             counts, not values, get + 0.5
+#   bugprone-unchecked-optional-access       members a constructor engages
+#   clang-analyzer-deadcode.DeadStores       structured bindings, OpenMP
+#   openmp-exception-escape                  allocation inside a region
+#   cppcoreguidelines-slicing                psrio handles move from a base
+#   misc-include-cleaner                     umbrella headers of dependencies
+#   llvm-header-guard, portability-avoid-pragma-once   #pragma once is used
+# Buffers and packed samples are read by index and pointer:
+#   cppcoreguidelines-pro-bounds-*, -pro-type-reinterpret-cast,
+#   *-avoid-c-arrays, modernize-loop-convert
+# Physical constants, bit widths and formula notation:
+#   *-magic-numbers, readability-identifier-length,
+#   readability-math-missing-parentheses, google-runtime-int
+# Plain configuration and result structs:
+#   *-non-private-member-variables-in-classes,
+#   cppcoreguidelines-avoid-const-or-ref-data-members,
+#   cppcoreguidelines-prefer-member-initializer,
+#   bugprone-easily-swappable-parameters, readability-suspicious-call-argument
+# Style that the project does not follow:
+#   cppcoreguidelines-init-variables, cppcoreguidelines-macro-usage,
+#   llvm-prefer-static-over-anonymous-namespace,
+#   misc-use-anonymous-namespace, llvm-use-ranges, misc-no-recursion,
+#   modernize-use-designated-initializers, modernize-use-nodiscard,
+#   modernize-use-trailing-return-type, openmp-use-default-none,
+#   readability-avoid-nested-conditional-operator,
+#   readability-function-cognitive-complexity,
+#   readability-implicit-bool-conversion, readability-isolate-declaration,
+#   readability-trailing-comma
 ---
 Checks: >
   bugprone-*,
   -bugprone-easily-swappable-parameters,
   -bugprone-incorrect-roundings,
-  -bugprone-suspicious-stringview-data-usage,
   -bugprone-unchecked-optional-access,
   clang-analyzer-*,
   -clang-analyzer-deadcode.DeadStores,
@@ -90,5 +119,3 @@ CheckOptions:
   readability-identifier-naming.StaticConstantPrefix: "k"
   readability-identifier-naming.StructCase: "CamelCase"
   readability-identifier-naming.TemplateParameterCase: "CamelCase"
-  readability-function-cognitive-complexity.IgnoreMacros: "true"
-  readability-function-cognitive-complexity.Threshold: "50"

@@ -38,7 +38,7 @@ while IFS= read -r line; do fail "$line"; done < <(
         grep -vE '#[[:space:]]*include[[:space:]]*"(lib|support)/')
 while IFS= read -r line; do fail "$line"; done < <(
     sources include lib applications tests/cpp |
-        xargs grep -nE '#[[:space:]]*include[[:space:]]*"frost/|#[[:space:]]*include[[:space:]]*<frost/[^>]*(kernels|device_rfi|gpu_utils|gpu_compat)[^>]*>')
+        xargs grep -nE '#[[:space:]]*include[[:space:]]*"frost/|#[[:space:]]*include[[:space:]]*<frost/[^>]*(kernels|device_rfi|gpu_utils)[^>]*>')
 while IFS= read -r entry; do
     src=${entry%%:*}
     inc=$(printf '%s\n' "$entry" | sed -E 's/.*"([^"]+)".*/\1/')
@@ -50,7 +50,7 @@ done < <(sources lib tests/cpp | xargs grep -nE '#[[:space:]]*include[[:space:]]
 # 3. Private lib/ headers, CPU/GPU layout and toolkit boundaries.
 section "private lib/ and toolkit headers stay out of public and host code"
 while IFS= read -r line; do fail "$line"; done < <(
-    sources include applications tests/cpp/api |
+    sources include applications tests/cpp/api tests/cpp/support |
         xargs grep -nE '#[[:space:]]*include[[:space:]]*[<"](lib/|cuda/|hip/|thrust/|cub/|cuda_runtime|hip_runtime|cufft|hipfft)')
 while IFS= read -r line; do fail "$line"; done < <(
     sources lib | grep -vE '^lib/cuda/' |
@@ -91,7 +91,7 @@ for h in $(find include/frost -mindepth 2 -name '*.hpp' | sort); do
     d=$(basename "$(dirname "$h")")
     case $d in
         common) ok='frost|frost::config|detail' ;;
-        prepare) ok='frost::prepare::(rfi|spectra)' ;;
+        prepare) ok='frost::prepare::rfi' ;;
         *) ok="frost::$d" ;;
     esac
     while IFS= read -r ns; do fail "$h: namespace $ns"; done < <(

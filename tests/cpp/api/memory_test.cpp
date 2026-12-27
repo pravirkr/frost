@@ -2,7 +2,6 @@
 // refuses, or lowers a default gulp, before anything is allocated.
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -20,13 +19,12 @@
 #include "support/fake_filterbank.hpp"
 #include "support/fake_psrfits.hpp"
 #include "support/temp_dir.hpp"
+#include "support/test_helpers.hpp"
 
 using Catch::Matchers::ContainsSubstring;
 using frost::SizeType;
 using frost::config::PipelineConfig;
-using frost::pipeline::check_host_memory;
-using frost::pipeline::estimate_host_memory;
-using frost::pipeline::max_gulp_within;
+using frost::pipeline::check_memory;
 
 namespace {
 
@@ -35,56 +33,7 @@ constexpr SizeType kGiB = SizeType{1} << 30U;
 
 } // namespace
 
-TEST_CASE("estimate_host_memory counts normalized input and engine state",
-          "[memory]") {
-    PipelineConfig cfg;
-    cfg.search.boxcar_max = 128;
-    cfg.nsamps_gulp       = 8192;
-    const auto base       = estimate_host_memory(cfg, 6656, 338, 6656, 16);
-    CHECK(base.per_sample_bytes >= 10 * 6656);
-    // Streaming FDMTBoxcar allocates no full DM-time output plane: increasing
-    // ndm affects only fixed boxcar history, peaks and lookup tables.
-    const auto more_dm = estimate_host_memory(cfg, 6656, 676, 6656, 16);
-    CHECK(more_dm.per_sample_bytes == base.per_sample_bytes);
-    CHECK(more_dm.fixed_bytes > base.fixed_bytes);
-    const auto state =
-        estimate_host_memory(cfg, 6656, 338, 6656, 16, 128 * kMiB, 32 * kMiB);
-    CHECK(state.fixed_bytes >= base.fixed_bytes + 160 * kMiB);
-    const auto single = estimate_host_memory(cfg, 6656, 338, 6656, 1);
-    CHECK(single.per_sample_bytes == base.per_sample_bytes);
-    CHECK(single.fixed_bytes < base.fixed_bytes);
-    cfg.search.max_candidates *= 2;
-    CHECK(estimate_host_memory(cfg, 6656, 338, 6656, 16).fixed_bytes >
-          base.fixed_bytes);
-}
-
-TEST_CASE("max_gulp_within inverts the estimate", "[memory]") {
-    PipelineConfig cfg;
-    cfg.search.boxcar_max = 128;
-    cfg.nsamps_gulp       = 4096;
-    const auto est        = estimate_host_memory(cfg, 3328, 524, 3328, 16);
-    const auto gulp       = max_gulp_within(est, 8 * kGiB);
-    cfg.nsamps_gulp       = gulp;
-    const auto at_gulp    = estimate_host_memory(cfg, 3328, 524, 3328, 16);
-    CHECK(at_gulp.total_bytes <= 8 * kGiB + kGiB / 8); // slot term moves a bit
-    CHECK(gulp > 30000);
-    CHECK(max_gulp_within(est, est.fixed_bytes) == 0);
-}
-
-TEST_CASE("memory fallback budgets staggered sub-band planes", "[memory]") {
-    PipelineConfig cfg;
-    cfg.search.boxcar_max = 16;
-    for (const auto depth : {0U, 1U, 2U}) {
-        cfg.search.subband_levels = depth;
-        const SizeType planes     = depth == 0 ? 1 : depth == 1 ? 4 : 11;
-        const auto fallback       = estimate_host_memory(cfg, 16, 10, 16, 1);
-        const auto exact_bound =
-            estimate_host_memory(cfg, 16, 10, 16, 1, 0, 0, 10 * planes);
-        CHECK(fallback.total_bytes == exact_bound.total_bytes);
-    }
-}
-
-TEST_CASE("check_host_memory lowers a default gulp and refuses an explicit one",
+TEST_CASE("check_memory lowers a default gulp and refuses an explicit one",
           "[memory][robust]") {
     const auto dir = frost::test::unique_temp_dir("memory");
     frost::testing::FakeFilterbankSpec spec;
@@ -103,13 +52,13 @@ TEST_CASE("check_host_memory lowers a default gulp and refuses an explicit one",
 
     // Ample memory: unchanged.
     auto roomy = cfg;
-    auto ok    = check_host_memory(roomy, source, true, 1024 * kGiB);
+    auto ok    = check_memory(roomy, source, true, 1024 * kGiB);
     CHECK_FALSE(ok.lowered);
     CHECK(roomy.nsamps_gulp == cfg.nsamps_gulp);
 
     // 2 GiB available: the default gulp is lowered to fit.
     auto small = cfg;
-    auto lower = check_host_memory(small, source, true, 2 * kGiB);
+    auto lower = check_memory(small, source, true, 2 * kGiB);
     CHECK(lower.lowered);
     CHECK(small.nsamps_gulp < cfg.nsamps_gulp);
     CHECK(small.nsamps_gulp % 1024 == 0);
@@ -117,67 +66,17 @@ TEST_CASE("check_host_memory lowers a default gulp and refuses an explicit one",
 
     // The same shortfall with an explicit gulp is an error that names the fix.
     auto explicit_cfg = cfg;
-    CHECK_THROWS_WITH(check_host_memory(explicit_cfg, source, false, 2 * kGiB),
+    CHECK_THROWS_WITH(check_memory(explicit_cfg, source, false, 2 * kGiB),
                       ContainsSubstring("largest nsamps_gulp that fits"));
     CHECK(explicit_cfg.nsamps_gulp == cfg.nsamps_gulp);
 
     // Nothing fits at all.
     auto tiny = cfg;
-    CHECK_THROWS_WITH(check_host_memory(tiny, source, true, 64 * kMiB),
+    CHECK_THROWS_WITH(check_memory(tiny, source, true, 64 * kMiB),
                       ContainsSubstring("not even nsamps_gulp"));
 }
 
-namespace {
-
-void write_file(const std::filesystem::path& path, const std::string& text) {
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream(path) << text;
-}
-
-std::string bytes(SizeType value) { return std::to_string(value) + "\n"; }
-
-} // namespace
-
-TEST_CASE("available_host_memory follows this process's cgroup",
-          "[memory][robust]") {
-    const auto root = frost::test::unique_temp_dir("memory_cgroup");
-    const auto proc = root / "proc";
-    const auto cg   = root / "cgroup";
-    write_file(proc / "meminfo", "MemTotal: 209715200 kB\n"
-                                 "MemAvailable: 104857600 kB\n");
-    using frost::pipeline::available_host_memory;
-
-    SECTION("no cgroup limit: MemAvailable") {
-        write_file(proc / "self" / "cgroup", "0::/\n");
-        write_file(cg / "memory.max", "max\n");
-        CHECK(available_host_memory(proc, cg) == 100 * kGiB);
-    }
-    SECTION("v2: the tightest ancestor limit, page cache not counted") {
-        write_file(proc / "self" / "cgroup", "0::/user.slice/job\n");
-        write_file(cg / "memory.max", "max\n");
-        write_file(cg / "user.slice" / "memory.max", bytes(8 * kGiB));
-        write_file(cg / "user.slice" / "memory.current", bytes(3 * kGiB));
-        write_file(cg / "user.slice" / "memory.stat",
-                   "anon 1073741824\ninactive_file " + bytes(2 * kGiB));
-        write_file(cg / "user.slice" / "job" / "memory.max", "max\n");
-        CHECK(available_host_memory(proc, cg) == 7 * kGiB);
-    }
-    SECTION("v1: the memory controller's own path") {
-        write_file(proc / "self" / "cgroup",
-                   "5:cpu,cpuacct:/other\n4:memory:/slurm/job1\n");
-        write_file(cg / "memory" / "memory.limit_in_bytes",
-                   "9223372036854771712\n");
-        const auto job = cg / "memory" / "slurm" / "job1";
-        write_file(job / "memory.limit_in_bytes", bytes(4 * kGiB));
-        write_file(job / "memory.usage_in_bytes", bytes(kGiB));
-        write_file(job / "memory.stat",
-                   "cache 1\ntotal_inactive_file " + bytes(kGiB / 2));
-        CHECK(available_host_memory(proc, cg) == (3 * kGiB) + (kGiB / 2));
-    }
-    std::filesystem::remove_all(root);
-}
-
-TEST_CASE("check_host_memory never lowers the gulp below max_delay + "
+TEST_CASE("check_memory never lowers the gulp below max_delay + "
           "boxcar_max",
           "[memory][robust]") {
     const auto dir = frost::test::unique_temp_dir("memory_delay");
@@ -206,8 +105,7 @@ TEST_CASE("check_host_memory never lowers the gulp below max_delay + "
     for (SizeType mib = 256; mib <= 4096; mib += 32) {
         auto trial = cfg;
         try {
-            const auto check =
-                check_host_memory(trial, source, true, mib * kMiB);
+            const auto check = check_memory(trial, source, true, mib * kMiB);
             if (check.lowered) {
                 lowered = true;
                 CHECK(trial.nsamps_gulp > needed);
@@ -219,7 +117,6 @@ TEST_CASE("check_host_memory never lowers the gulp below max_delay + "
     }
     CHECK(lowered);
     CHECK(refused);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("backend memory budget controls only the selected memory pool",
@@ -250,13 +147,22 @@ TEST_CASE("backend memory budget controls only the selected memory pool",
     CHECK(gpu.estimate.postprocess_bytes == 0);
     CHECK(gpu.available_bytes == 256 * kMiB);
     CHECK(gpu.estimate.total_bytes < gpu.available_bytes);
-    std::filesystem::remove_all(dir);
 }
 TEST_CASE("synchronous input budgets one raw buffer", "[memory]") {
+    const auto dir = frost::test::unique_temp_dir("sync_budget");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 16;
+    spec.nsamps = 1024;
     PipelineConfig cfg;
-    const auto async = estimate_host_memory(cfg, 16, 10, 16, 1);
-    cfg.async_io     = false;
-    const auto sync  = estimate_host_memory(cfg, 16, 10, 16, 1);
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.nsamps_gulp       = 4096;
+    cfg.search.boxcar_max = 16;
+    cfg.dedisp.dm_max     = 40.0F;
+    auto source           = frost::pipeline::open_input(cfg.input);
+    const auto async      = check_memory(cfg, source, false, 8 * kGiB).estimate;
+    cfg.async_io          = false;
+    const auto sync       = check_memory(cfg, source, false, 8 * kGiB).estimate;
     CHECK(async.input_bytes == 2 * sync.input_bytes);
     CHECK(async.total_bytes > sync.total_bytes);
     CHECK(async.total_bytes == async.input_bytes + async.rfi_bytes +
@@ -268,10 +174,7 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
           "depth and DM grid",
           "[memory][dedisp]") {
     const auto dir = frost::test::unique_temp_dir("fdmt_budget");
-    struct RestoreThreads {
-        int count = omp_get_max_threads();
-        ~RestoreThreads() { omp_set_num_threads(count); }
-    } restore;
+    const frost::test::RestoreThreads restore;
     for (const auto nchans : {16U, 24U, 64U}) {
         frost::testing::FakeFilterbankSpec spec;
         spec.nchans = nchans;
@@ -312,10 +215,7 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
                     search.max_candidates   = cfg.search.max_candidates;
                     search.max_cands_per_dm = cfg.search.max_cands_per_dm;
                     search.overflow_policy =
-                        cfg.search.overflow_policy ==
-                                dmt::OverflowPolicy::kKeepBrightest
-                            ? dmt::OverflowPolicy::kKeepBrightestByWidth
-                            : cfg.search.overflow_policy;
+                        dmt::OverflowPolicy::kKeepBrightestByWidth;
                     search.per_call_masks = true;
                     if (nbits == 8) {
                         // Codes 128 + 8 z: unit noise is 8 codes, plus the
@@ -342,7 +242,6 @@ TEST_CASE("FDMT preflight equals reported allocations at every sub-band "
             }
         }
     }
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("engine budget is the pool less headroom and frost's own buffers",
@@ -390,7 +289,6 @@ TEST_CASE("engine budget is the pool less headroom and frost's own buffers",
     cfg.memory_limit_mib = 64;
     CHECK_THROWS_WITH(frost::pipeline::engine_memory_budget(cfg, source, pool),
                       ContainsSubstring("lower nsamps_gulp"));
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("a GPU run is also checked against host memory", "[memory]") {
@@ -451,35 +349,16 @@ TEST_CASE("a GPU run is also checked against host memory", "[memory]") {
     CHECK(floor_check.host_exceeded);
     CHECK(floor.nsamps_gulp % 1024 == 0);
     CHECK(floor.nsamps_gulp < small.nsamps_gulp);
-
-    std::filesystem::remove_all(dir);
 }
 
-TEST_CASE("sub-band searches size the global capacity to every plane",
+TEST_CASE("a sub-band search adds staggered planes at every depth",
           "[memory][subband]") {
-    using frost::pipeline::search_call_capacity;
     using frost::pipeline::subband_plane_count;
     CHECK(subband_plane_count(0) == 1);
     CHECK(subband_plane_count(1) == 4);
     CHECK(subband_plane_count(2) == 11);
     CHECK(subband_plane_count(3) == 26);
     CHECK(subband_plane_count(4) == 57);
-
-    frost::config::SearchConfig search; // keep_brightest, 16 per DM
-    REQUIRE(search.overflow_policy == dmt::OverflowPolicy::kKeepBrightest);
-    const SizeType rows = 60'000; // DM rows over every plane
-    // Full band: the configured capacity.
-    CHECK(search_call_capacity(search, rows) == search.max_candidates);
-    // Sub-bands: every plane may keep 16 per DM row.
-    search.subband_levels = 4;
-    CHECK(search_call_capacity(search, rows) == rows * 16);
-    // Never below an explicit, larger capacity.
-    search.max_candidates = 10'000'000;
-    CHECK(search_call_capacity(search, rows) == 10'000'000);
-    // drop_new has no per-DM bound to size from.
-    search.max_candidates  = 131'072;
-    search.overflow_policy = dmt::OverflowPolicy::kDropNew;
-    CHECK(search_call_capacity(search, rows) == 131'072);
 }
 
 TEST_CASE("a default gulp of a sub-band search respects floor and baseline",
@@ -540,7 +419,6 @@ TEST_CASE("a default gulp of a sub-band search respects floor and baseline",
                                               half_trigger, 1024 * kGiB)
                     .subband_floor);
     CHECK(full_band.nsamps_gulp == cfg.nsamps_gulp);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("minimum_memory is the smallest limit that plans",
@@ -586,7 +464,6 @@ TEST_CASE("minimum_memory is the smallest limit that plans",
     CHECK_THROWS_WITH(
         frost::pipeline::check_memory(below, source, true, 1024 * kGiB),
         ContainsSubstring(smallest));
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("GPU raw PSRFITS host estimate budgets pinned chunk ring not whole "
@@ -615,7 +492,6 @@ TEST_CASE("GPU raw PSRFITS host estimate budgets pinned chunk ring not whole "
     CHECK(check.host_estimate.input_bytes <= (132 * kMiB));
     CHECK(check.host_estimate.input_bytes <
           source.bytes_per_sample() * cfg.nsamps_gulp);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("a refused gulp is told a smaller one that fits",
@@ -638,7 +514,7 @@ TEST_CASE("a refused gulp is told a smaller one that fits",
         std::string what;
         try {
             auto trial = cfg;
-            (void)check_host_memory(trial, source, false, pool);
+            (void)check_memory(trial, source, false, pool);
         } catch (const std::runtime_error& e) {
             what = e.what();
         }
@@ -648,9 +524,8 @@ TEST_CASE("a refused gulp is told a smaller one that fits",
         auto advised        = cfg;
         advised.nsamps_gulp = std::stoul(what.substr(at + key.size()));
         CHECK(advised.nsamps_gulp < cfg.nsamps_gulp);
-        CHECK_NOTHROW(check_host_memory(advised, source, false, pool));
+        CHECK_NOTHROW(check_memory(advised, source, false, pool));
     }
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("check_memory changes the gulp only when the run fits",
@@ -672,19 +547,18 @@ TEST_CASE("check_memory changes the gulp only when the run fits",
     const auto minimum = frost::pipeline::minimum_memory(at_floor, source);
 
     auto refused = cfg;
-    CHECK_THROWS(check_host_memory(refused, source, true,
-                                   (minimum.memory_mib - 1) * kMiB));
+    CHECK_THROWS(
+        check_memory(refused, source, true, (minimum.memory_mib - 1) * kMiB));
     CHECK(refused.nsamps_gulp == cfg.nsamps_gulp);
 
     // Too small even for the four windows: one reason is reported, not two.
-    auto lowered     = cfg;
-    const auto check = check_host_memory(lowered, source, true,
-                                         (minimum.memory_mib + 1) * kMiB);
+    auto lowered = cfg;
+    const auto check =
+        check_memory(lowered, source, true, (minimum.memory_mib + 1) * kMiB);
     CHECK(check.lowered);
     CHECK_FALSE(check.subband_floor);
     CHECK(check.gulp_used == lowered.nsamps_gulp);
     CHECK(lowered.nsamps_gulp < 8192);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("host memory shortens a raw PSRFITS gulp no more than it must",
@@ -716,7 +590,6 @@ TEST_CASE("host memory shortens a raw PSRFITS gulp no more than it must",
     CHECK(low.lowered);
     CHECK_FALSE(low.host_exceeded);
     CHECK(tight.nsamps_gulp > cfg.nsamps_gulp / 2);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("a GPU run's host estimate counts the channel statistics",
@@ -743,5 +616,4 @@ TEST_CASE("a GPU run's host estimate counts the channel statistics",
     // Nine doubles and a scale per window and channel.
     CHECK(host_rfi(true) >=
           host_rfi(false) + (1024 * spec.nchans * 9 * sizeof(double)));
-    std::filesystem::remove_all(dir);
 }

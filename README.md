@@ -16,7 +16,7 @@
 
 **FROST** (FDMT-accelerated Optimal Search for Radio Transients) is a C++20
 fast-radio-burst and single-pulse search pipeline for channelised intensity
-data, with CPU, CUDA and HIP backends. It provides a library (`frost::frost`)
+data and raw baseband voltages, with CPU, CUDA and HIP backends. It provides a library (`frost::frost`)
 and one command-line application, `frost`.
 
 **[Documentation](https://frost.readthedocs.io)** ·
@@ -39,11 +39,13 @@ and one command-line application, `frost`.
 - **Sub-band search.** The full band plus sub-bands to any depth the channel
   count allows, including staggered overlapping bands (4, 11, 26, 57, 120
   planes for depths 1–5).
-- **Candidate post-processing.** Per-plane rate limiting, friends-of-friends
+- **Candidate post-processing.** Friends-of-friends
   clustering within each plane with bounded cross-gulp retention, and
   association of nested sub-band detections along the dispersion curve.
-- **Fits the machine.** A memory plan before the first gulp, stage
-  profiles, and a `run.toml` record of every run.
+- **Coherent baseband search.** `frost baseband` searches GUPPI RAW voltages
+  with coherent dedispersion and writes the same candidates.
+- **Fits the machine.** A memory plan before the first gulp, a stage profile
+  with `-v`, and a `run.toml` record of the run with `--provenance`.
 
 ## Quickstart
 

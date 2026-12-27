@@ -10,6 +10,8 @@
 #include <frost/common/numeric.hpp>
 #include <frost/pipeline/dedisp.hpp>
 
+#include "lib/internal/engine_config.hpp"
+
 namespace frost::pipeline {
 
 namespace {
@@ -41,7 +43,7 @@ BandEdges band_edges(const DedispPlanConfig& cfg) {
 }
 } // namespace
 
-std::vector<float> generate_dm_list(const DedispPlanConfig& cfg) {
+std::vector<float> engine::generate_dm_list(const DedispPlanConfig& cfg) {
     if (!is_finite(cfg.dm_min) || !is_finite(cfg.dm_max) ||
         !is_finite(cfg.dm_pulse_width) || !is_finite(cfg.dt) ||
         !(cfg.dt > 0.0F) || !is_finite(cfg.chan_dm) ||
@@ -103,7 +105,7 @@ dmt::plans::FDMTPlan make_dmt_fdmt_plan(const DedispPlanConfig& cfg) {
             /*nchans=*/cfg.nchans,
             /*nsamps=*/cfg.block_nsamps,
             /*tsamp=*/cfg.dt,
-            /*dm_grid=*/generate_dm_list(cfg),
+            /*dm_grid=*/engine::generate_dm_list(cfg),
             /*mode=*/"valid",
             /*subband_depth=*/cfg.subband_depth,
             /*chan_dm=*/cfg.chan_dm,

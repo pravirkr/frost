@@ -38,9 +38,10 @@ struct ClusterTolerances {
  * distant events. `kSeeded` takes giants by descending S/N; each unassigned
  * giant becomes a seed and claims every unassigned giant coincident with
  * *it*, so a cluster is bounded by one tolerance around its brightest
- * member and a strong pulse is never absorbed by a chain.
+ * member and a strong pulse is never absorbed by a chain. `kOff` leaves
+ * every giant on its own.
  */
-enum class ClusterMode : uint8_t { kChain, kSeeded };
+enum class ClusterMode : uint8_t { kOff, kChain, kSeeded };
 
 /**
  * Pairwise friends-of-friends clustering of candidates, implemented as a

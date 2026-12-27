@@ -21,9 +21,7 @@
 #include <frost/common/policies.hpp>
 #include <frost/search/candidate.hpp>
 #include <frost/search/clustering.hpp>
-#include <frost/search/merge.hpp>
 #include <frost/search/postprocess.hpp>
-#include <frost/search/rate_limiter.hpp>
 #include <frost/search/subband_dedup.hpp>
 
 namespace frost::search {
@@ -40,6 +38,34 @@ using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
+// One row per cluster of `labels` (one per candidate): its brightest member,
+// with `members` summed over the cluster.
+std::vector<Giant> merge_clusters(std::span<const Giant> candidates,
+                                  std::span<const SizeType> labels) {
+    // Output is ordered by label, so runs are reproducible.
+    std::map<SizeType, Giant> best;
+    for (SizeType i = 0; i < candidates.size(); ++i) {
+        const SizeType label = labels[i];
+        auto const it        = best.find(label);
+        if (it == best.end()) {
+            best.emplace(label, candidates[i]);
+            continue;
+        }
+        const auto members_sum = it->second.members + candidates[i].members;
+        if (candidates[i].snr > it->second.snr) {
+            it->second = candidates[i];
+        }
+        it->second.members = members_sum;
+    }
+
+    std::vector<Giant> merged;
+    merged.reserve(best.size());
+    for (const auto& [label, giant] : best) {
+        merged.push_back(giant);
+    }
+    return merged;
+}
+
 // The decimal a float trial DM stands for (411.1, not 411.100006...): the
 // shortest digits that read back as the same float, as a double. The
 // engine computes its trial DMs in double and stores them as float.
@@ -91,7 +117,7 @@ public:
         : m_cfg(cfg),
           m_layout(std::move(layout)),
           m_cluster(cfg.cluster_mode),
-          m_dedup(cfg.subband_dedup) {
+          m_dedup(cfg.cluster_mode) {
         if (m_layout.nchans < 2 || !is_positive_finite(m_layout.tsamp) ||
             !is_finite(m_layout.frequency_step) ||
             m_layout.frequency_step == 0 || cfg.boxcar_max == 0) {
@@ -114,7 +140,6 @@ public:
     }
     CandidatePostprocessResult execute(dmt::CandidateResultView result,
                                        SizeType samples_read,
-                                       SizeType duration_samples,
                                        bool final,
                                        SizeType candidate_frontier,
                                        std::span<const uint8_t> channel_mask) {
@@ -221,22 +246,10 @@ public:
                     : std::min(m_incoming[i].plane, m_pending[j].plane);
             PlaneSlice slice;
             slice.in_begin = i;
-            RateLimiter limiter(m_cfg.max_giant_rate);
-            limiter.record(0, static_cast<double>(duration_samples) *
-                                  m_layout.tsamp);
-            SizeType kept = 0;
             while (i < m_incoming.size() && m_incoming[i].plane == plane) {
-                if (!limiter.exceeded()) {
-                    ++kept;
-                    limiter.record(1, 0.0);
-                }
                 ++i;
             }
-            if (limiter.exceeded()) {
-                spdlog::warn("Exceeded max giant rate ({} /min)",
-                             m_cfg.max_giant_rate);
-            }
-            slice.in_end     = slice.in_begin + kept;
+            slice.in_end     = i;
             slice.pend_begin = j;
             while (j < m_pending.size() && m_pending[j].plane == plane) {
                 ++j;
@@ -259,7 +272,7 @@ public:
                 m_pending.begin() + static_cast<std::ptrdiff_t>(s.pend_end));
         };
         const auto limit = pending_limit(m_cfg);
-        if (!m_cfg.cluster) {
+        if (!clusters()) {
             for (const auto& s : slices) {
                 append_slice(m_ready, s);
             }
@@ -321,7 +334,7 @@ public:
             cluster_s = seconds_since(start);
         }
         m_pending.swap(m_next_pending);
-        if (m_cfg.cluster) {
+        if (clusters()) {
             const auto start = Clock::now();
             dedup(final, candidate_frontier);
             dedup_s = seconds_since(start);
@@ -339,8 +352,11 @@ public:
     }
 
 private:
+    bool clusters() const noexcept {
+        return m_cfg.cluster_mode != ClusterMode::kOff;
+    }
     bool holds_for_dedup() const noexcept {
-        return m_cfg.cluster && m_cfg.subband_levels > 0;
+        return clusters() && m_cfg.subband_levels > 0;
     }
 
     // Latest sample at which a row still meeting `g` could be reported:
@@ -350,13 +366,12 @@ private:
         const auto tsamp = static_cast<float>(m_layout.tsamp);
         const double smear =
             m_cfg.cand_sep_dm_smear > 0.0 ? m_cfg.cand_sep_dm_smear : 1.0;
-        const auto widest   = static_cast<double>(m_cfg.boxcar_max);
-        const double dm_max = static_cast<double>(g.dm) +
-                              (smear * std::max(2.0, widest) *
-                               subband_dm_step(g.f_low, g.f_high, tsamp));
-        const double shift  = subband_time_shift_samples(
-            static_cast<float>(dm_max),
-            static_cast<float>(m_layout.f_bottom_mhz), g.f_low, tsamp);
+        const auto widest = static_cast<double>(m_cfg.boxcar_max);
+        const double dm_max =
+            g.dm + (smear * std::max(2.0, widest) *
+                    subband_dm_step(g.f_low, g.f_high, tsamp));
+        const double shift = subband_time_shift_samples(
+            dm_max, static_cast<float>(m_layout.f_bottom_mhz), g.f_low, tsamp);
         return static_cast<double>(g.samp_idx) + std::max(shift, 0.0) +
                (static_cast<double>(m_cfg.cand_sep_time) * widest) + 1.0;
     }
@@ -418,9 +433,10 @@ private:
         auto tol          = tolerances();
         tol.snr_floor     = 0;
         const auto labels = m_cluster.execute(work, tol);
-        auto merged       = m_merge.execute(work, labels);
-        // Chain roots are minimum input indices and MergeCandidatesPlan emits
-        // them in ascending order. Map each raw member to its merged row.
+        auto merged       = merge_clusters(work, labels);
+        // In either mode a cluster's label is the index of a member that
+        // labels itself, and merge_clusters() emits labels in ascending
+        // order: map each raw member to its merged row.
         std::vector<SizeType> merged_index(work.size());
         SizeType rank = 0;
         for (SizeType i = 0; i < labels.size(); ++i) {
@@ -435,7 +451,7 @@ private:
             groups = m_wings.execute(merged, tolerances());
         }
         const auto reduced =
-            run_wings ? m_merge.execute(merged, groups) : std::move(merged);
+            run_wings ? merge_clusters(merged, groups) : std::move(merged);
         if (final) {
             ready_out.insert(ready_out.end(), reduced.begin(), reduced.end());
             return;
@@ -485,7 +501,6 @@ private:
     CandidatePostprocessLayout m_layout;
     ClusterLabelPlan m_cluster;
     ClusterLabelPlan m_wings{ClusterMode::kSeeded};
-    MergeCandidatesPlan m_merge;
     SubbandDedupPlan m_dedup;
     std::vector<Giant> m_incoming, m_work, m_ready, m_pending, m_next_pending,
         m_held;
@@ -501,12 +516,11 @@ CandidatePostprocessPlan& CandidatePostprocessPlan::operator=(
 CandidatePostprocessResult
 CandidatePostprocessPlan::execute(dmt::CandidateResultView result,
                                   SizeType samples_read,
-                                  SizeType duration_samples,
                                   bool final,
                                   SizeType candidate_frontier,
                                   std::span<const uint8_t> channel_mask) {
-    return m_impl->execute(result, samples_read, duration_samples, final,
-                           candidate_frontier, channel_mask);
+    return m_impl->execute(result, samples_read, final, candidate_frontier,
+                           channel_mask);
 }
 SizeType CandidatePostprocessPlan::memory_usage() const noexcept {
     return m_impl->memory_usage();
@@ -522,60 +536,6 @@ CandidatePostprocessPlan::estimate_memory(const config::SearchConfig& cfg) {
     const auto pending = pending_limit(cfg);
     return (((4 * cfg.max_candidates) + (6 * pending)) * sizeof(Giant)) +
            (total * 192);
-}
-
-RateLimiter::RateLimiter(float max_giant_rate)
-    : m_max_giant_rate(max_giant_rate) {}
-
-void RateLimiter::record(SizeType count, double duration_seconds) {
-    m_total_giants += count;
-    m_total_seconds += duration_seconds;
-}
-
-bool RateLimiter::exceeded() const {
-    if (m_max_giant_rate <= 0.0F || m_total_seconds <= 0.0) {
-        return false;
-    }
-    const double minutes = m_total_seconds / 60.0;
-    const double rate    = static_cast<double>(m_total_giants) / minutes;
-    return rate > static_cast<double>(m_max_giant_rate);
-}
-
-void RateLimiter::reset() {
-    m_total_giants  = 0;
-    m_total_seconds = 0.0;
-}
-
-std::vector<Giant> MergeCandidatesPlan::
-    execute( // NOLINT(readability-convert-member-functions-to-static)
-        std::span<const Giant> candidates,
-        std::span<const SizeType> labels) const {
-    if (candidates.size() != labels.size()) {
-        throw std::invalid_argument("candidates/labels size mismatch");
-    }
-
-    // Output is ordered by label, so runs are reproducible.
-    std::map<SizeType, Giant> best;
-    for (SizeType i = 0; i < candidates.size(); ++i) {
-        const SizeType label = labels[i];
-        auto const it        = best.find(label);
-        if (it == best.end()) {
-            best.emplace(label, candidates[i]);
-            continue;
-        }
-        const auto members_sum = it->second.members + candidates[i].members;
-        if (candidates[i].snr > it->second.snr) {
-            it->second = candidates[i];
-        }
-        it->second.members = members_sum;
-    }
-
-    std::vector<Giant> merged;
-    merged.reserve(best.size());
-    for (const auto& [label, giant] : best) {
-        merged.push_back(giant);
-    }
-    return merged;
 }
 
 } // namespace frost::search

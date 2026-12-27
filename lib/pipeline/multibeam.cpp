@@ -22,10 +22,8 @@ constexpr SizeType kMiB = 1048576;
 void require_same_setup(const psrio::BlockSource& first,
                         const psrio::BlockSource& other,
                         SizeType beam) {
-    const auto a = data_frequency_axis(first);
-    const auto b = data_frequency_axis(other);
     if (other.nchans() != first.nchans() || other.tsamp() != first.tsamp() ||
-        a.f0 != b.f0 || a.df != b.df) {
+        other.fch1() != first.fch1() || other.foff() != first.foff()) {
         throw std::invalid_argument(fmt::format(
             "frost: beam {} has a different observing setup (channels, "
             "sampling time or frequency axis) than beam 1",
@@ -65,14 +63,7 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
     const auto nbeams = static_cast<SizeType>(sources.size());
     const bool device = cfg.dedisp.device != dmt::Backend::kCPU;
     // Read the pool once, before any beam allocates.
-    SizeType pool =
-        device ? available_device_memory({.backend = cfg.dedisp.device,
-                                          .device  = cfg.dedisp.device_id})
-               : available_host_memory();
-    const SizeType limit = cfg.memory_limit_mib * kMiB;
-    if (limit != 0) {
-        pool = pool != 0 ? std::min(pool, limit) : limit;
-    }
+    const SizeType pool = engine::memory_pool_bytes(cfg);
     if (pool == 0) {
         throw std::runtime_error(
             "frost: available memory unknown; set --memory-mib for a "
