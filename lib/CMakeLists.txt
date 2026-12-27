@@ -23,6 +23,7 @@ endif()
 add_library(${FROST_LIBRARY_NAME} ${FROST_LIBRARY_ALL_SOURCES})
 add_library(${PROJECT_NAME}::${FROST_LIBRARY_NAME} ALIAS ${FROST_LIBRARY_NAME})
 frost_enable_warnings_as_errors(${FROST_LIBRARY_NAME})
+frost_enable_coverage(${FROST_LIBRARY_NAME})
 # A shared frost's ABI may change with every minor release while on 0.x, so
 # the soname carries MAJOR.MINOR until 1.0 and MAJOR afterwards. This matches
 # the compatibility rule in frostConfigVersion.cmake.
@@ -68,7 +69,9 @@ set(FROST_GPU_INCLUDE_DIRS "")
 if(FROST_GPU_BACKEND STREQUAL "CUDA")
   set(FROST_GPU_INCLUDE_DIRS ${CUDAToolkit_INCLUDE_DIRS})
   if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-    list(PREPEND FROST_GPU_INCLUDE_DIRS "${CUDAToolkit_INCLUDE_DIRS}/cccl")
+    # CUDA 13 moved Thrust, CUB and libcu++ into cccl/ under an include root.
+    list(TRANSFORM CUDAToolkit_INCLUDE_DIRS APPEND "/cccl" OUTPUT_VARIABLE _frost_cccl_dirs)
+    list(PREPEND FROST_GPU_INCLUDE_DIRS ${_frost_cccl_dirs})
   endif()
   target_include_directories(${FROST_LIBRARY_NAME} SYSTEM PRIVATE ${FROST_GPU_INCLUDE_DIRS})
 endif()

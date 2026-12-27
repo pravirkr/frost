@@ -441,6 +441,7 @@ public:
                   prepare::rfi::RfiReport& report);
 
     [[nodiscard]] SizeType memory_usage() const noexcept;
+    [[nodiscard]] SizeType host_memory_usage() const noexcept;
 
 private:
     template <typename T>
@@ -582,7 +583,16 @@ private:
     void measure_output(
         cudaStream_t q, int nchans, int capacity, int valid, bool flip);
 
-    void validate(float baseline_length) const;
+    // The calibration window of `nsamps` samples and how many there are. A
+    // window longer than the block is the block, and always fits in an int.
+    [[nodiscard]] int window_len(int nsamps) const {
+        return static_cast<int>(
+            std::min(m_window_len, static_cast<SizeType>(std::max(nsamps, 1))));
+    }
+    [[nodiscard]] int window_count(int nsamps) const {
+        return std::max(nsamps / window_len(nsamps), 1);
+    }
+
     void build_static_mask();
 
     int m_device_id = 0;

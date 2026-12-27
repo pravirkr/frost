@@ -8,6 +8,7 @@
 // the polynomial zero-DM basis so both backends decide identically.
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <span>
@@ -22,6 +23,17 @@
 #else
 #define FROST_WATERFALL_CODES_HD
 #endif
+
+namespace frost::prepare::rfi::detail {
+
+/** 1 / `scale`, or 0 when either is not a normal float: fast-math flushes
+ * subnormals on some backends only, and a flushed scale divides by zero. */
+FROST_WATERFALL_CODES_HD inline float inverse_scale(float scale) {
+    const float inv = scale >= FLT_MIN ? 1.0F / scale : 0.0F;
+    return inv >= FLT_MIN ? inv : 0.0F;
+}
+
+} // namespace frost::prepare::rfi::detail
 
 namespace frost::prepare::codes {
 
@@ -293,9 +305,12 @@ void kadane_channel_segments(const KadaneChannelConfig& cfg,
                              std::span<Segment> seg_pos,
                              std::span<Segment> seg_neg);
 
-// Host-compiled validation shared by CPU and device orchestration. Device
-// fast-math flags must not erase checks on observing metadata.
-void validate_layout(const BlockLayout& layout, float baseline_length);
+// Every check on a cleaner's configuration and layout, for RFICleaner, its
+// memory estimate and DeviceRfi. Host-compiled: device fast-math flags must
+// not erase checks on observing metadata.
+void validate_cleaner(const RfiConfig& cfg,
+                      const BlockLayout& layout,
+                      float baseline_length);
 
 // Inspect packed IEEE float32 representations before decoding or arithmetic.
 void validate_float_samples(std::span<const uint8_t> bytes, SizeType nchans);

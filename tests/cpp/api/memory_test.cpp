@@ -617,3 +617,131 @@ TEST_CASE("GPU raw PSRFITS host estimate budgets pinned chunk ring not whole "
           source.bytes_per_sample() * cfg.nsamps_gulp);
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("a refused gulp is told a smaller one that fits",
+          "[memory][robust]") {
+    const auto dir = frost::test::unique_temp_dir("refused_gulp");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 512;
+    spec.nsamps = 4096;
+    PipelineConfig cfg;
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.dm_max     = 50.0F;
+    cfg.search.boxcar_max = 64;
+    cfg.nsamps_gulp       = 65536;
+    auto source           = frost::pipeline::open_input(cfg.input);
+    const auto minimum    = frost::pipeline::minimum_memory(cfg, source);
+    const std::string key = "largest nsamps_gulp that fits is about ";
+    for (const SizeType less : {1U, 16U, 64U, 256U}) {
+        const SizeType pool = (minimum.memory_mib - less) * kMiB;
+        std::string what;
+        try {
+            auto trial = cfg;
+            (void)check_host_memory(trial, source, false, pool);
+        } catch (const std::runtime_error& e) {
+            what = e.what();
+        }
+        INFO(what);
+        const auto at = what.find(key);
+        REQUIRE(at != std::string::npos);
+        auto advised        = cfg;
+        advised.nsamps_gulp = std::stoul(what.substr(at + key.size()));
+        CHECK(advised.nsamps_gulp < cfg.nsamps_gulp);
+        CHECK_NOTHROW(check_host_memory(advised, source, false, pool));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("check_memory changes the gulp only when the run fits",
+          "[memory][subband][robust]") {
+    const auto dir = frost::test::unique_temp_dir("gulp_unchanged");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 256;
+    spec.nsamps = 4096;
+    PipelineConfig cfg; // default gulp 262144, 4 windows = 8192 samples
+    cfg.input.files           = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.dm_max         = 50.0F;
+    cfg.search.boxcar_max     = 64;
+    cfg.search.subband_levels = 1;
+    auto source               = frost::pipeline::open_input(cfg.input);
+    auto at_floor             = cfg;
+    at_floor.nsamps_gulp      = frost::pipeline::floor_gulp(cfg, source);
+    REQUIRE(at_floor.nsamps_gulp < 4096);
+    const auto minimum = frost::pipeline::minimum_memory(at_floor, source);
+
+    auto refused = cfg;
+    CHECK_THROWS(check_host_memory(refused, source, true,
+                                   (minimum.memory_mib - 1) * kMiB));
+    CHECK(refused.nsamps_gulp == cfg.nsamps_gulp);
+
+    // Too small even for the four windows: one reason is reported, not two.
+    auto lowered     = cfg;
+    const auto check = check_host_memory(lowered, source, true,
+                                         (minimum.memory_mib + 1) * kMiB);
+    CHECK(check.lowered);
+    CHECK_FALSE(check.subband_floor);
+    CHECK(check.gulp_used == lowered.nsamps_gulp);
+    CHECK(lowered.nsamps_gulp < 8192);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("host memory shortens a raw PSRFITS gulp no more than it must",
+          "[memory][psrfits]") {
+    const auto dir = frost::test::unique_temp_dir("memory_raw_slope");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans        = 4096;
+    spec.nsamps        = 256;
+    spec.tsamp         = 1.0e-4;
+    spec.fch1          = 1400.0;
+    spec.foff          = -0.1;
+    const auto samples = frost::testing::fake_samples(spec, {});
+    PipelineConfig cfg; // default gulp 262144
+    cfg.input.files       = {frost::testing::write_fake_psrfits(
+        (dir / "obs.sf").string(), spec, samples, 256, 0.0)};
+    cfg.dedisp.device     = dmt::Backend::kCUDA;
+    cfg.dedisp.dm_max     = 1000.0F;
+    cfg.search.boxcar_max = 64;
+    auto source           = frost::pipeline::open_input(cfg.input);
+    // The raw chunk ring is full (64 MiB a chunk) at every allowed gulp.
+    REQUIRE(frost::pipeline::floor_gulp(cfg, source) > 16384);
+    auto roomy    = cfg;
+    const auto ok = frost::pipeline::check_memory(roomy, source, true,
+                                                  1024 * kGiB, 1024 * kGiB);
+    const SizeType room = ok.host_estimate.total_bytes - kMiB;
+    auto tight          = cfg;
+    const auto low      = frost::pipeline::check_memory(
+        tight, source, true, 1024 * kGiB, (room / 9 * 10) + 10);
+    CHECK(low.lowered);
+    CHECK_FALSE(low.host_exceeded);
+    CHECK(tight.nsamps_gulp > cfg.nsamps_gulp / 2);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a GPU run's host estimate counts the channel statistics",
+          "[memory]") {
+    const auto dir = frost::test::unique_temp_dir("gpu_host_windows");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 512;
+    spec.nsamps = 4096;
+    PipelineConfig cfg;
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.device     = dmt::Backend::kCUDA;
+    cfg.dedisp.dm_max     = 50.0F;
+    cfg.search.boxcar_max = 64;
+    cfg.nsamps_gulp       = 65536;
+    cfg.baseline_length   = 0.064F; // 64 samples: 1024 windows
+    auto source           = frost::pipeline::open_input(cfg.input);
+    const auto host_rfi   = [&](bool moments) {
+        cfg.rfi.moments.enabled = moments;
+        return frost::pipeline::check_memory(cfg, source, false, 1024 * kGiB,
+                                             1024 * kGiB)
+            .host_estimate.rfi_bytes;
+    };
+    // Nine doubles and a scale per window and channel.
+    CHECK(host_rfi(true) >=
+          host_rfi(false) + (1024 * spec.nchans * 9 * sizeof(double)));
+    std::filesystem::remove_all(dir);
+}

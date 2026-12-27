@@ -29,7 +29,7 @@ RFICleaner::Impl::Impl(RfiConfig cfg,
     : m_cfg(std::move(cfg)),
       m_layout(layout),
       m_nchans(layout.nchans) {
-    validate(baseline_length);
+    detail::validate_cleaner(m_cfg, layout, baseline_length);
     m_row_bytes =
         layout.nchans * static_cast<SizeType>(bits_of(layout.dtype)) / 8;
     const double window_samples =
@@ -63,10 +63,7 @@ RFICleaner::Impl::Impl(RfiConfig cfg,
     m_report.chans_masked = m_report.chans_zapped;
 }
 
-void RFICleaner::Impl::execute(std::span<uint8_t> block, bool validated) {
-    // The byte API can change calibration/masks independently of normalized
-    // execution. Only a successful normalized full block re-establishes it.
-    m_tail_ready = false;
+void RFICleaner::Impl::validate_block(std::span<const uint8_t> block) const {
     if (block.size() % m_row_bytes != 0) {
         throw std::invalid_argument(
             "RFICleaner: block must hold a whole number of time samples");
@@ -77,9 +74,16 @@ void RFICleaner::Impl::execute(std::span<uint8_t> block, bool validated) {
             "RFICleaner: block exceeds the layout's max_nsamps ({})",
             m_layout.max_nsamps));
     }
-    if (!validated && is_floating(m_layout.dtype)) {
+    if (is_floating(m_layout.dtype)) {
         detail::validate_float_samples(block, m_nchans);
     }
+}
+
+void RFICleaner::Impl::execute(std::span<uint8_t> block) {
+    const SizeType nsamps = block.size() / m_row_bytes;
+    // The byte API can change calibration/masks independently of normalized
+    // execution. Only a successful normalized full block re-establishes it.
+    m_tail_ready    = false;
     m_report        = RfiReport{};
     m_report.nsamps = nsamps;
     m_time_flags.clear();
@@ -199,8 +203,7 @@ RFICleaner::Impl::execute_normalized(std::span<uint8_t> block, SizeType valid) {
         m_layout.dtype = DataType::kFloat32;
         m_row_bytes    = m_nchans * sizeof(float);
         execute({reinterpret_cast<uint8_t*>(m_work.data()),
-                 m_work.size() * sizeof(float)},
-                true);
+                 m_work.size() * sizeof(float)});
     }
     if (short_block) {
         m_nsamps = valid;
@@ -426,23 +429,6 @@ void RFICleaner::Impl::normalize_short(SizeType capacity, SizeType valid) {
         }
     }
     ++m_block_index;
-}
-
-void RFICleaner::Impl::validate(float baseline_length) const {
-    m_cfg.validate();
-    detail::validate_layout(m_layout, baseline_length);
-    const auto& l = m_layout;
-    if ((m_cfg.zero_dm != ZeroDMMode::kOff || m_cfg.equalize) &&
-        !is_floating(l.dtype) && bits_of(l.dtype) < 8) {
-        throw std::invalid_argument(
-            "RFICleaner: zero_dm and equalize need >= 8-bit data");
-    }
-    if ((m_cfg.kadane_spectrum.enabled || !m_cfg.zap_freqs.empty()) &&
-        l.df == 0.0) {
-        throw std::invalid_argument(
-            "RFICleaner: zap_freqs and kadane_spectrum need the channel "
-            "spacing (df)");
-    }
 }
 
 void RFICleaner::Impl::build_static_mask() {
@@ -805,6 +791,7 @@ void require_byte_zero_dm(const RfiConfig& cfg) {
 
 void RFICleaner::execute(std::span<uint8_t> block) {
     require_byte_zero_dm(m_impl->config());
+    m_impl->validate_block(block);
     m_impl->execute(block);
 }
 
@@ -813,6 +800,7 @@ void RFICleaner::execute(std::span<const uint8_t> in, std::span<uint8_t> out) {
     if (out.size() < in.size()) {
         throw std::invalid_argument("RFICleaner: out smaller than in");
     }
+    m_impl->validate_block(in);
     if (in.data() != out.data()) {
         std::ranges::copy(in, out.begin());
     }
@@ -840,8 +828,7 @@ SizeType RFICleaner::estimate_memory(const RfiConfig& cfg,
                                      const BlockLayout& layout,
                                      float baseline_length,
                                      SizeType threads) {
-    cfg.validate();
-    detail::validate_layout(layout, baseline_length);
+    detail::validate_cleaner(cfg, layout, baseline_length);
     const auto mul = [](SizeType x, SizeType y) {
         if (x && y > std::numeric_limits<SizeType>::max() / x) {
             throw std::overflow_error("RFI memory estimate overflows");

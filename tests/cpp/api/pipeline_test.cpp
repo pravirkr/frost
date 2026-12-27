@@ -1250,6 +1250,32 @@ TEST_CASE("the profile counts candidates per searched plane",
     std::filesystem::remove_all(dir);
 }
 
+TEST_CASE("the CPU's 8-bit waterfall counts as input memory", "[pipeline]") {
+    const auto dir = frost::test::unique_temp_dir("codes_memory");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans    = 64;
+    spec.nsamps    = 8192;
+    spec.foff      = -4.0;
+    const auto fil = frost::testing::write_fake_filterbank(
+        (dir / "noise.fil").string(), spec, {});
+    frost::config::PipelineConfig cfg;
+    cfg.input.files       = {fil};
+    cfg.nsamps_gulp       = 8192;
+    cfg.dedisp.dm_max     = 100.0F;
+    cfg.search.boxcar_max = 32;
+    cfg.output.output_dir = dir.string();
+    const auto reserved   = [&](SizeType nbits) {
+        cfg.search.waterfall_nbits = nbits;
+        auto source                = frost::pipeline::open_input(cfg.input);
+        frost::pipeline::Pipeline pipeline(cfg, source);
+        while (pipeline.execute() != 0) {
+        }
+        return pipeline.profile().input_reserved_bytes;
+    };
+    CHECK(reserved(8) >= reserved(32) + (spec.nchans * cfg.nsamps_gulp));
+    std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("an 8-bit waterfall finds the float waterfall's pulses",
           "[pipeline][codes]") {
     // Codes 128 + 8 z cost the rounding's 1/12 code^2 of noise (0.13% of

@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -10,6 +12,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <dmt/common/backend.hpp>
 #include <omp.h>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <frost/common/config.hpp>
 #include <frost/pipeline/input.hpp>
@@ -202,6 +206,52 @@ TEST_CASE("a multi-beam search refuses beams of different setups",
         frost::pipeline::plan_multibeam(
             search_config(dir / "out", dmt::Backend::kCPU), ptrs, false),
         std::invalid_argument);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a multi-beam plan sizes the sub-band candidate store it runs with",
+          "[multibeam]") {
+    const auto dir = frost::test::unique_temp_dir("multibeam_capacity");
+    frost::config::InputConfig in;
+    in.files                  = {write_beam(dir, 0, 8192)};
+    auto first                = frost::pipeline::open_input(in);
+    in.files                  = {write_beam(dir, 1, 8192)};
+    auto second               = frost::pipeline::open_input(in);
+    auto cfg                  = search_config(dir / "out", dmt::Backend::kCPU);
+    cfg.search.subband_levels = 1;
+    cfg.search.max_candidates = 64;
+    auto want                 = cfg;
+    const auto capacity = frost::pipeline::resolve_search_capacity(want, first);
+    std::vector<psrio::BlockSource*> ptrs = {&first, &second};
+    const auto plan = frost::pipeline::plan_multibeam(cfg, ptrs, false);
+    REQUIRE(capacity > cfg.search.max_candidates);
+    for (const auto& beam : plan.configs) {
+        CHECK(beam.search.max_candidates == capacity);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a device multi-beam plan warns that it ignores nthreads",
+          "[gpu][multibeam]") {
+    const auto backend = first_gpu_backend();
+    if (backend == dmt::Backend::kCPU) {
+        SKIP("no CUDA or HIP backend in this build");
+    }
+    const auto dir = frost::test::unique_temp_dir("multibeam_threads");
+    frost::config::InputConfig in;
+    in.files                              = {write_beam(dir, 0, 8192)};
+    auto source                           = frost::pipeline::open_input(in);
+    auto cfg                              = search_config(dir / "out", backend);
+    cfg.dedisp.nthreads                   = 4;
+    std::vector<psrio::BlockSource*> ptrs = {&source};
+    std::ostringstream log;
+    const auto previous = spdlog::default_logger();
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>(
+        "multibeam", std::make_shared<spdlog::sinks::ostream_sink_mt>(log)));
+    const auto plan = frost::pipeline::plan_multibeam(cfg, ptrs, false);
+    spdlog::set_default_logger(previous);
+    CHECK(plan.configs[0].dedisp.nthreads == 1);
+    CHECK(log.str().find("ignores nthreads (4)") != std::string::npos);
     std::filesystem::remove_all(dir);
 }
 

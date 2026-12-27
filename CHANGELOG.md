@@ -8,6 +8,32 @@ the library API.
 
 ## [Unreleased]
 
+### Changed
+
+- Configuration values must have their key's TOML type: a boolean is no
+  longer read as a number, nor a number as a boolean, nor a float as an
+  integer. A whole number is still a valid float.
+- `frost baseband` refuses `output.beam` and the RFI settings it never used
+  (`rfi.fill`, `rfi.zero_dm`, `rfi.zero_dm_degree`, `rfi.equalize`,
+  `rfi.kadane_channel`).
+- `--benchmark` takes only the device, threads, async I/O and verbosity from
+  the command line and configuration file; no other option alters it.
+
+### Fixed
+
+- `nsamps_gulp = 262144` in a configuration file is kept as given, not
+  shortened like the default.
+- `--config` both before and after `baseband` is an error; both files used
+  to be ignored.
+- `frost baseband` applies `-v` to library messages and warns when a GPU run
+  ignores `--nthreads`.
+- Sub-band rows with a non-finite DM are never merged.
+- A GPU run takes any `--baseline-length` the CPU does, and channels with an
+  extreme float32 scale no longer give NaN.
+- A refused `--nsamps-gulp` is told one that fits, and a GPU run of raw
+  PSRFITS keeps a longer default gulp when host memory is tight.
+- `--profile` reports the host memory of device RFI.
+
 ### Removed
 
 - Legacy `--dm-tol` (`dedisp.dm_tol`) and `--dm-nbits` (`dedisp.dm_nbits` /

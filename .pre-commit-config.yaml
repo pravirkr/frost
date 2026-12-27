@@ -37,13 +37,12 @@ repos:
         args: [--config-files=.cmake-format.yaml]
         exclude: cmake/CPM\.cmake$
 
-  # Layout, include and namespace rules from docs/architecture.md. The
-  # standalone-header compile runs in CI; locally it is skipped for speed.
+  # Layout, include and namespace rules from docs/architecture.md.
   - repo: local
     hooks:
       - id: check-architecture
         name: architecture rules (docs/architecture.md)
-        entry: env SKIP_COMPILE=1 scripts/check_architecture.sh
+        entry: scripts/check_architecture.sh
         language: system
         pass_filenames: false
         files: ^(include|lib|tests|applications)/

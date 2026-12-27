@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <dmt/common/backend.hpp>
@@ -120,7 +121,22 @@ public:
                     "Config key '{}' must be finite", qualified(key)));
             }
         }
-        if (const auto value = node->template value<T>()) {
+        // Exact types: toml++'s value<T>() also turns bools into numbers and
+        // whole floats into integers. A whole number is a valid float.
+        if constexpr (std::is_same_v<T, bool>) {
+            if (const auto value = node->template value_exact<bool>()) {
+                return *value;
+            }
+        } else if constexpr (std::is_integral_v<T>) {
+            if (const auto value = node->template value_exact<int64_t>();
+                value && std::in_range<T>(*value)) {
+                return static_cast<T>(*value);
+            }
+        } else if constexpr (std::is_floating_point_v<T>) {
+            if (node->is_number()) {
+                return static_cast<T>(*node->template value<double>());
+            }
+        } else if (const auto value = node->template value<T>()) {
             return *value;
         }
         throw std::invalid_argument(
@@ -132,7 +148,7 @@ public:
         if (node == nullptr) {
             return fallback;
         }
-        const auto value = node->template value<int64_t>();
+        const auto value = node->template value_exact<int64_t>();
         if (!value || *value < 0) {
             throw std::invalid_argument(fmt::format(
                 "Config key '{}' must be an integer >= 0", qualified(key)));
@@ -213,8 +229,8 @@ parse_zap_chans(const toml::array& arr) {
             throw std::invalid_argument(
                 "[rfi].zap_chans entries must be [start, end] pairs");
         }
-        const auto start = (*pair)[0].value<int64_t>();
-        const auto end   = (*pair)[1].value<int64_t>();
+        const auto start = (*pair)[0].value_exact<int64_t>();
+        const auto end   = (*pair)[1].value_exact<int64_t>();
         if (!start || !end || *start < 0 || *end < *start) {
             throw std::invalid_argument(
                 "[rfi].zap_chans entries must satisfy 0 <= start <= end");
@@ -778,7 +794,14 @@ std::vector<std::string> intensity_settings_in_use(const PipelineConfig& cfg) {
     check(cfg.output.per_gulp_files != def.output.per_gulp_files,
           "per_gulp_files");
     check(cfg.nsamps_gulp != def.nsamps_gulp, "nsamps_gulp");
+    check(cfg.output.beam != def.output.beam, "output beam");
     check(!cfg.rfi.zap_chans.empty(), "zap_chans (use zap_freqs)");
+    // The RFI view has no cells to fill or filter.
+    check(cfg.rfi.fill != def.rfi.fill, "fill");
+    check(cfg.rfi.zero_dm != def.rfi.zero_dm, "zero_dm");
+    check(cfg.rfi.zero_dm_degree != def.rfi.zero_dm_degree, "zero_dm_degree");
+    check(cfg.rfi.equalize != def.rfi.equalize, "equalize");
+    check(cfg.rfi.kadane_channel != def.rfi.kadane_channel, "kadane_channel");
     return used;
 }
 } // namespace

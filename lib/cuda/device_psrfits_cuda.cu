@@ -253,6 +253,11 @@ public:
         }
         for (int s = 0; s < m_slots; ++s) {
             if (m_slot_free[s] != nullptr) {
+                // The caller's stream may still be copying from the slot.
+                if (m_slot_recorded[s]) {
+                    cudaEventSynchronize(m_slot_free[s]);
+                    m_slot_recorded[s] = false;
+                }
                 cudaEventDestroy(m_slot_free[s]);
             }
         }
@@ -287,6 +292,7 @@ public:
         if (!m_slot_recorded[slot]) {
             return;
         }
+        bind_device();
         FROST_CUDA_CHECK(cudaEventSynchronize(m_slot_free[slot]));
         m_slot_recorded[slot] = false;
     }
@@ -341,6 +347,7 @@ public:
                     "DevicePsrfitsDecoder: calibration buffers too small");
             }
         }
+        bind_device();
         cudaStream_t q = stream.native != nullptr
                              ? static_cast<cudaStream_t>(stream.native)
                              : m_decode_stream;
@@ -431,6 +438,7 @@ public:
             throw std::invalid_argument(
                 "DevicePsrfitsDecoder: compute_stream must not be null");
         }
+        bind_device();
         FROST_CUDA_CHECK(cudaStreamWaitEvent(
             static_cast<cudaStream_t>(compute_stream.native), m_decode_done,
             0));

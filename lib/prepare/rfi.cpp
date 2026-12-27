@@ -138,11 +138,15 @@ std::vector<ChannelRange> read_kill_file(const std::filesystem::path& path,
     return killed;
 }
 
-void detail::validate_layout(const BlockLayout& layout, float baseline_length) {
+namespace {
+void validate_layout(const BlockLayout& layout, float baseline_length) {
     if (layout.nchans == 0 || layout.max_nsamps == 0) {
         throw std::invalid_argument("RFI: nchans and max_nsamps must be > 0");
     }
-    const auto width    = static_cast<SizeType>(bits_of(layout.dtype));
+    const auto width = static_cast<SizeType>(bits_of(layout.dtype));
+    if (width == 0) {
+        throw std::invalid_argument("RFI: invalid sample type");
+    }
     constexpr auto kMax = std::numeric_limits<SizeType>::max();
     if (layout.nchans > kMax / width ||
         layout.nchans > (kMax / sizeof(float)) / layout.max_nsamps) {
@@ -168,6 +172,24 @@ void detail::validate_layout(const BlockLayout& layout, float baseline_length) {
         static_cast<double>(baseline_length) / static_cast<double>(kMax)) {
         throw std::invalid_argument(
             "RFI: baseline sample count is not representable");
+    }
+}
+} // namespace
+
+void detail::validate_cleaner(const RfiConfig& cfg,
+                              const BlockLayout& layout,
+                              float baseline_length) {
+    cfg.validate();
+    validate_layout(layout, baseline_length);
+    if ((cfg.zero_dm != ZeroDMMode::kOff || cfg.equalize) &&
+        !is_floating(layout.dtype) && bits_of(layout.dtype) < 8) {
+        throw std::invalid_argument(
+            "RFI: zero_dm and equalize need >= 8-bit data");
+    }
+    if ((cfg.kadane_spectrum.enabled || !cfg.zap_freqs.empty()) &&
+        layout.df == 0.0) {
+        throw std::invalid_argument("RFI: zap_freqs and kadane_spectrum need "
+                                    "the channel spacing (df)");
     }
 }
 

@@ -97,6 +97,8 @@ public:
     ~DeviceRfi();
 
     [[nodiscard]] SizeType memory_usage() const noexcept;
+    /** Host bytes of the reductions downloaded for the host decisions. */
+    [[nodiscard]] SizeType host_memory_usage() const noexcept;
 
     /**
      * Upload the first `nsamps` tightly packed rows of `host` (`stride`

@@ -19,7 +19,7 @@ int main() {
     plan_config.dt           = 0.001F;
     plan_config.f0           = 1400.0F;
     plan_config.df           = -1.0F;
-    plan_config.dm_max       = 1.0F;
+    plan_config.dm_max       = 50.0F;
     plan_config.block_nsamps = 64;
     const auto plan          = frost::pipeline::make_dmt_fdmt_plan(plan_config);
     return plan.get_dm_grid_final().empty() ||

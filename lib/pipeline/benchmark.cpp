@@ -109,28 +109,28 @@ std::string workload_text(bool async_io) {
 
 } // namespace
 
-BenchmarkReport run_benchmark(config::PipelineConfig cfg) {
-    cfg.rfi                     = {};
+BenchmarkReport run_benchmark(const config::PipelineConfig& user) {
+    // Only what selects the machine is the user's; every other setting is the
+    // default or fixed here, so no option can alter the workload.
+    config::PipelineConfig cfg;
+    cfg.dedisp.device    = user.dedisp.device;
+    cfg.dedisp.nthreads  = user.dedisp.nthreads;
+    cfg.dedisp.device_id = user.dedisp.device_id;
+    cfg.async_io         = user.async_io;
+    cfg.verbosity        = user.verbosity;
+
     cfg.rfi.narrow.enabled      = false;
     cfg.rfi.broad.enabled       = false;
     cfg.dedisp.dm_min           = 0.0F;
     cfg.dedisp.dm_max           = 1000.0F;
     cfg.dedisp.dm_max_snr_loss  = 0.10F;
-    cfg.dedisp.coherent_dm      = 0.0F;
     cfg.dedisp.dm_pulse_width   = 40.0F;
     cfg.search.boxcar_max       = 4096;
-    cfg.search.peak_mode        = dmt::PeakFindingMode::kContiguousPeakPerWidth;
     cfg.search.max_candidates   = 131'072;
     cfg.search.max_cands_per_dm = 4096;
     cfg.search.overflow_policy  = dmt::OverflowPolicy::kDropNew;
     cfg.search.wtsp             = 2.0F;
     cfg.search.detect_thresh    = 6.0F;
-    cfg.search.cand_sep_time    = 3;
-    cfg.search.cand_sep_filter  = 3;
-    cfg.search.cand_sep_dm      = 200;
-    cfg.search.max_giant_rate   = 0.0F;
-    cfg.search.cluster          = true;
-    cfg.search.subband_levels   = 0;
     cfg.nsamps_gulp             = 262144;
     cfg.baseline_length         = 2.0F;
     cfg.profile                 = true;

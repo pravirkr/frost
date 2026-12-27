@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -267,15 +269,27 @@ int run_cli(int argc, char** argv) {
     }
 
     frost::config::PipelineConfig cfg;
+    std::optional<toml::table> config_doc;
     if (!config_path.empty()) {
         try {
-            cfg = frost::config::PipelineConfig::from_toml(config_path);
+            // Read once: the path may be a pipe.
+            std::ifstream in(config_path);
+            if (!in) {
+                throw std::runtime_error("cannot open file");
+            }
+            const std::string text(std::istreambuf_iterator<char>{in}, {});
+            cfg        = frost::config::PipelineConfig::from_toml_string(text);
+            config_doc = toml::parse(text, config_path);
         } catch (const std::exception& err) {
             fmt::print(stderr, "frost: error: --config {}: {}\n", config_path,
                        err.what());
             return 1;
         }
     }
+    // Whether the configuration file gives `key` (dotted), whatever its value.
+    const auto config_sets = [&](std::string_view key) {
+        return config_doc && config_doc->at_path(key).node() != nullptr;
+    };
 
     // Pass 2: full option set, seeded from `cfg` (struct defaults, or
     // pass 1's TOML-loaded values) so that any flag the user does not
@@ -284,8 +298,8 @@ int run_cli(int argc, char** argv) {
                  "Transients"};
     app.set_version_flag("--version", version_text,
                          "Print version and build information and exit");
-    app.add_option("--config", config_path,
-                   "Path to a TOML pipeline config file");
+    auto const* config_opt = app.add_option(
+        "--config", config_path, "Path to a TOML pipeline config file");
     auto* file_opt =
         app.add_option("--file", cfg.input.files,
                        "Input file; repeat, or list several, for contiguous "
@@ -518,8 +532,9 @@ int run_cli(int argc, char** argv) {
     auto* bb = app.add_subcommand(
         "baseband",
         "Coherent search of raw baseband voltages (GUPPI RAW) with CohFDMT");
-    bb->add_option("--config", config_path,
-                   "Path to a TOML pipeline config file ([baseband] table)");
+    auto const* bb_config_opt = bb->add_option(
+        "--config", config_path,
+        "Path to a TOML pipeline config file ([baseband] table)");
     auto const* bb_file_opt =
         bb->add_option("--file", cfg.input.files,
                        "GUPPI RAW files of one scan: every bank's files, in "
@@ -659,6 +674,10 @@ int run_cli(int argc, char** argv) {
     CLI11_PARSE(app, argc, argv);
     const bool baseband_mode = bb->parsed();
     if (baseband_mode) {
+        if (config_opt->count() > 0 && bb_config_opt->count() > 0) {
+            fmt::print(stderr, "frost: error: --config may be given once\n");
+            return 1;
+        }
         // Options before `baseband` belong to the intensity search.
         for (const auto* opt : app.get_options()) {
             if (opt->count() > 0 && opt->get_name() != "--config") {
@@ -707,12 +726,6 @@ int run_cli(int argc, char** argv) {
         verbose_count = bb_verbose_count;
         // Baseband defaults where neither the CLI nor the configuration file
         // sets them.
-        const std::optional<toml::table> config_doc =
-            config_path.empty() ? std::nullopt
-                                : std::optional{toml::parse_file(config_path)};
-        const auto config_sets = [&](std::string_view key) {
-            return config_doc && config_doc->at_path(key).node() != nullptr;
-        };
         if (bb_boxcar_opt->count() == 0 && !config_sets("search.boxcar_max")) {
             cfg.search.boxcar_max = frost::config::kBasebandBoxcarMax;
         }
@@ -861,8 +874,7 @@ int run_cli(int argc, char** argv) {
         }
         cfg.validate();
         const bool gulp_is_default =
-            gulp_opt->count() == 0 &&
-            cfg.nsamps_gulp == frost::config::PipelineConfig{}.nsamps_gulp;
+            gulp_opt->count() == 0 && !config_sets("nsamps_gulp");
         if (beam_files_opt->count() > 0 || beam_dada_opt->count() > 0) {
             std::vector<frost::config::InputConfig> inputs;
             for (const auto& files : beam_files) {

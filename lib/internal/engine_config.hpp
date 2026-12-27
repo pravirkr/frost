@@ -13,6 +13,7 @@
 #include <dmt/common/candidate.hpp>
 #include <dmt/common/plans.hpp>
 #include <omp.h>
+#include <spdlog/spdlog.h>
 
 #include <frost/common/config.hpp>
 
@@ -59,6 +60,22 @@ inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
 
 inline int effective_threads(const config::DedispConfig& cfg) noexcept {
     return cfg.device == dmt::Backend::kCPU ? std::max(cfg.nthreads, 1) : 1;
+}
+
+inline void set_log_level(int verbosity) {
+    spdlog::set_level(verbosity <= 0   ? spdlog::level::warn
+                      : verbosity == 1 ? spdlog::level::info
+                                       : spdlog::level::debug);
+}
+
+// A GPU run uses one host thread (docs/decisions.md "Platform"): says so when
+// more were asked for.
+inline void clamp_gpu_threads(config::DedispConfig& cfg) {
+    if (cfg.device != dmt::Backend::kCPU && cfg.nthreads > 1) {
+        spdlog::warn("Backend {} ignores nthreads ({}); using 1 host thread",
+                     dmt::to_string(cfg.device), cfg.nthreads);
+        cfg.nthreads = 1;
+    }
 }
 
 inline dmt::Exec execution(const config::DedispConfig& cfg) {

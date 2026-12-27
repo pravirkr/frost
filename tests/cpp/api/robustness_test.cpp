@@ -167,9 +167,13 @@ TEST_CASE(
     dd.dm_max_snr_loss = 1.0F;
     CHECK_THROWS_AS(frost::pipeline::generate_dm_list(dd),
                     std::invalid_argument);
-    dd.dm_max_snr_loss = std::numeric_limits<float>::quiet_NaN();
-    CHECK_THROWS_AS(frost::pipeline::generate_dm_list(dd),
-                    std::invalid_argument);
+    // NaN as bits, so fast-math cannot fold it, and dm_max 0 so that no later
+    // check rejects the plan instead.
+    const std::uint32_t nan_bits = 0x7FC00000U;
+    std::memcpy(&dd.dm_max_snr_loss, &nan_bits, sizeof(dd.dm_max_snr_loss));
+    dd.dm_max = 0.0F;
+    CHECK_THROWS_WITH(frost::pipeline::generate_dm_list(dd),
+                      Catch::Matchers::ContainsSubstring("generate_dm_list"));
 
     dd = plan_config();
     // Inject the external representation without first loading infinity

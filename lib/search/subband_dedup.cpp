@@ -71,11 +71,12 @@ bool dm_within_smear(const Giant& a,
                      const ClusterTolerances& tol,
                      double widest,
                      double step) noexcept {
+    if (!is_finite(a.dm) || !is_finite(b.dm)) {
+        return false;
+    }
     const double smear         = tol.dm_smear > 0.0 ? tol.dm_smear : 1.0;
     const double delay_samples = std::max(2.0, widest);
-    const double dm_delta =
-        std::abs(static_cast<double>(a.dm) - static_cast<double>(b.dm));
-    return dm_delta <= (smear * delay_samples * step);
+    return std::abs(a.dm - b.dm) <= (smear * delay_samples * step);
 }
 
 // Wider DM, narrower band's frequency span. Times are compared in
@@ -173,8 +174,8 @@ double subband_time_shift_samples(double dm,
                                   float f_wide,
                                   float f_narrow,
                                   float tsamp) noexcept {
-    if (!is_positive_finite(tsamp) || !is_positive_finite(f_wide) ||
-        !is_positive_finite(f_narrow)) {
+    if (!is_finite(dm) || !is_positive_finite(tsamp) ||
+        !is_positive_finite(f_wide) || !is_positive_finite(f_narrow)) {
         return 0.0;
     }
     const auto wide     = static_cast<double>(f_wide);
@@ -283,6 +284,7 @@ std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
         SizeType best_end   = 0;
         CandidateLocation best_location;
         std::set<std::pair<SizeType, SizeType>> extents;
+        SizeType max_extents = 1; // of a member that is itself a merged row
     };
     std::map<SizeType, Group> best;
     for (SizeType i = 0; i < n; ++i) {
@@ -296,6 +298,7 @@ std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
         const SizeType cand_e =
             cand.has_best_extent() ? cand.best_chan_end : cand.chan_end;
         group.extents.emplace(cand.chan_begin, cand.chan_end);
+        group.max_extents = std::max(group.max_extents, cand.n_extents);
         if (inserted) {
             group.winner        = cand;
             group.best_snr      = cand_best;
@@ -321,7 +324,7 @@ std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
     merged.reserve(best.size());
     for (auto& [label, group] : best) {
         Giant out           = group.winner;
-        out.n_extents       = group.extents.size();
+        out.n_extents       = std::max(group.extents.size(), group.max_extents);
         out.snr_best        = group.best_snr;
         out.best_chan_begin = group.best_begin;
         out.best_chan_end   = group.best_end;

@@ -44,16 +44,6 @@ double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-void set_log_level(int verbosity) {
-    if (verbosity <= 0) {
-        spdlog::set_level(spdlog::level::warn);
-    } else if (verbosity == 1) {
-        spdlog::set_level(spdlog::level::info);
-    } else {
-        spdlog::set_level(spdlog::level::debug);
-    }
-}
-
 SizeType resolve_beam(const config::OutputConfig& out,
                       const psrio::BlockSource& ds) {
     if (out.beam > 0) {
@@ -311,15 +301,8 @@ public:
                                          m_fdmt_mask))),
           m_postprocess(m_cfg.search,
                         {m_nchans, m_dt, m_df, band_bottom_mhz(source)}) {
-        set_log_level(m_cfg.verbosity);
-        if (m_cfg.dedisp.device != dmt::Backend::kCPU &&
-            m_cfg.dedisp.nthreads > 1) {
-            spdlog::warn("Backend {} ignores nthreads ({}); using 1 host "
-                         "thread",
-                         dmt::to_string(m_cfg.dedisp.device),
-                         m_cfg.dedisp.nthreads);
-            m_cfg.dedisp.nthreads = 1;
-        }
+        engine::set_log_level(m_cfg.verbosity);
+        engine::clamp_gpu_threads(m_cfg.dedisp);
         m_max_delay = engine::plan_lag(m_engine.get_plan());
 #ifdef FROST_ENABLE_GPU
         if (m_exec.backend != dmt::Backend::kCPU) {
@@ -375,8 +358,8 @@ public:
         } else
 #endif
         {
-            m_profile.input_reserved_bytes =
-                m_block * m_stride * (m_cfg.async_io ? 2 : 1);
+            m_input_bytes = m_block * m_stride * (m_cfg.async_io ? 2 : 1);
+            m_profile.input_reserved_bytes = m_input_bytes;
         }
         const auto engine_memory        = m_engine.get_memory_usage();
         m_profile.engine_reported_bytes = engine_memory.total();
@@ -615,18 +598,23 @@ private:
             mask   = m_rfi.channel_mask();
             if (codes) {
                 quantise_waterfall(waterfall, m_codes);
+                m_profile.input_reserved_bytes =
+                    std::max(m_profile.input_reserved_bytes,
+                             m_input_bytes + m_codes.capacity());
             }
         }
-        m_profile.rfi_reserved_bytes =
-            std::max(m_profile.rfi_reserved_bytes, m_rfi.memory_usage());
+        SizeType rfi_bytes = m_rfi.memory_usage();
 #ifdef FROST_ENABLE_GPU
         if (m_device_rfi) {
+            rfi_bytes = m_device_rfi->host_memory_usage();
             const SizeType dev_rfi_bytes =
                 m_device_rfi->memory_usage() + m_raw_decode_bytes;
             m_profile.device_rfi_reserved_bytes =
                 std::max(m_profile.device_rfi_reserved_bytes, dev_rfi_bytes);
         }
 #endif
+        m_profile.rfi_reserved_bytes =
+            std::max(m_profile.rfi_reserved_bytes, rfi_bytes);
         log_rfi_report(report);
         // Replaced time samples carry data from elsewhere in every channel,
         // so a pulse crossing them loses that part of its signal.
@@ -700,6 +688,7 @@ private:
     std::vector<uint8_t> m_static_mask, m_fdmt_mask, m_active_fdmt_mask;
     // Host 8-bit codes of the waterfall (--waterfall-nbits 8 on the CPU).
     std::vector<uint8_t> m_codes;
+    SizeType m_input_bytes = 0; // gulp buffers, without m_codes
     dmt::algorithms::FDMTBoxcar m_engine;
     search::CandidatePostprocessPlan m_postprocess;
 #ifdef FROST_ENABLE_GPU

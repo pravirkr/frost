@@ -75,6 +75,37 @@ TEST_CASE("frost reports a bad --config instead of aborting", "[cli][robust]") {
     CHECK_THAT(missing.output, ContainsSubstring("frost: error"));
 }
 
+TEST_CASE("frost baseband takes one --config", "[cli][robust]") {
+    const auto dir = frost::test::unique_temp_dir("cli_two_cfg");
+    const auto cfg = (dir / "a.toml").string();
+    std::ofstream(cfg) << "[search]\ndetect_thresh = 7.0\n";
+    const auto two = run_frost("--config " + cfg + " baseband --config " + cfg +
+                               " --file x.raw --sideband lower --tsamp 10");
+    CHECK(two.status == 1);
+    CHECK_THAT(two.output, ContainsSubstring("--config"));
+}
+
+TEST_CASE("frost keeps an nsamps_gulp the config file sets to the default",
+          "[cli][robust]") {
+    const auto dir  = frost::test::unique_temp_dir("cli_gulp");
+    const auto fil  = small_filterbank(dir);
+    const auto args = "--file " + fil + " --output-dir " + dir.string() +
+                      " --dm-max 20 --boxcar-max 16 --memory-mib 100";
+    // The default gulp shrinks to fit; one that was asked for is refused.
+    const auto run = [&](const std::string& toml) {
+        const auto cfg = (dir / "gulp.toml").string();
+        std::ofstream(cfg) << toml << "[search]\nmax_candidates = 2000\n";
+        return run_frost("--config " + cfg + " " + args);
+    };
+    const auto automatic = run("");
+    INFO(automatic.output);
+    REQUIRE(automatic.status == 0);
+    const auto asked = run("nsamps_gulp = 262144\n");
+    INFO(asked.output);
+    CHECK(asked.status == 1);
+    CHECK_THAT(asked.output, ContainsSubstring("nsamps_gulp"));
+}
+
 TEST_CASE("frost rejects values that would never terminate or overflow",
           "[cli][robust]") {
     const auto dir = frost::test::unique_temp_dir("cli_bad");

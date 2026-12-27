@@ -126,3 +126,20 @@ TEST_CASE("config string loading preserves strict key and type checks",
             std::invalid_argument);
     }
 }
+
+TEST_CASE("config values must have their key's TOML type", "[config][robust]") {
+    using frost::config::PipelineConfig;
+    for (const char* bad :
+         {"async_io = 1", "nsamps_gulp = true", "nsamps_gulp = 4096.0",
+          "verbosity = true", "verbosity = 1.0", "verbosity = 4294967296",
+          "[search]\nboxcar_max = 64.0", "[search]\ncluster = 0",
+          "[dedisp]\ndm_max = true", "[rfi]\nzap_chans = [[false, true]]",
+          "[rfi]\nzap_chans = [[0.0, 3.0]]"}) {
+        INFO(bad);
+        CHECK_THROWS_AS(PipelineConfig::from_toml_string(bad),
+                        std::invalid_argument);
+    }
+    // A whole number is a valid float.
+    CHECK(PipelineConfig::from_toml_string("[dedisp]\ndm_max = 500")
+              .dedisp.dm_max == 500.0F);
+}

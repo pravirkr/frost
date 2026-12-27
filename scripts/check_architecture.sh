@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # Mechanical checks for the rules in docs/architecture.md.
 #
-# Usage: scripts/check_architecture.sh
-#   CXX=<compiler>     compiler for the standalone public-header check (default c++)
-#   BUILD_DIR=<dir>    configured build directory whose CPM packages supply includes
-#   SKIP_COMPILE=1     skip the standalone public-header check
+# The build checks that every public header compiles on its own
+# (frost_public_headers in tests/cpp/CMakeLists.txt).
 #
 # Exits non-zero and prints every violation found.
 
@@ -99,42 +97,6 @@ for h in $(find include/frost -mindepth 2 -name '*.hpp' | sort); do
     while IFS= read -r ns; do fail "$h: namespace $ns"; done < <(
         grep -oE '^namespace [A-Za-z_:]+' "$h" | awk '{print $2}' | grep -vxE "$ok")
 done
-
-# 7. Every public header compiles on its own.
-if [[ "${SKIP_COMPILE:-0}" != 1 ]]; then
-    section "public headers compile standalone"
-    cxx=${CXX:-c++}
-    inc_flags=()
-    build_dir=""
-    for cand in "${BUILD_DIR:-}" build build-ci-tidy build-ci build-release; do
-        if [[ -n "$cand" && -f "$cand/CMakeCache.txt" ]]; then
-            build_dir="$cand"
-            break
-        fi
-    done
-    if [[ -n "$build_dir" ]]; then
-        # CPM records where each package's sources are: build/_deps/<pkg>-src
-        # by default, or a CPM_SOURCE_CACHE directory (as in CI).
-        for pkg in dmt psrio fmt spdlog; do
-            src=$(sed -n "s/^CPM_PACKAGE_${pkg}_SOURCE_DIR:[A-Z]*=//p" "$build_dir/CMakeCache.txt")
-            src=${src:-$build_dir/_deps/${pkg}-src}
-            if [[ -d "$src/include" ]]; then
-                inc_flags+=(-isystem "$src/include")
-            fi
-        done
-    fi
-    if [[ -n "$build_dir" ]] || echo '#include <dmt/common/backend.hpp>' |
-        "$cxx" -std=c++20 -fsyntax-only -x c++ - >/dev/null 2>&1; then
-        for h in $(cd include && find frost -name '*.hpp' | sort); do
-            if ! out=$(echo "#include <$h>" |
-                "$cxx" -std=c++20 -fsyntax-only -Iinclude "${inc_flags[@]+"${inc_flags[@]}"}" -x c++ - 2>&1); then
-                fail "$h: $(echo "$out" | grep -m1 error)"
-            fi
-        done
-    else
-        echo "  (skipped standalone compile: configure a build directory or set BUILD_DIR)"
-    fi
-fi
 
 if [[ $status -eq 0 ]]; then
     echo "architecture checks passed"

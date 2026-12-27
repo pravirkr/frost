@@ -68,15 +68,14 @@ __global__ void refine_window(const float* samples,
     if (c >= nchans) {
         return;
     }
-    float l       = seed[c];
-    float s       = mad[c] * kMadToStd;
-    const bool ok = refine_bandpass(samples + c, m, nchans, l, s);
-    loc[c]        = l;
-    scale[c]      = s;
-    if (ok) {
-        inv[c] = 1.0F / s;
-    } else {
-        inv[c] = 0.0F;
+    float l         = seed[c];
+    float s         = mad[c] * kMadToStd;
+    const bool ok   = refine_bandpass(samples + c, m, nchans, l, s);
+    const float one = ok ? prepare::rfi::detail::inverse_scale(s) : 0.0F;
+    loc[c]          = l;
+    scale[c]        = one != 0.0F ? s : 0.0F;
+    inv[c]          = one;
+    if (one == 0.0F) {
         unmeasured[c] += 1;
     }
 }
@@ -87,7 +86,7 @@ void DeviceRfi::Impl::measure_bandpass(cudaStream_t q,
                                        int nchans,
                                        int row,
                                        prepare::rfi::RfiReport& report) {
-    const int nwin    = std::max(nsamps / as_int(m_window_len, "window"), 1);
+    const int nwin    = window_count(nsamps);
     const auto band_n = static_cast<std::size_t>(kMaxBandpass) *
                         static_cast<std::size_t>(nchans);
     fit(m_samples, band_n);
@@ -102,11 +101,11 @@ void DeviceRfi::Impl::measure_bandpass(cudaStream_t q,
         cudaMemsetAsync(raw(m_unmeasured), 0,
                         sizeof(int) * static_cast<std::size_t>(nchans), q));
 
-    const auto t         = Clock::now();
-    const int window_len = as_int(m_window_len, "window");
+    const auto t      = Clock::now();
+    const int win_len = window_len(nsamps);
     for (int w = 0; w < nwin; ++w) {
-        const int begin = w * window_len;
-        const int len   = (w + 1 == nwin) ? (nsamps - begin) : window_len;
+        const int begin = w * win_len;
+        const int len   = (w + 1 == nwin) ? (nsamps - begin) : win_len;
         const int m =
             static_cast<int>(frost::prepare::detail::largest_power_of_five_leq(
                 static_cast<SizeType>(std::min(kMaxBandpass, len))));
@@ -221,15 +220,15 @@ void DeviceRfi::Impl::channel_stats(cudaStream_t q,
                                     int nchans,
                                     int row,
                                     prepare::rfi::RfiReport& report) {
-    const auto t         = Clock::now();
-    const int window_len = as_int(m_window_len, "window");
-    const int nwin       = std::max(nsamps / window_len, 1);
+    const auto t      = Clock::now();
+    const int win_len = window_len(nsamps);
+    const int nwin    = window_count(nsamps);
     const auto cells =
         static_cast<std::size_t>(nwin) * static_cast<std::size_t>(nchans);
     fit(m_moments, cells);
     upload_mask(q);
     moment_sums<D><<<dim3(nwin, blocks_for(nchans)), kThreads, 0, q>>>(
-        raw(m_bytes), row, nsamps, nchans, window_len, nwin, m_clip, raw(m_loc),
+        raw(m_bytes), row, nsamps, nchans, win_len, nwin, m_clip, raw(m_loc),
         raw(m_inv), raw(m_mask), raw(m_moments));
     check_launch();
     copy_d2h(m_moments_host, raw(m_moments), static_cast<int>(cells), q);
@@ -420,8 +419,8 @@ SizeType DeviceRfi::Impl::scan(cudaStream_t q,
     const auto t = Clock::now();
     upload_mask(q);
     const SizeType static_good = m_mask_host.size() - count_zeros(m_mask_host);
-    const int window_len       = as_int(m_window_len, "window");
-    const int nwin             = std::max(nsamps / window_len, 1);
+    const int win_len          = window_len(nsamps);
+    const int nwin             = window_count(nsamps);
     std::vector<int> prefix;
     if (kspec) {
         prefix.assign(static_cast<std::size_t>(nchans) + 1, 0);
@@ -438,7 +437,7 @@ SizeType DeviceRfi::Impl::scan(cudaStream_t q,
         p.stride          = row;
         p.nsamps          = nsamps;
         p.nchans          = nchans;
-        p.window_len      = window_len;
+        p.window_len      = win_len;
         p.nwin            = nwin;
         p.clip            = m_clip;
         p.kspec           = kspec ? 1 : 0;
@@ -572,15 +571,15 @@ void DeviceRfi::Impl::chunk_sums(cudaStream_t q,
     const auto ns     = static_cast<SizeType>(nsamps);
     const int nchunks = static_cast<int>(prepare::rfi::detail::chunk_count(ns));
     const int chunk   = static_cast<int>(prepare::rfi::detail::chunk_rows(ns));
-    const int window_len = as_int(m_window_len, "window");
-    const int nwin       = std::max(nsamps / window_len, 1);
+    const int win_len = window_len(nsamps);
+    const int nwin    = window_count(nsamps);
     const auto cells =
         static_cast<std::size_t>(nchunks) * static_cast<std::size_t>(nchans);
     ChunkParams p{};
     p.stride     = row;
     p.nsamps     = nsamps;
     p.nchans     = nchans;
-    p.window_len = window_len;
+    p.window_len = win_len;
     p.nwin       = nwin;
     p.chunk      = chunk;
     p.nchunks    = nchunks;

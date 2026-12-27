@@ -84,7 +84,6 @@ function(frost_add_test_suite target suite)
                       FROST_PROJECT_VERSION="${PROJECT_VERSION}"
                       FROST_CLI_REFERENCE="${PROJECT_SOURCE_DIR}/docs/reference/cli.md"
   )
-  frost_enable_coverage(${target})
   # One OpenMP thread per test: CTest runs tests in parallel, and more
   # threads per test oversubscribe the cores. Tests that exercise threading
   # set their own count.
@@ -121,7 +120,5 @@ frost_add_test_suite(frost_internal_tests internal)
 # Aggregate target building both test suites.
 add_custom_target(frost_tests DEPENDS frost_api_tests frost_internal_tests)
 
-add_test(NAME architecture COMMAND env SKIP_COMPILE=1
-                                   ${PROJECT_SOURCE_DIR}/scripts/check_architecture.sh
-)
+add_test(NAME architecture COMMAND ${PROJECT_SOURCE_DIR}/scripts/check_architecture.sh)
 set_tests_properties(architecture PROPERTIES LABELS "cpu;architecture")

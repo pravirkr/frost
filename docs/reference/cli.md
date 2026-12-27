@@ -35,7 +35,7 @@ raw voltages is a subcommand with its own options: see
 | `--input-beam N` | `0` | `input.beam` | 0-based beam of a multi-beam HDF5 file. Ignored otherwise. |
 | `-k`, `--dada-key KEY` | | `input.dada_key` | PSRDADA ring-buffer key, hexadecimal, with or without `0x` (Linux). |
 | `--beam-dada-keys KEY...` | | | PSRDADA keys, one per beam, searched as several beams of one observation in one process, as `--beam-files` does. |
-| `--fswap`, `--no-fswap` | off | `input.fswap` | Reverse the channel order, searching the mirrored DM sweep. |
+| `--fswap`, `--no-fswap` | off | `input.fswap` | Read the channels in reverse order, with their frequencies. The same pulses are found at the same DMs. |
 
 See [Inputs](../user_guide/inputs.md).
 

@@ -39,9 +39,13 @@ template <typename C> void RFICleaner::Impl::measure_bandpass() {
             m, n);
 #pragma omp parallel for schedule(static)
         for (SizeType c = 0; c < n; ++c) {
-            if (detail::refine_bandpass(rows + c, m, n, loc[c], scale[c])) {
-                m_inv_scale[(w * n) + c] = 1.0F / scale[c];
-            } else {
+            const float inv =
+                detail::refine_bandpass(rows + c, m, n, loc[c], scale[c])
+                    ? detail::inverse_scale(scale[c])
+                    : 0.0F;
+            m_inv_scale[(w * n) + c] = inv;
+            if (inv == 0.0F) {
+                scale[c] = 0.0F;
                 ++m_unmeasured[c];
             }
         }

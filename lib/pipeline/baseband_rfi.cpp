@@ -417,15 +417,7 @@ public:
         for (const auto& g : gaps) {
             m_totals.samples_gap += g.count;
         }
-        // The view sees noise where the recorder lost samples.
-        if (!gaps.empty()) {
-            measure(start, valid, gaps);
-            fill_staging(start, gaps);
-        }
-        auto t = Clock::now();
-        run_view(stream);
-        m_totals.view_s += seconds_since(t);
-
+        m_totals.last       = {};
         const auto row_step = m_geom.tscrunch * m_geom.hop;
         const auto overlap  = m_geom.n_v - m_geom.hop;
         SizeType rows       = m_geom.rows;
@@ -434,8 +426,17 @@ public:
                        ? std::min(rows, (valid - overlap) / row_step)
                        : 0;
         }
-        t = Clock::now();
         if (rows > 0) {
+            // The view sees noise where the recorder lost samples.
+            if (!gaps.empty()) {
+                measure(start, valid, gaps);
+                fill_staging(start, gaps);
+            }
+            auto t = Clock::now();
+            run_view(stream);
+            m_totals.view_s += seconds_since(t);
+
+            t                 = Clock::now();
             const auto nchans = m_fb.get_nchans();
             m_cleaner.execute({reinterpret_cast<std::uint8_t*>(m_view.data()),
                                rows * nchans * sizeof(float)});
@@ -466,12 +467,12 @@ public:
                 m_flagged.push_back(std::move(entry));
                 ++m_totals.blocks_chan_rfi;
             }
+            m_totals.clean_s += seconds_since(t);
         }
-        m_totals.clean_s += seconds_since(t);
         m_totals.rows += rows;
         ++m_totals.blocks;
         merge_spans(m_spans);
-        t = Clock::now();
+        const auto t = Clock::now();
         if (!m_spans.empty()) {
             measure(start, valid, m_spans);
         }

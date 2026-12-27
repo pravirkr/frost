@@ -10,7 +10,7 @@
 # postbuild or all after printing the combined summary (for parallel lint job).
 #
 # Usage:
-#   LLVM_VERSION=23 BUILD_DIR=build-ci-tidy scripts/ci_static_analysis.sh
+#   LLVM_VERSION=23 JOBS=4 BUILD_DIR=build-ci-tidy scripts/ci_static_analysis.sh
 
 set -uo pipefail
 
@@ -19,6 +19,7 @@ BUILD_DIR=${BUILD_DIR:-build-ci-tidy}
 PHASE=${PHASE:-all}
 CI_AGGREGATE=${CI_AGGREGATE:-0}
 FAILURES_FILE=${FAILURES_FILE:-}
+JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 
 pick_tool() {
     if command -v "$1-${LLVM_VERSION}" >/dev/null 2>&1; then
@@ -28,13 +29,8 @@ pick_tool() {
     fi
 }
 
-cpu_jobs() {
-    nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4
-}
-
 CLANG_TIDY=$(pick_tool clang-tidy)
 RUN_CLANG_TIDY=$(pick_tool run-clang-tidy)
-ARCH_CXX=$(pick_tool clang++)
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
@@ -62,33 +58,15 @@ run_step() {
 }
 
 run_prebuild() {
-    run_step "architecture (docs/architecture.md, standalone header compile)" \
-        env CXX="$ARCH_CXX" BUILD_DIR="$BUILD_DIR" scripts/check_architecture.sh
-
-    local pre_commit_hooks=(
-        trailing-whitespace
-        end-of-file-fixer
-        mixed-line-ending
-        check-yaml
-        check-toml
-        check-merge-conflict
-        check-added-large-files
-        check-case-conflict
-        clang-format
-        cmake-format
-        cmake-lint
-    )
-
-    for hook in "${pre_commit_hooks[@]}"; do
-        run_step "pre-commit:${hook}" pre-commit run "$hook" --all-files
-    done
+    run_step "architecture (docs/architecture.md)" scripts/check_architecture.sh
+    run_step "pre-commit" env SKIP=check-architecture pre-commit run --all-files
 }
 
 run_postbuild() {
     run_step "clang-tidy" \
         "$RUN_CLANG_TIDY" -quiet -p "$BUILD_DIR" \
         -clang-tidy-binary "$CLANG_TIDY" \
-        -warnings-as-errors='*' -j "$(cpu_jobs)" \
+        -warnings-as-errors='*' -j "$JOBS" \
         "$repo_root/(lib|tests|applications)/"
 }
 

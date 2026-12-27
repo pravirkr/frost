@@ -211,9 +211,9 @@ struct PipelineConfig {
      * settings must be complete and valid, and every intensity-only
      * setting (nsamps_gulp, sub-band search, 8-bit waterfall, trapezoids,
      * PSRFITS/PSRDADA input, DM-grid tolerances, channel zaps, per-gulp
-     * files) must keep its default, so a config file cannot set one that
-     * the baseband search would silently ignore. `validate()` refuses a
-     * non-default [baseband] in turn. */
+     * files, cell-level RFI fills and filters) must keep its default, so a
+     * config file cannot set one that the baseband search would silently
+     * ignore. `validate()` refuses a non-default [baseband] in turn. */
     void validate_baseband() const;
 
     // Sanity ceilings that keep size arithmetic far from SizeType overflow.

@@ -37,7 +37,7 @@ DeviceRfi::Impl::Impl(dmt::Backend backend,
     if (device_id < 0) {
         throw std::invalid_argument("device_id must be >= 0");
     }
-    validate(baseline_length);
+    prepare::rfi::detail::validate_cleaner(m_cfg, layout, baseline_length);
     FROST_CUDA_CHECK(cudaSetDevice(device_id));
     const double window_samples =
         static_cast<double>(baseline_length) / layout.tsamp;
@@ -244,6 +244,17 @@ SizeType DeviceRfi::Impl::memory_usage() const noexcept {
            m_first_bad.capacity() * sizeof(unsigned long long);
 }
 
+SizeType DeviceRfi::Impl::host_memory_usage() const noexcept {
+    const auto sum = [](const auto&... v) {
+        return ((v.capacity() * sizeof(*v.data())) + ...);
+    };
+    return sum(m_static, m_mask_host, m_flagged_host, m_sdet_host, m_cmin_host,
+               m_cmax_host, m_unmeasured_host, m_moments_host, m_scale_host,
+               m_rowstd_host, m_kspec_whole_host, m_zdot_sums_host,
+               m_kchan_pos_host, m_kchan_neg_host, m_clip_mean_host,
+               m_clip_inv_host);
+}
+
 void DeviceRfi::Impl::upload_mask(cudaStream_t q) {
     fit(m_mask, m_mask_host.size());
     if (m_mask_host.empty()) {
@@ -272,20 +283,11 @@ void DeviceRfi::Impl::clean(cudaStream_t q,
     build_flags(q, nsamps, nchans, static_good, time_flags, report);
 
     apply<D>(q, nsamps, block, nchans, row, time_flags, report);
-}
-
-void DeviceRfi::Impl::validate(float baseline_length) const {
-    m_cfg.validate();
-    prepare::rfi::detail::validate_layout(m_layout, baseline_length);
-    const auto& l = m_layout;
-    if ((m_cfg.zero_dm != prepare::rfi::ZeroDMMode::kOff || m_cfg.equalize) &&
-        !is_floating(l.dtype) && bits_of(l.dtype) < 8) {
-        throw std::invalid_argument(
-            "DeviceRfi: zero_dm and equalize need >= 8-bit data");
-    }
-    if (!m_cfg.zap_freqs.empty() && l.df == 0.0) {
-        throw std::invalid_argument(
-            "DeviceRfi: zap_freqs needs the channel spacing (df)");
+    if (m_transform) {
+        // Here, not when the waterfall is asked for: a following short block
+        // is calibrated with it either way.
+        measure_output(q, nchans, block, nsamps, m_layout.df < 0.0);
+        FROST_CUDA_CHECK(cudaStreamSynchronize(q));
     }
 }
 
@@ -310,7 +312,7 @@ void DeviceRfi::Impl::build_flags(cudaStream_t q,
                                   std::vector<uint8_t>& time_flags,
                                   prepare::rfi::RfiReport& report) {
     const auto t   = Clock::now();
-    const int nwin = std::max(nsamps / as_int(m_window_len, "window"), 1);
+    const int nwin = window_count(nsamps);
     if (static_good > 0) {
         for (int c = 0; c < nchans; ++c) {
             if (m_mask_host[static_cast<std::size_t>(c)] == 0 ||
@@ -387,6 +389,10 @@ void DeviceRfi::Impl::build_flags(cudaStream_t q,
 
 SizeType DeviceRfi::memory_usage() const noexcept {
     return m_impl->memory_usage();
+}
+
+SizeType DeviceRfi::host_memory_usage() const noexcept {
+    return m_impl->host_memory_usage();
 }
 
 DeviceRfi::DeviceRfi(dmt::Backend backend,

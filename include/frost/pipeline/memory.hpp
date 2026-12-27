@@ -53,8 +53,7 @@ SizeType available_host_memory(const std::filesystem::path& proc_root,
                                const std::filesystem::path& cgroup_root);
 
 struct MemoryCheck {
-    MemoryEstimate estimate; // the selected backend's pool
-    SizeType requested_bytes = 0;
+    MemoryEstimate estimate;      // the selected backend's pool
     SizeType available_bytes = 0; // 0: unknown, nothing was enforced
     // GPU runs only: host memory of the run (raw input, host RFI, plan
     // tables, candidates) and the host memory available (0: unknown).

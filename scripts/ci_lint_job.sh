@@ -5,16 +5,15 @@ set -uo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
 
-FAILURES_FILE="${repo_root}/.ci-static-failures"
+FAILURES_FILE=$(mktemp "${TMPDIR:-/tmp}/frost-ci-static-failures.XXXXXX")
+trap 'rm -f "$FAILURES_FILE"' EXIT
 export FAILURES_FILE
 export CI_AGGREGATE=1
 export LLVM_VERSION="${LLVM_VERSION:-23}"
 export BUILD_DIR="${BUILD_DIR:-build-ci-tidy}"
 
-: >"$FAILURES_FILE"
-
-jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-cmake --build --preset ci-tidy --parallel "$jobs" &
+export JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+cmake --build --preset ci-tidy --parallel "$JOBS" &
 build_pid=$!
 
 PHASE=prebuild scripts/ci_static_analysis.sh

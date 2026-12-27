@@ -69,7 +69,6 @@ jobs:
           cmake --preset ci -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
           cmake --build --preset ci --parallel 4
           ctest --preset ci --parallel 4
-          CXX="$CXX" BUILD_DIR=build-ci scripts/check_architecture.sh
           ccache --show-stats
       - name: Save the CPM source cache
         if: ${{ !cancelled() && steps.cpm.outputs.cache-hit != 'true' }}

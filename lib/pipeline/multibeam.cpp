@@ -7,7 +7,6 @@
 
 #include <fmt/format.h>
 #include <omp.h>
-#include <spdlog/spdlog.h>
 
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/multibeam.hpp>
@@ -92,11 +91,14 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
     }
     out.configs.reserve(nbeams);
     out.checks.reserve(nbeams);
+    auto base = cfg;
+    engine::clamp_gpu_threads(base.dedisp);
     SizeType gulp = 0;
     for (SizeType k = 0; k < nbeams; ++k) {
-        auto beam_cfg             = cfg;
-        beam_cfg.dedisp.nthreads  = engine::effective_threads(cfg.dedisp);
+        auto beam_cfg             = base;
         beam_cfg.memory_limit_mib = share_mib;
+        // The beam's Pipeline raises max_candidates the same way: plan for it.
+        (void)resolve_search_capacity(beam_cfg, *sources[k]);
         beam_cfg.output.output_dir =
             (std::filesystem::path(cfg.output.output_dir) /
              fmt::format("beam{}", k + 1))
@@ -145,13 +147,9 @@ public:
                     "frost: every beam must use the same device backend");
             }
         }
-        if (configs[0].dedisp.device != dmt::Backend::kCPU &&
-            max_requested > 1) {
-            spdlog::warn("Backend {} ignores nthreads ({}); using 1 host "
-                         "thread",
-                         dmt::to_string(configs[0].dedisp.device),
-                         max_requested);
-        }
+        auto dedisp     = configs[0].dedisp;
+        dedisp.nthreads = max_requested;
+        engine::clamp_gpu_threads(dedisp);
         const auto split = split_threads(configs[0].dedisp, sources.size());
         m_outer_threads  = split.outer;
         m_inner_threads  = split.inner;

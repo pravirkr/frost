@@ -263,6 +263,23 @@ SizeType device_rfi_chunk_bytes(const config::PipelineConfig& cfg,
         per_cell);
 }
 
+// Calibration windows in `gulp`, as both RFI backends count them.
+SizeType rfi_windows(const config::PipelineConfig& cfg,
+                     const psrio::BlockSource& source,
+                     SizeType gulp) {
+    const auto window = std::max<SizeType>(
+        5, static_cast<SizeType>(std::min(
+               static_cast<double>(gulp),
+               static_cast<double>(cfg.baseline_length) / source.tsamp())));
+    return std::max<SizeType>(1, gulp / window);
+}
+
+// Whether RFI takes per-window channel moments.
+bool channel_moments(const prepare::rfi::RfiConfig& rfi) {
+    return rfi.moments.enabled || rfi.iqrm.enabled ||
+           rfi.kadane_channel.enabled;
+}
+
 DeviceOwned device_owned(const config::PipelineConfig& cfg,
                          const psrio::BlockSource& source,
                          SizeType gulp) {
@@ -287,20 +304,15 @@ DeviceOwned device_owned(const config::PipelineConfig& cfg,
                 : 0;
     const SizeType rfi_per_sample = saturating_add(
         source.bytes_per_sample(), 48 + (chunked ? 0 : poly_per_sample));
-    // Three sampled-bandpass work arrays.
-    const auto window = std::max<SizeType>(
-        5, static_cast<SizeType>(std::min(
-               static_cast<double>(gulp),
-               static_cast<double>(cfg.baseline_length) / source.tsamp())));
-    const auto windows = std::max<SizeType>(1, gulp / window);
+    const auto windows = rfi_windows(cfg, source, gulp);
     // Per window and channel: bandpass loc, scale and inverse scale, the
     // output calibration, the clipped moments and, when channel statistics
     // are on, the moment sums.
-    const bool moments = cfg.rfi.moments.enabled || cfg.rfi.iqrm.enabled ||
-                         cfg.rfi.kadane_channel.enabled;
     const SizeType per_cell =
-        (7 * sizeof(float)) +
-        (moments ? sizeof(prepare::rfi::detail::MomentSums) : 0);
+        (7 * sizeof(float)) + (channel_moments(cfg.rfi)
+                                   ? sizeof(prepare::rfi::detail::MomentSums)
+                                   : 0);
+    // Three sampled-bandpass work arrays, then the tables per window.
     SizeType rfi_tables = saturating_add(
         saturating_add(
             saturating_mul(nchans, (SizeType{3} * 3125 * sizeof(float)) + 64),
@@ -343,33 +355,45 @@ MemoryEstimate gpu_host_estimate(const config::PipelineConfig& cfg,
                                  SizeType gulp,
                                  SizeType engine_bytes) {
     MemoryEstimate est;
+    const auto nchans    = static_cast<SizeType>(source.nchans());
+    SizeType fixed_input = 0; // the part of the input a longer gulp keeps
     if (const auto raw = detail::psrfits_raw_layout(source)) {
         // GPU raw PSRFITS path streams through a small pinned chunk ring
         // (1 or 2 chunks) instead of holding whole float32 gulps on the host.
-        const SizeType slots = cfg.async_io ? 2 : 1;
-        est.input_bytes      = saturating_add(
-            saturating_mul(slots, detail::psrfits_raw_chunk_bytes(*raw, gulp)),
-            4 * kMiB);
+        const SizeType chunk = detail::psrfits_raw_chunk_bytes(*raw, gulp);
+        const SizeType ring  = saturating_mul(cfg.async_io ? 2 : 1, chunk);
+        est.input_bytes      = saturating_add(ring, 4 * kMiB);
+        const bool full =
+            detail::psrfits_raw_chunk_bytes(*raw, gulp + 1) == chunk;
+        fixed_input = full ? est.input_bytes : 4 * kMiB;
     } else {
         const SizeType raw_per_sample =
             saturating_mul(cfg.async_io ? 2 : 1, source.bytes_per_sample());
         est.input_bytes = saturating_mul(raw_per_sample, gulp);
     }
     // RFI runs on the device; the host keeps only the downloaded reductions
-    // (per-sample series and flags, chunk tables).
-    est.rfi_bytes =
+    // (per-sample series and flags, chunk tables, and per window and channel
+    // the moment sums, scale and clipped moments of the channel statistics).
+    const SizeType per_cell =
+        channel_moments(cfg.rfi)
+            ? sizeof(prepare::rfi::detail::MomentSums) + sizeof(float) +
+                  (cfg.rfi.kadane_channel.enabled ? 2 * sizeof(float) : 0)
+            : 0;
+    est.rfi_bytes = saturating_add(
         saturating_add(saturating_mul(gulp, 16),
-                       device_rfi_chunk_bytes(
-                           cfg, static_cast<SizeType>(source.nchans()), gulp));
+                       device_rfi_chunk_bytes(cfg, nchans, gulp)),
+        saturating_mul(saturating_mul(rfi_windows(cfg, source, gulp), nchans),
+                       per_cell));
     // dmt's host bytes (plan copies, result storage) and plan tables, from
     // the caller.
     est.fdmt_bytes = engine_bytes;
     est.postprocess_bytes =
         search::CandidatePostprocessPlan::estimate_memory(cfg.search);
-    const SizeType grows =
-        saturating_add(est.input_bytes, est.rfi_bytes); // with the gulp
-    const SizeType fixed = saturating_add(
-        kFixedBase, saturating_add(est.fdmt_bytes, est.postprocess_bytes));
+    const SizeType grows = saturating_add(est.input_bytes - fixed_input,
+                                          est.rfi_bytes); // with the gulp
+    const SizeType fixed =
+        saturating_add(saturating_add(kFixedBase, fixed_input),
+                       saturating_add(est.fdmt_bytes, est.postprocess_bytes));
     est.per_sample_bytes = gulp ? saturating_add(grows, grows / 10) / gulp : 0;
     est.fixed_bytes      = saturating_add(fixed, fixed / 10);
     est.total_bytes =
@@ -703,12 +727,17 @@ private:
                            saturating_add(e.fdmt_bytes, e.postprocess_bytes));
         e.reserve_bytes = saturating_sub(e.total_bytes, components);
         // Bytes per gulp sample (frost's buffers, from the slope between
-        // this gulp and half of it) and the rest.
-        const SizeType half = gulp / 2;
-        const SizeType slope =
-            gulp > 1 ? saturating_sub(mine, owned(half)) / (gulp - half) : 0;
-        e.per_sample_bytes = slope;
-        e.fixed_bytes      = saturating_sub(
+        // this gulp and twice it: a buffer that is full by now no longer
+        // grows) and the rest. dmt's CPU engine also stages each block.
+        const SizeType growth = saturating_sub(owned(2 * gulp), mine);
+        const SizeType staged =
+            m_device ? 0
+                     : m_nchans * (m_cfg.search.waterfall_nbits == 8
+                                       ? SizeType{1}
+                                       : sizeof(float));
+        e.per_sample_bytes =
+            saturating_add(gulp > 0 ? growth / gulp : 0, staged);
+        e.fixed_bytes = saturating_sub(
             e.total_bytes, saturating_mul(e.per_sample_bytes, gulp));
         if (m_device) {
             out.host = gpu_host_estimate(m_cfg, m_source, gulp, engine_host);
@@ -779,7 +808,9 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
         }
     };
 
-    auto requested = planner.plan(cfg.nsamps_gulp);
+    // `cfg` changes only on return: a refused run keeps its gulp.
+    SizeType gulp  = cfg.nsamps_gulp;
+    auto requested = planner.plan(gulp);
     // For a default sub-band gulp, keep 262144 when it fits comfortably
     // (<= 50% of the pool and within host memory): short gulps multiply
     // per-call candidate emissions into host clustering on RFI-heavy bands.
@@ -802,24 +833,25 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
                 ? round_up_gulp(static_cast<SizeType>(baseline_samps))
                 : cfg.nsamps_gulp;
         const SizeType target = std::max(floor, min_baseline);
-        if (target < cfg.nsamps_gulp) {
-            cfg.nsamps_gulp   = target;
-            out.gulp_used     = target;
-            out.subband_floor = true;
-            requested         = planner.plan(cfg.nsamps_gulp);
+        if (target < gulp) {
+            gulp      = target;
+            requested = planner.plan(gulp);
         }
     }
-    record(requested);
-    out.requested_bytes = requested.estimate.total_bytes;
     // An unknown pool is not enforced: do not guess.
     const bool device_ok = out.available_bytes == 0 || requested.fits;
     if (device_ok && host_ok(requested)) {
+        record(requested);
+        out.subband_floor = gulp < cfg.nsamps_gulp;
+        out.gulp_used     = gulp;
+        cfg.nsamps_gulp   = gulp;
         return out;
     }
     // Host memory of a GPU run may shorten a default gulp but never refuses
     // a run: an explicit gulp, or one already at the floor, is reported in
     // `host_exceeded` for the caller to warn about.
     if (device_ok && !gulp_is_default) {
+        record(requested);
         out.host_exceeded = true;
         return out;
     }
@@ -838,7 +870,7 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
         requested.fits ? fmt::format("estimated {} memory {}", pool_name,
                                      gib(requested.estimate.total_bytes))
                        : fmt::format("{} memory", pool_name),
-        source.nchans(), ndm, cfg.nsamps_gulp, gib(planner.room()),
+        source.nchans(), ndm, gulp, gib(planner.room()),
         gib(out.available_bytes),
         requested.why.empty() ? std::string{}
                               : fmt::format(": {}", requested.why));
@@ -853,9 +885,9 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
             "fits{}. Reduce dm_max or boxcar_max, use fewer channels, or use a "
             "larger machine (or raise --memory-mib)",
             what, min_gulp, delay, cfg.search.boxcar_max,
-            smallest(gulp_is_default ? min_gulp : cfg.nsamps_gulp)));
+            smallest(gulp_is_default ? min_gulp : gulp)));
     }
-    SizeType guess = cfg.nsamps_gulp;
+    SizeType guess = gulp;
     if (out.available_bytes != 0) {
         guess =
             std::min(guess, max_gulp_within(at_floor.estimate, planner.room()));
@@ -867,12 +899,6 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
     }
     guess = std::max(min_gulp, (guess / kGulpRounding) * kGulpRounding);
 
-    if (!gulp_is_default) {
-        throw std::runtime_error(fmt::format(
-            "{}; the largest nsamps_gulp that fits is about {}{} (or reduce "
-            "dm_max)",
-            what, guess, smallest(cfg.nsamps_gulp)));
-    }
     GulpPlan chosen = at_floor;
     SizeType used   = min_gulp;
     for (int attempt = 0; attempt < 6 && guess > min_gulp; ++attempt) {
@@ -885,6 +911,12 @@ MemoryCheck check_memory(config::PipelineConfig& cfg,
         }
         guess = std::max(min_gulp, ((guess - (guess / 10)) / kGulpRounding) *
                                        kGulpRounding);
+    }
+    if (!gulp_is_default) {
+        throw std::runtime_error(fmt::format(
+            "{}; the largest nsamps_gulp that fits is about {}{} (or reduce "
+            "dm_max)",
+            what, used, smallest(gulp)));
     }
     // The device fits at the floor; host memory may still not.
     out.host_exceeded = !host_ok(chosen);

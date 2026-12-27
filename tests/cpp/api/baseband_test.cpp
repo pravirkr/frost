@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -19,6 +20,8 @@
 #include <dmt/common/types.hpp>
 #include <dmt/utils/simulate.hpp>
 #include <psrio/baseband.hpp>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 #include <toml++/toml.h>
 
 #include <frost/common/config.hpp>
@@ -215,6 +218,21 @@ TEST_CASE("baseband settings are required, validated and kept apart",
     intensity               = cfg;
     intensity.rfi.zap_chans = {{0, 3}};
     CHECK_THROWS_AS(intensity.validate_baseband(), std::invalid_argument);
+    // RFI settings the zero-DM view would ignore, and the per-gulp beam name.
+    using Change = void (*)(PipelineConfig&);
+    for (const auto change :
+         {Change{[](auto& c) { c.output.beam = 2; }}, Change{[](auto& c) {
+              c.rfi.fill = frost::prepare::rfi::FillMode::kNoise;
+          }},
+          Change{[](auto& c) {
+              c.rfi.zero_dm = frost::prepare::rfi::ZeroDMMode::kPoly;
+          }},
+          Change{[](auto& c) { c.rfi.zero_dm_degree = 3; }},
+          Change{[](auto& c) { c.rfi.kadane_channel.enabled = true; }}}) {
+        intensity = cfg;
+        change(intensity);
+        CHECK_THROWS_AS(intensity.validate_baseband(), std::invalid_argument);
+    }
     auto range                = cfg;
     range.baseband.freq_range = frost::prepare::rfi::FrequencyRange{900, 700};
     CHECK_THROWS_AS(range.validate_baseband(), std::invalid_argument);
@@ -484,6 +502,51 @@ TEST_CASE("baseband pending overflow names the baseband remedies",
         Catch::Matchers::ContainsSubstring("--max-pending-candidates") &&
             Catch::Matchers::ContainsSubstring("--boxcar-max") &&
             !Catch::Matchers::ContainsSubstring("nsamps_gulp"));
+}
+
+TEST_CASE("a baseband pipeline applies its verbosity and accounts for RFI",
+          "[baseband][profile]") {
+    const auto level = spdlog::get_level();
+    const auto root  = frost::test::unique_temp_dir("baseband_profile");
+    auto source      = make_source(simulate({0.45}), {8});
+    auto cfg         = base_config(root);
+    cfg.verbosity    = 2;
+    frost::pipeline::BasebandPipeline pipeline(cfg, source);
+    const auto set = spdlog::get_level();
+    spdlog::set_level(level);
+    CHECK(set == spdlog::level::debug);
+    const auto planned = pipeline.profile().rfi_reserved_bytes;
+    while (!pipeline.finished())
+        (void)pipeline.execute();
+    // The cleaner allocates its workspace on its first block.
+    CHECK(pipeline.profile().rfi_reserved_bytes > planned);
+    CHECK(pipeline.profile().rfi_apply_s > 0.0);
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("a baseband GPU run warns that it ignores nthreads",
+          "[baseband][gpu]") {
+    dmt::Backend gpu = dmt::Backend::kCPU;
+    for (const auto backend : dmt::available_backends()) {
+        if (backend != dmt::Backend::kCPU)
+            gpu = backend;
+    }
+    if (gpu == dmt::Backend::kCPU)
+        SKIP("no CUDA or HIP backend in this build");
+    const auto root     = frost::test::unique_temp_dir("baseband_threads");
+    auto source         = make_source(simulate({0.45}), {8});
+    auto cfg            = base_config(root);
+    cfg.dedisp.device   = gpu;
+    cfg.dedisp.nthreads = 4;
+    std::ostringstream log;
+    const auto previous = spdlog::default_logger();
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>(
+        "baseband", std::make_shared<spdlog::sinks::ostream_sink_mt>(log)));
+    const frost::pipeline::BasebandPipeline pipeline(cfg, source);
+    spdlog::set_default_logger(previous);
+    CHECK(pipeline.profile().threads == 1);
+    CHECK(log.str().find("ignores nthreads (4)") != std::string::npos);
+    std::filesystem::remove_all(root);
 }
 
 TEST_CASE("baseband search on a GPU matches the CPU",

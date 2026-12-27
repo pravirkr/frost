@@ -1264,6 +1264,9 @@ TEST_CASE(
     bad.tsamp = std::ldexp(1.0, -std::numeric_limits<SizeType>::digits);
     rejects(bad); // exact upper boundary of the unsigned conversion
     rejects(valid, std::numeric_limits<float>::max());
+    bad       = valid;
+    bad.dtype = static_cast<DataType>(127);
+    rejects(bad); // no bit width to divide by
     bad        = valid;
     bad.nchans = std::numeric_limits<SizeType>::max() / 32 + 1;
     bad.dtype  = DataType::kFloat32;
@@ -1276,6 +1279,56 @@ TEST_CASE(
     long_samples.tsamp = std::numeric_limits<double>::max();
     CHECK_NOTHROW(RFICleaner(RfiConfig{}, long_samples, 1));
     CHECK_NOTHROW(RFICleaner::estimate_memory(RfiConfig{}, long_samples, 1, 1));
+}
+
+TEST_CASE("RFI construction and memory planning share their cross-checks",
+          "[rfi][contracts][memory]") {
+    BlockLayout layout;
+    layout.nchans      = 8;
+    layout.max_nsamps  = 512;
+    layout.dtype       = DataType::kUInt8;
+    layout.tsamp       = 0.001;
+    layout.f0          = 1400;
+    layout.df          = -1;
+    const auto rejects = [](const RfiConfig& cfg, const BlockLayout& l) {
+        CHECK_THROWS_AS(RFICleaner(cfg, l, 1.0F), std::invalid_argument);
+        CHECK_THROWS_AS(RFICleaner::estimate_memory(cfg, l, 1.0F, 1),
+                        std::invalid_argument);
+    };
+    auto packed  = layout;
+    packed.dtype = DataType::kUInt4;
+    RfiConfig zero_dm;
+    zero_dm.zero_dm = ZeroDMMode::kPoly;
+    rejects(zero_dm, packed);
+    auto no_spacing = layout;
+    no_spacing.df   = 0.0;
+    RfiConfig zap;
+    zap.zap_freqs = {{1390.0, 1395.0}};
+    rejects(zap, no_spacing);
+    RfiConfig kadane;
+    kadane.kadane_spectrum.enabled = true;
+    rejects(kadane, no_spacing);
+}
+
+TEST_CASE("a rejected block leaves RFICleaner's state and output alone",
+          "[rfi][contracts]") {
+    const auto b      = make_noise(4096, 8, 517);
+    const auto packed = pack(b, DataType::kFloat32);
+    RFICleaner cleaner(quiet(), layout_for(b, DataType::kFloat32), 1.0F);
+    auto full = packed;
+    cleaner.execute_normalized(full);
+    auto bad                     = packed;
+    const std::uint32_t nan_bits = 0x7FC00000U;
+    std::memcpy(bad.data() + 40, &nan_bits, sizeof(nan_bits));
+    std::vector<uint8_t> out(bad.size(), 7);
+    CHECK_THROWS_AS(cleaner.execute(std::span<const uint8_t>(bad), out),
+                    std::invalid_argument);
+    CHECK(std::ranges::all_of(out, [](uint8_t v) { return v == 7; }));
+    CHECK_THROWS_AS(cleaner.execute(std::span<uint8_t>(bad)),
+                    std::invalid_argument);
+    auto tail = packed;
+    cleaner.execute_normalized(tail, 16);
+    CHECK(cleaner.report().calibration_reused);
 }
 
 TEST_CASE("RFI planning bounds persistent workspace and scales with geometry",

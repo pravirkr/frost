@@ -32,7 +32,7 @@ cmake/
   frostDependencies.cmake       pinned dependencies
   frostInstall.cmake            installation and package exports
 scripts/
-  check_architecture.sh         mechanical boundary and header checks
+  check_architecture.sh         mechanical boundary checks
   ci_static_analysis.sh         pre-commit, architecture and clang-tidy runner
   ci_lint_job.sh                parallel ci-tidy build and static analysis
 tests/
@@ -67,9 +67,10 @@ CITATION.cff                    software citation
   White-box tests get it through `frost::internal`, which is never installed
   or exported. Downstream users link `frost::frost` only.
 - API tests never include `lib/...` headers or use backend macros.
-- `scripts/check_architecture.sh` (also run with `SKIP_COMPILE=1` in
-  pre-commit and the `architecture` CTest case) enforces these rules and
-  compiles every public header standalone when a build directory is present.
+- `scripts/check_architecture.sh` (also run by pre-commit and the
+  `architecture` CTest case) enforces these rules. The test build compiles
+  every public header standalone against the public link interface
+  (`frost_public_headers`).
 
 ## Code
 

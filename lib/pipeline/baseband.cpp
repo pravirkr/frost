@@ -193,9 +193,8 @@ private:
     static config::PipelineConfig validated(const config::PipelineConfig& c) {
         c.validate_baseband();
         auto out = c;
-        if (out.dedisp.device != dmt::Backend::kCPU) {
-            out.dedisp.nthreads = 1;
-        }
+        engine::set_log_level(out.verbosity);
+        engine::clamp_gpu_threads(out.dedisp);
         return out;
     }
 
@@ -512,6 +511,10 @@ private:
         m_profile.rfi_moments_s += totals.last.t_moments;
         m_profile.rfi_scan_s += totals.last.t_scan;
         m_profile.rfi_flags_s += totals.last.t_flags;
+        m_profile.rfi_apply_s += totals.last.t_apply;
+        // The cleaner sizes its workspace on the first block.
+        m_profile.rfi_reserved_bytes =
+            std::max(m_profile.rfi_reserved_bytes, m_rfi->memory().host);
         log_analysis(totals, valid);
     }
 

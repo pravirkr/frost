@@ -285,10 +285,9 @@ void DeviceRfi::Impl::apply(cudaStream_t q,
                             int row,
                             const std::vector<uint8_t>& time_flags,
                             prepare::rfi::RfiReport& report) {
-    const auto t         = Clock::now();
-    const int window_len = as_int(m_window_len, "window");
-    const int nwin       = std::max(nsamps / window_len, 1);
-    const bool flip      = m_layout.df < 0.0;
+    const auto t    = Clock::now();
+    const int nwin  = window_count(nsamps);
+    const bool flip = m_layout.df < 0.0;
     std::vector<int> flagged;
     for (int s = 0; s < nsamps; ++s) {
         if (time_flags[static_cast<std::size_t>(s)] != 0) {
@@ -328,7 +327,7 @@ void DeviceRfi::Impl::apply(cudaStream_t q,
     p.nchans      = nchans;
     p.capacity    = block;
     p.flip        = flip ? 1 : 0;
-    p.window_len  = window_len;
+    p.window_len  = window_len(nsamps);
     p.nwin        = nwin;
     p.clip        = m_clip;
     p.narrow      = m_narrow ? 1 : 0;
@@ -343,7 +342,8 @@ void DeviceRfi::Impl::apply(cudaStream_t q,
     p.eq_loc      = m_eq_loc;
     p.eq_scale    = m_eq_scale;
     p.chan_radius = as_int(m_chan_radius, "chan radius");
-    p.time_radius = as_int(m_time_radius, "time radius");
+    p.time_radius = static_cast<int>(
+        std::min(m_time_radius, static_cast<SizeType>(nsamps)));
     p.seed        = m_cfg.seed;
     p.block_index = m_block_index;
     p.loc_all     = raw(m_loc);
@@ -477,15 +477,14 @@ __global__ void output_moments(const float* data,
 
 void DeviceRfi::Impl::measure_output(
     cudaStream_t q, int nchans, int capacity, int valid, bool flip) {
-    const int window_len = as_int(m_window_len, "window");
-    const int nwin       = std::max(valid / window_len, 1);
+    const int nwin = window_count(valid);
     const auto cells =
         static_cast<std::size_t>(nwin) * static_cast<std::size_t>(nchans);
     fit(m_out_loc, cells);
     fit(m_out_scale, cells);
     output_moments<<<dim3(nwin, nchans), kThreads, 0, q>>>(
-        raw(m_normalized), nchans, capacity, valid, flip ? 1 : 0, window_len,
-        nwin, raw(m_out_loc), raw(m_out_scale));
+        raw(m_normalized), nchans, capacity, valid, flip ? 1 : 0,
+        window_len(valid), nwin, raw(m_out_loc), raw(m_out_scale));
     check_launch();
 }
 
@@ -788,15 +787,10 @@ DeviceRfi::Impl::normalize_to_fdmt(SizeType nchans,
     const int i_nch   = as_int(nchans, "nchans");
     const int i_cap   = as_int(nsamps, "nsamps");
     const int i_valid = as_int(valid, "valid");
-    const int window  = as_int(m_window_len, "window");
-    const int nwin    = std::max(as_int(valid / m_window_len, "windows"), 1);
     if (m_cleaned) {
-        if (m_transform) {
-            measure_output(q, i_nch, i_cap, i_valid, flip);
-        }
         normalize_cleaned<<<dim3(blocks_for(i_valid), i_nch), kThreads, 0, q>>>(
             raw(m_normalized), i_nch, i_cap, 0, 0, i_valid, flip ? 1 : 0,
-            window, nwin, raw(m_mask),
+            window_len(i_valid), window_count(i_valid), raw(m_mask),
             m_transform ? raw(m_out_loc) : raw(m_loc),
             m_transform ? raw(m_out_scale) : raw(m_scale));
         check_launch();
@@ -817,8 +811,8 @@ void DeviceRfi::Impl::normalize_short(cudaStream_t q,
                                       int nchans,
                                       int valid,
                                       bool flip) {
-    const int window = as_int(m_window_len, "window");
-    const int nwin   = std::max(valid / window, 1);
+    const int window = window_len(valid);
+    const int nwin   = window_count(valid);
     const bool warm  = m_calibration_windows > 0;
     if (warm && m_transform) {
         const auto last =
@@ -828,6 +822,9 @@ void DeviceRfi::Impl::normalize_short(cudaStream_t q,
                             sizeof(float) * static_cast<std::size_t>(nchans) *
                                 static_cast<std::size_t>(capacity),
                             q));
+        if (valid == 0) {
+            return;
+        }
         dispatch_dtype(m_layout.dtype, [&]<DataType D>() {
             normalize_short_transform<D><<<blocks_for(valid), kThreads, 0, q>>>(
                 raw(m_bytes), as_int(m_row_bytes, "row"), nchans, capacity,
@@ -960,11 +957,15 @@ DeviceRfi::Impl::chunked_codes(cudaStream_t q,
                                bool flip,
                                prepare::rfi::RfiReport& report) {
     const auto start = Clock::now();
-    const int chunk  = as_int(m_chunk.chunk, "chunk");
-    const int halo   = as_int(m_chunk.halo, "halo");
-    const int cap    = std::min(valid, chunk + (2 * halo));
-    const int window = as_int(m_window_len, "window");
-    const int nwin   = std::max(valid / window, 1);
+    // A chunk or halo longer than the block is the block.
+    const auto rows = static_cast<SizeType>(valid);
+    const int chunk = static_cast<int>(std::min(m_chunk.chunk, rows));
+    const int halo  = static_cast<int>(std::min(m_chunk.halo, rows));
+    const int cap =
+        static_cast<int>(std::min(rows, static_cast<SizeType>(chunk) +
+                                            (2 * static_cast<SizeType>(halo))));
+    const int window = window_len(valid);
+    const int nwin   = window_count(valid);
     const auto cells =
         static_cast<std::size_t>(nchans) * static_cast<std::size_t>(block);
     const auto rows_n =

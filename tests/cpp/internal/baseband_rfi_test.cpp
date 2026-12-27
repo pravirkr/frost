@@ -8,7 +8,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <dmt/algorithms/baseband_filterbank.hpp>
 #include <dmt/common/baseband.hpp>
+#include <dmt/common/plans.hpp>
 #include <psrio/baseband.hpp>
+
+#include <frost/common/config.hpp>
+#include <frost/pipeline/baseband.hpp>
 
 namespace {
 
@@ -122,4 +126,47 @@ TEST_CASE("RFI view geometry tiles BasebandFilterbank for odd and even n_p",
     CHECK_THROWS_AS(
         frost::pipeline::baseband::BasebandRfi::geometry(source, 4097, 8192),
         std::invalid_argument);
+}
+
+TEST_CASE("an RFI analysis too short for a view row reports no cleaning",
+          "[baseband][rfi]") {
+    psrio::BasebandHeader hdr;
+    hdr.npol             = 2;
+    hdr.nchan            = 8;
+    hdr.nbit             = 8;
+    hdr.ndim             = 2;
+    hdr.samples_signed   = true;
+    hdr.tsamp            = 1.0E-6;
+    hdr.fch1             = 403.5;
+    hdr.foff             = -1.0;
+    hdr.bandwidth        = -8.0;
+    hdr.center_frequency = 400.0;
+    const psrio::BasebandSource source(
+        psrio::MemoryBaseband(hdr, std::vector<std::byte>(8 * 4 * 1024)));
+    frost::config::PipelineConfig cfg;
+    cfg.baseband.sideband = frost::config::Sideband::kLower;
+    cfg.baseband.tsamp    = 32.0F;
+    cfg.dedisp.dm_min     = 30.0F;
+    cfg.dedisp.dm_max     = 40.0F;
+    cfg.search.boxcar_max = 32;
+    const dmt::plans::CohFDMTPlan plan(
+        frost::pipeline::make_cohfdmt_config(cfg, source, 0).cfdmt);
+    const std::vector<std::uint64_t> groups{8};
+    frost::pipeline::baseband::BasebandRfi rfi(cfg, source, plan, {}, groups,
+                                               plan.get_stride_nsamps());
+    // Pseudo-random voltages: a constant block has only dead channels.
+    std::uint32_t x = 1;
+    for (auto& v : rfi.staging(0)) {
+        x = (x * 1664525U) + 1013904223U;
+        v = static_cast<std::uint8_t>((x >> 24U) % 64U);
+    }
+    (void)rfi.analyse(0, rfi.view().block, {}, {});
+    REQUIRE(rfi.totals().last.nsamps == rfi.view().rows);
+    const std::vector<psrio::SampleSpan> gap{{rfi.view().block, 1}};
+    const auto spans = rfi.analyse(rfi.view().block, 1, gap, {});
+    CHECK(rfi.totals().last.nsamps == 0);
+    CHECK(rfi.totals().last.t_bandpass == 0.0);
+    // The recorder's gap is still handed back for filling.
+    REQUIRE(spans.size() == 1);
+    CHECK(spans[0].count == 1);
 }

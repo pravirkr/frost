@@ -1,4 +1,6 @@
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -360,6 +362,22 @@ TEST_CASE("Subband dedup merges rows whose DMs differ by one pass-1 scatter",
               .size() == 2);
 }
 
+TEST_CASE("Subband dedup never merges on a non-finite DM",
+          "[clustering][subband][robust]") {
+    const auto wide = uwl(54.5F, 5000, 120.0F, 704.0F, 4032.0F, 0, 6655, 8);
+    auto narrow     = uwl(50.0F, 5000, 120.0F, 704.0F, 1728.0F, 4608, 6655, 8);
+    SubbandDedupPlan plan;
+    REQUIRE(plan.execute(std::vector<Giant>{wide, narrow}, kUwlTol, kUwlTsamp)
+                .size() == 1);
+    // As bits: a fast-math build may fold a NaN written as a value.
+    const std::uint64_t nan_bits = 0x7FF8000000000000ULL;
+    std::memcpy(&narrow.dm, &nan_bits, sizeof(nan_bits));
+    CHECK(plan.execute(std::vector<Giant>{wide, narrow}, kUwlTol, kUwlTsamp)
+              .size() == 2);
+    CHECK(frost::search::subband_time_shift_samples(narrow.dm, 1400.0F, 700.0F,
+                                                    1.0e-3F) == 0.0);
+}
+
 TEST_CASE("Subband dedup reports the strongest member and extent count",
           "[clustering][subband]") {
     // C-like: 83 in the 704-1728 band, 54 in the full band.
@@ -388,6 +406,7 @@ TEST_CASE("Subband dedup reports the strongest member and extent count",
         const auto twice = plan.execute(merged, kUwlTol, kUwlTsamp);
         REQUIRE(twice.size() == 1);
         CHECK(twice[0].strongest_location().dm == low.dm);
+        CHECK(twice[0].n_extents == 2);
     }
 }
 

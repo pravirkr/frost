@@ -45,7 +45,8 @@ std::vector<float> generate_dm_list(const DedispPlanConfig& cfg) {
     if (!is_finite(cfg.dm_min) || !is_finite(cfg.dm_max) ||
         !is_finite(cfg.dm_pulse_width) || !is_finite(cfg.dt) ||
         !(cfg.dt > 0.0F) || !is_finite(cfg.chan_dm) ||
-        cfg.dm_max_snr_loss <= 0.0F || cfg.dm_max_snr_loss >= 1.0F) {
+        !is_positive_finite(cfg.dm_max_snr_loss) ||
+        !(cfg.dm_max_snr_loss < 1.0F)) {
         throw std::invalid_argument(
             "generate_dm_list: dm range, dt, pulse width, chan_dm and a loss "
             "in (0, 1) must be finite");

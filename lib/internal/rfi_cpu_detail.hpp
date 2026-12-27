@@ -75,7 +75,10 @@ class RFICleaner::Impl {
 public:
     Impl(RfiConfig cfg, const BlockLayout& layout, float baseline_length);
 
-    void execute(std::span<uint8_t> block, bool validated = false);
+    /** Rejects a block execute() cannot clean, before anything changes. */
+    void validate_block(std::span<const uint8_t> block) const;
+    /** Cleans a block that passed validate_block(). */
+    void execute(std::span<uint8_t> block);
     std::span<const float> execute_normalized(std::span<uint8_t> block,
                                               SizeType valid);
 
@@ -156,7 +159,6 @@ private:
     std::vector<float> m_chunk_min; // over unmeasured cells only
     std::vector<float> m_chunk_max;
 
-    void validate(float baseline_length) const;
     void build_static_mask();
 
     // Small, perf-sensitive accessors shared by every phase (bandpass,
