@@ -36,6 +36,17 @@ FROST_HD inline float inverse_scale(float scale) {
     return inv >= FLT_MIN ? inv : 0.0F;
 }
 
+/** In a channel's count of windows without a scale: the noise of a window is
+ * so large (above about 8.5e37) that it has no normal inverse. The channel is
+ * masked, as its samples would reach the search uncalibrated. */
+constexpr int kTooNoisy = -1;
+
+/** `count` of such windows after one more, whose measured scale (0 when it
+ * has none) has no usable inverse. */
+FROST_HD inline int count_unmeasured(int count, float scale) {
+    return count == kTooNoisy || scale > 1.0F ? kTooNoisy : count + 1;
+}
+
 } // namespace frost::prepare::rfi::detail
 
 namespace frost::prepare::codes {
@@ -416,8 +427,9 @@ struct MomentSums {
  * Masks channels flagged by the enabled moment tests, IQRM and mask growth
  * (docs/rfi.md "Moments", "IQRM", "Mask growth"). `moments` and `scale`
  * are `nwin * nchans`, window-major; `unmeasured[c]` counts the
- * windows of `c` with no rms. Clears `mask[c]` for every flagged channel and
- * fills `chans_moments`, `chans_iqrm` and `chans_grown` in `report`.
+ * windows of `c` with no rms (or is `kTooNoisy`). Clears `mask[c]` for every
+ * flagged channel and fills `chans_moments`, `chans_iqrm` and `chans_grown` in
+ * `report`.
  */
 void flag_channels_from_moments(const RfiConfig& cfg,
                                 SizeType nchans,

@@ -801,7 +801,7 @@ TEST_CASE("device RFI rejects non-finite float32 input", "[gpu][parity]") {
     }
 }
 
-TEST_CASE("a scale with no normal inverse leaves the channel uncalibrated",
+TEST_CASE("a scale with no normal inverse is never used on the device",
           "[gpu][parity][robust]") {
     if (!have_device())
         SKIP("no CUDA or HIP device is visible");
@@ -828,6 +828,12 @@ TEST_CASE("a scale with no normal inverse leaves the channel uncalibrated",
                                 kBlock, true, queue);
     }
     CHECK(max_abs_diff(got, want) <= kFloatFillAbsTol);
+    // Channel 3's noise is beyond float32: masked, so zero (the output runs
+    // from the lowest frequency, the last channel).
+    CHECK(host.channel_mask()[3] == 0);
+    CHECK(host.report().chans_dead == 1);
+    CHECK(std::ranges::all_of(got.begin(), got.begin() + kBlock,
+                              [](float x) { return x == 0.0F; }));
 }
 
 TEST_CASE("device RFI takes a baseline longer than any int of samples",

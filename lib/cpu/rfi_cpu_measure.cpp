@@ -144,8 +144,9 @@ void RFICleaner::Impl::measure_bandpass() {
                     : 0.0F;
             m_inv_scale[(w * n) + c] = inv;
             if (inv == 0.0F) {
+                m_unmeasured[c] =
+                    detail::count_unmeasured(m_unmeasured[c], scale[c]);
                 scale[c] = 0.0F;
-                ++m_unmeasured[c];
             }
         }
     }

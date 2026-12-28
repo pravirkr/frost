@@ -202,7 +202,7 @@ struct RfiReport {
         false; // normalized short tail used the last measured window
     SizeType nsamps                = 0;
     SizeType chans_zapped          = 0; // zap_chans / zap_freqs
-    SizeType chans_dead            = 0; // zero variance
+    SizeType chans_dead            = 0; // zero variance or beyond float32
     SizeType chans_moments         = 0;
     SizeType chans_iqrm            = 0;
     SizeType chans_grown           = 0;

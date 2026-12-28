@@ -84,7 +84,8 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
     out.checks.reserve(nbeams);
     auto base = cfg;
     engine::clamp_gpu_threads(base.dedisp);
-    SizeType gulp = 0;
+    SizeType gulp     = 0;
+    SizeType shortest = 0; // the beam that sets the gulp
     for (SizeType k = 0; k < nbeams; ++k) {
         auto beam_cfg             = base;
         beam_cfg.memory_limit_mib = share_mib;
@@ -97,16 +98,24 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
         out.checks.push_back(check_memory(beam_cfg, *sources[k],
                                           gulp_is_default, share_mib * kMiB,
                                           host / nbeams));
-        gulp = k == 0 ? beam_cfg.nsamps_gulp
-                      : std::min(gulp, beam_cfg.nsamps_gulp);
+        if (k == 0 || beam_cfg.nsamps_gulp < gulp) {
+            gulp     = beam_cfg.nsamps_gulp;
+            shortest = k;
+        }
         out.configs.push_back(std::move(beam_cfg));
     }
     // One gulp for every beam: re-check any beam planned at a longer one.
     for (SizeType k = 0; k < nbeams; ++k) {
         if (out.configs[k].nsamps_gulp != gulp) {
             out.configs[k].nsamps_gulp = gulp;
-            out.checks[k] = check_memory(out.configs[k], *sources[k], false,
-                                         share_mib * kMiB, host / nbeams);
+            auto& check                = out.checks[k];
+            check = check_memory(out.configs[k], *sources[k], false,
+                                 share_mib * kMiB, host / nbeams);
+            // Shortened for the beam that needed it, not chosen by the user.
+            const auto& cause    = out.checks[shortest];
+            check.gulp_requested = cause.gulp_requested;
+            check.lowered        = cause.lowered;
+            check.subband_floor  = cause.subband_floor;
         }
     }
     return out;

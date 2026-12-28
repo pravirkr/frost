@@ -575,6 +575,19 @@ TEST_CASE("frost searches beams given with --beam-files in one process",
         CHECK(std::filesystem::exists(out / beam / "candidates.cand"));
         CHECK(std::filesystem::exists(out / beam / "run.toml"));
     }
+    // A shortened default gulp is reported without -v.
+    std::ofstream(dir / "small.toml") << "[search]\nmax_candidates = 2000\n";
+    const auto tight = run_frost(
+        "--config " + (dir / "small.toml").string() + " --beam-files " + a +
+        " --beam-files " + b +
+        " --dm-max 20 --boxcar-max 32 --memory-mib 256 --output-dir " +
+        out.string());
+    INFO(tight.output);
+    CHECK(tight.status == 0);
+    CHECK_THAT(tight.output,
+               ContainsSubstring("Default nsamps_gulp 262144 does not fit"));
+    CHECK_THAT(tight.output, ContainsSubstring("for each beam"));
+
     const auto mixed = run_frost("--beam-files " + a + " --file " + b + " " +
                                  kFast + " --output-dir " + out.string());
     CHECK(mixed.status != 0);

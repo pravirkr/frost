@@ -24,6 +24,11 @@ void setup_logging(int verbosity);
 /** What a run reads, for messages: its files or its PSRDADA key. */
 std::string input_label(const config::InputConfig& input);
 
+/** Warns when the default gulp was shortened to fit, or host memory may run
+ * out. `share` names what each figure covers in a multi-beam search. */
+void warn_memory(const pipeline::MemoryCheck& memory,
+                 const std::string& share = {});
+
 /** The plan of an intensity search. */
 void log_plan(const config::PipelineConfig& cfg,
               const psrio::BlockSource& source,

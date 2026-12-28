@@ -107,7 +107,7 @@ private:
     std::vector<float> m_clip_mean;
     std::vector<float> m_clip_inv_std;
     std::vector<float> m_bandpass_rows;
-    std::vector<int> m_unmeasured; // windows with no rms, per channel
+    std::vector<int> m_unmeasured; // windows with no rms, or kTooNoisy
 
     // Per time sample.
     std::vector<float> m_s_det;  // clipped band mean: detection series

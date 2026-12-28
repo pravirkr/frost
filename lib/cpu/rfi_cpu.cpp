@@ -318,8 +318,13 @@ void RFICleaner::Impl::build_flags() {
     const SizeType n       = m_nchans;
     const SizeType nchunks = chunk_count();
     // Dead: no variance in the bandpass sample of any window, and
-    // constant over the whole block.
+    // constant over the whole block; or too noisy to calibrate.
     for (SizeType c = 0; c < n; ++c) {
+        if (m_mask[c] != 0 && m_unmeasured[c] == detail::kTooNoisy) {
+            m_mask[c] = 0;
+            ++m_report.chans_dead;
+            continue;
+        }
         if (m_mask[c] == 0 || std::cmp_less(m_unmeasured[c], m_nwin)) {
             continue;
         }

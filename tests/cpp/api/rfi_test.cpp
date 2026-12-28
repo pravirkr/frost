@@ -1000,6 +1000,24 @@ TEST_CASE(
     CHECK_NOTHROW(cleaner.execute_normalized(bytes, valid));
 }
 
+TEST_CASE("a channel too noisy for float32 is masked, others are not",
+          "[rfi][normalized][robust]") {
+    const auto noise  = GENERATE(1.0e30F, 1.5e38F);
+    const bool masked = noise > 1.0e38F;
+    auto b            = make_noise(8192, 8, 71);
+    // Too noisy in the last of four windows only.
+    for (SizeType t = 6144; t < b.nsamps; ++t) {
+        b.at(t, 3) = t % 2 == 0 ? noise : -noise;
+    }
+    const auto packed = pack(b, DataType::kFloat32);
+    RFICleaner cleaner(quiet(), layout_for(b, DataType::kFloat32), 2.048F);
+    const auto out = cleaner.execute_normalized(packed);
+    CHECK((cleaner.channel_mask()[3] == 0) == masked);
+    CHECK(cleaner.report().chans_dead == (masked ? 1 : 0));
+    CHECK(cleaner.report().chans_masked == (masked ? 1 : 0));
+    CHECK(std::ranges::all_of(out, [](float x) { return std::abs(x) < 20; }));
+}
+
 TEST_CASE("normalized RFI cold-start tails exclude padding from statistics",
           "[rfi][normalized]") {
     auto b      = make_noise(256, 8, 93);

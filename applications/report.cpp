@@ -116,6 +116,35 @@ std::string input_label(const config::InputConfig& input) {
                : fmt::format("{}", fmt::join(input.files, ", "));
 }
 
+void warn_memory(const pipeline::MemoryCheck& memory,
+                 const std::string& share) {
+    if (memory.lowered) {
+        spdlog::warn("Default nsamps_gulp {} does not fit; using {} ({} memory "
+                     "{:.1f} of {:.1f} GiB available{}{}; set --nsamps-gulp to "
+                     "choose)",
+                     memory.gulp_requested, memory.gulp_used,
+                     memory.device_memory ? "device" : "host",
+                     gib(memory.estimate.total_bytes),
+                     gib(memory.available_bytes),
+                     memory.device_memory
+                         ? fmt::format(", host memory {:.1f} of {:.1f} GiB",
+                                       gib(memory.host_estimate.total_bytes),
+                                       gib(memory.host_available_bytes))
+                         : std::string(),
+                     share);
+    }
+    if (memory.host_exceeded) {
+        spdlog::warn("Estimated host memory {:.1f} GiB at nsamps_gulp {} is "
+                     "over 90% of the {:.1f} GiB available{} (input {:.1f}, "
+                     "host RFI {:.1f} GiB); the job may be killed. A shorter "
+                     "--nsamps-gulp needs less",
+                     gib(memory.host_estimate.total_bytes), memory.gulp_used,
+                     gib(memory.host_available_bytes), share,
+                     gib(memory.host_estimate.input_bytes),
+                     gib(memory.host_estimate.rfi_bytes));
+    }
+}
+
 void log_plan(const config::PipelineConfig& cfg,
               const psrio::BlockSource& source,
               const pipeline::MemoryCheck& memory,

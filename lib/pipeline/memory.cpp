@@ -636,18 +636,12 @@ private:
             saturating_add(saturating_add(e.input_bytes, e.rfi_bytes),
                            saturating_add(e.fdmt_bytes, e.postprocess_bytes));
         e.reserve_bytes = saturating_sub(e.total_bytes, components);
-        // Bytes per gulp sample (frost's buffers, from the slope between
-        // this gulp and twice it: a buffer that is full by now no longer
-        // grows) and the rest. dmt's CPU engine also stages each block.
+        // Bytes per gulp sample, from the slope between this gulp and twice
+        // it (a buffer that is full by now no longer grows), and the rest.
+        // Only frost's buffers grow with the gulp: FDMTBoxcar works in chunks.
         const SizeType growth = saturating_sub(owned(2 * gulp), mine);
-        const SizeType staged =
-            m_device ? 0
-                     : m_nchans * (m_cfg.search.waterfall_nbits == 8
-                                       ? SizeType{1}
-                                       : sizeof(float));
-        e.per_sample_bytes =
-            saturating_add(gulp > 0 ? growth / gulp : 0, staged);
-        e.fixed_bytes = saturating_sub(
+        e.per_sample_bytes    = gulp > 0 ? growth / gulp : 0;
+        e.fixed_bytes         = saturating_sub(
             e.total_bytes, saturating_mul(e.per_sample_bytes, gulp));
         if (m_device) {
             out.host = gpu_host_estimate(m_cfg, m_source, gulp, engine_host);

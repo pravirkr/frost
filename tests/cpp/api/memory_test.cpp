@@ -63,6 +63,10 @@ TEST_CASE("check_memory lowers a default gulp and refuses an explicit one",
     CHECK(small.nsamps_gulp < cfg.nsamps_gulp);
     CHECK(small.nsamps_gulp % 1024 == 0);
     CHECK(lower.estimate.total_bytes <= (2 * kGiB) - ((2 * kGiB) / 10));
+    // And no further than it must: 15% more does not fit.
+    auto longer        = cfg;
+    longer.nsamps_gulp = small.nsamps_gulp * 115 / 100;
+    CHECK_THROWS(check_memory(longer, source, false, 2 * kGiB));
 
     // The same shortfall with an explicit gulp is an error that names the fix.
     auto explicit_cfg = cfg;

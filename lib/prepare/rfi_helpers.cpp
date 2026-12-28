@@ -492,7 +492,8 @@ void flag_channels_from_moments(const RfiConfig& cfg,
         std::vector<float> std_data(n, 0.0F);
         std::vector<uint8_t> ignore(n, 0U);
         for (SizeType c = 0; c < n; ++c) {
-            ignore[c] = static_cast<uint8_t>(mask[c] == 0 || unmeasured[c] > 0);
+            ignore[c] =
+                static_cast<uint8_t>(mask[c] == 0 || unmeasured[c] != 0);
             double weight = 0.0;
             double acc    = 0.0;
             for (SizeType w = 0; w < nwin; ++w) {

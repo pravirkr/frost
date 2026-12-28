@@ -232,6 +232,23 @@ TEST_CASE("a multi-beam plan needs beams and memory for each", "[multibeam]") {
     CHECK(plan.configs[0].nsamps_gulp < cfg.nsamps_gulp);
     CHECK(plan.configs[0].nsamps_gulp == plan.configs[1].nsamps_gulp);
     CHECK_THROWS(frost::pipeline::plan_multibeam(cfg, ptrs, false));
+
+    // A 32-bit beam needs a shorter gulp than an 8-bit one. Both get it, and
+    // both plans say that the default was shortened.
+    auto wide        = spec(8192);
+    wide.nbits       = 32;
+    in.files         = {frost::testing::write_sigproc(
+        (dir / "float.fil").string(), wide,
+        std::vector<std::byte>(8192 * kNChans * sizeof(float)))};
+    auto floats      = frost::pipeline::open_input(in);
+    ptrs             = {&first, &floats};
+    const auto mixed = frost::pipeline::plan_multibeam(cfg, ptrs, true);
+    CHECK(mixed.configs[0].nsamps_gulp < plan.configs[0].nsamps_gulp);
+    for (const auto& check : mixed.checks) {
+        CHECK(check.lowered);
+        CHECK(check.gulp_requested == cfg.nsamps_gulp);
+        CHECK(check.gulp_used == mixed.configs[0].nsamps_gulp);
+    }
 }
 
 TEST_CASE("a multi-beam pipeline refuses configurations that differ",

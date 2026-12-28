@@ -239,6 +239,13 @@ void DeviceRfi::Impl::build_flags(cudaStream_t q,
     const int nwin = window_count(nsamps);
     if (static_good > 0) {
         for (int c = 0; c < nchans; ++c) {
+            if (m_mask_host[static_cast<std::size_t>(c)] != 0 &&
+                m_unmeasured_host[static_cast<std::size_t>(c)] ==
+                    prepare::rfi::detail::kTooNoisy) {
+                m_mask_host[static_cast<std::size_t>(c)] = 0;
+                ++report.chans_dead;
+                continue;
+            }
             if (m_mask_host[static_cast<std::size_t>(c)] == 0 ||
                 m_unmeasured_host[static_cast<std::size_t>(c)] < nwin) {
                 continue;

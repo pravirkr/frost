@@ -70,6 +70,8 @@ skipped by dedispersion.
   in those windows. There they are left untouched, take no part in any
   statistic, and are never flagged. This avoids erasing, say, a
   noiseless synthetic pulse that the sample happened to miss.
+  A float32 channel whose noise in any window is above about 8.5e37 cannot be
+  calibrated in float32 and is masked too (corrupt data).
 - **Spectral moments.** For each channel, frost computes these
   statistics of the robustly normalised samples
   `z = (x - loc) / scale`: mean, std, skewness, excess kurtosis and
@@ -201,10 +203,9 @@ blank-control detections with a half-band mask; correlations introduced by
 the transforms are open items in the [roadmap](roadmap.md).
 
 With a zero-DM mode on, refilled time samples are rebuilt in noise units
-and have their own band mean removed. The final rounding error is carried
-across channels, so each refilled spectrum cancels across the band like
-every kept one does. Otherwise these samples would stand out in the (now
-flat) DM-0 series.
+and have their own band mean removed, so each refilled spectrum cancels
+across the band like every kept one does. Otherwise these samples would
+stand out in the (now flat) DM-0 series.
 
 Random draws use a counter-based hash of `(seed, block index, purpose,
 time, channel, attempt)`. Output is therefore deterministic for a given

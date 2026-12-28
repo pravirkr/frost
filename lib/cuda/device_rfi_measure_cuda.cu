@@ -75,7 +75,8 @@ __global__ void refine_window(const float* samples,
     scale[c]        = one != 0.0F ? s : 0.0F;
     inv[c]          = one;
     if (one == 0.0F) {
-        unmeasured[c] += 1;
+        unmeasured[c] =
+            prepare::rfi::detail::count_unmeasured(unmeasured[c], s);
     }
 }
 

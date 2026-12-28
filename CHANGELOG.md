@@ -60,6 +60,8 @@ the library API.
 ### Fixed
 
 - CUDA builds work with CUDA 12.4.
+- A multi-beam search warns when it shortens the default gulp or may run out
+  of host memory, as a single-beam search does.
 - `frost baseband` caps `--memory-mib` by the memory that is available, as
   the other searches do.
 - `nsamps_gulp = 262144` in a configuration file is kept as given, not

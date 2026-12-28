@@ -136,14 +136,20 @@ int run_multibeam(frost::config::PipelineConfig cfg,
                   mib(plan.share_bytes), plan.configs.front().nsamps_gulp);
     for (std::size_t k = 0; k < plan.checks.size(); ++k) {
         const auto& check = plan.checks[k];
-        spdlog::debug("Beam {}: estimated {} memory {:.1f} MiB{}{}", k + 1,
+        spdlog::debug("Beam {}: estimated {} memory {:.1f} MiB{}", k + 1,
                       check.device_memory ? "device" : "host",
                       mib(check.estimate.total_bytes),
                       check.search_path.empty()
                           ? std::string()
                           : fmt::format(", FDMTBoxcar {} path, chunk {}",
-                                        check.search_path, check.search_chunk),
-                      check.host_exceeded ? " (host memory over 90%)" : "");
+                                        check.search_path, check.search_chunk));
+    }
+    // Every beam has the same gulp and share, so one warning covers them.
+    const auto tight = std::ranges::find_if(plan.checks, [](const auto& check) {
+        return check.lowered || check.host_exceeded;
+    });
+    if (tight != plan.checks.end()) {
+        frost::app::warn_memory(*tight, " for each beam");
     }
     std::vector<frost::output::RunProvenancePlan> provenance;
     if (cfg.output.provenance) {
@@ -843,32 +849,7 @@ int run_cli(int argc, char const* const* argv) {
             // clearly, instead of being OOM-killed with no message.
             memory =
                 frost::pipeline::check_memory(cfg, source, gulp_is_default);
-            if (memory.lowered) {
-                spdlog::warn(
-                    "Default nsamps_gulp {} does not fit; using {} ({} memory "
-                    "{:.1f} of {:.1f} GiB available{}; set --nsamps-gulp to "
-                    "choose)",
-                    memory.gulp_requested, memory.gulp_used,
-                    memory.device_memory ? "device" : "host",
-                    gib(memory.estimate.total_bytes),
-                    gib(memory.available_bytes),
-                    memory.device_memory
-                        ? fmt::format(", host memory {:.1f} of {:.1f} GiB",
-                                      gib(memory.host_estimate.total_bytes),
-                                      gib(memory.host_available_bytes))
-                        : std::string());
-            }
-            if (memory.host_exceeded) {
-                spdlog::warn(
-                    "Estimated host memory {:.1f} GiB at nsamps_gulp {} is "
-                    "over 90% of the {:.1f} GiB available (input {:.1f}, host "
-                    "RFI {:.1f} GiB); the job may be killed. A shorter "
-                    "--nsamps-gulp needs less",
-                    gib(memory.host_estimate.total_bytes), memory.gulp_used,
-                    gib(memory.host_available_bytes),
-                    gib(memory.host_estimate.input_bytes),
-                    gib(memory.host_estimate.rfi_bytes));
-            }
+            frost::app::warn_memory(memory);
             spdlog::debug(
                 "Memory components (MiB): input {:.1f}, RFI {:.1f}, "
                 "FDMT/search {:.1f}, postprocess {:.1f}, reserve {:.1f}",
