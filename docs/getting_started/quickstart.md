@@ -22,14 +22,17 @@ excises RFI, calibrates every channel to zero mean and unit noise,
 dedisperses every DM trial with FDMT, convolves each trial with boxcars of
 1, 2, 4, … 4096 samples, and keeps peaks above 6σ. Detections of one event
 at neighbouring times, DMs and widths are then clustered into one row. At
-the end it prints a summary line:
+the end it prints a short summary:
 
 ```text
-frost: read <N> sample(s) in <G> gulp(s) and searched <M> from obs.fil
+<C> candidates from <D> detections
+written to out/candidates.cand (<T> s of data in <W> s)
+best: S/N <S>, DM <DM>, t = <t> s, width <w> samples, <f_low>-<f_high> MHz
 ```
 
-`searched` can be smaller than `read`: the last samples of the input, shorter
-than the largest dispersion delay, cannot be searched at every DM.
+`-vv` also logs the samples read and searched. `searched` can be smaller than
+`read`: the last samples of the input, shorter than the largest dispersion
+delay, cannot be searched at every DM.
 
 If the default gulp does not fit in memory, frost picks a shorter one and
 says so in a warning. See [Memory and performance](../user_guide/resources.md).

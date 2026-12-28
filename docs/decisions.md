@@ -295,8 +295,9 @@ deliberate decision recorded here in the same change.
   `nthreads == 1`), beams run sequentially in turn on a single host thread
   so GPU jobs stay on one CPU core; on multi-core CPU runs, `nthreads` is
   split across beams without exceeding it. Each beam's candidates equal
-  those of a run of its own; no state is shared between beams' engines
-  (dmt has no shared plan).
+  those of a run of its own; each beam has its own engine, and no state is
+  shared between them (dmt's `BeamState`, which lets one engine serve several
+  beams, is not used).
 - Device RFI parity with `RFICleaner::execute_normalized` (the CPU
   pipeline's path, which cleans in float): identical channel masks, time
   flags and counts, normalized output within `kFloatFillAbsTol`, and the

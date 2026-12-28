@@ -52,9 +52,10 @@ the channel count, sampling time and frequency axis. They share one device and s
 (`--memory-mib`, or the memory available) evenly with one gulp length: on a
 GPU (`cuda` or `hip`) they run in turn on a single host thread, and on the
 CPU `--nthreads` is shared out across the beams.
-A beam that ends early stops while the others continue. At the end frost
-prints the wall time of each gulp cycle (all beams), the figure to compare
-with the gulp's duration for a real-time search.
+A beam that ends early stops while the others continue. With `-v`, frost logs
+at the end how long a gulp of all beams took: the first, then the median and
+the longest of the rest. For a real-time search, the longest must stay below
+the gulp's duration.
 
 ### PSRFITS
 
@@ -121,5 +122,6 @@ candidate rows count channels in that order. See [RFI excision](rfi.md#static-ma
 
 ## Beam number in output names
 
-`--beam` sets the 1-based beam number used in per-gulp output file names
-(`<utc>_<beam>.cand`). The default, 0, takes the number from the input.
+The [configuration key](configuration.md) `output.beam` sets the 1-based beam
+number used in per-gulp output file names (`<utc>_<beam>.cand`). The default,
+0, takes the number from the input.

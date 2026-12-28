@@ -167,7 +167,7 @@ struct PipelineConfig {
     SizeType memory_limit_mib = 0;
     SizeType nsamps_gulp      = 262144;
     float baseline_length     = 2.0F; // seconds
-    // 0 warnings, 1 plan, memory and the final stage profile, 2+ every gulp
+    // 0 warnings; 1 plan, a line per gulp and the stage times; 2+ details
     int verbosity = 0;
     // Read the next gulp on a side thread while the current one is searched.
     // One beam stays serial through FDMT; this only hides read latency.

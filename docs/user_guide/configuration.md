@@ -54,8 +54,9 @@ enabled = true
 - Values are checked together after the command line is applied: for
   example `dm_max_snr_loss` must be in `(0, 1)` and `boxcar_max` below
   `nsamps_gulp`.
-- `[baseband]` is read only by `frost baseband`, which refuses the settings of
-  the intensity search it does not use.
+- `[baseband]` is for `frost baseband` only: plain `frost` stops with an error
+  if the file changes a default there. `frost baseband` in turn refuses the
+  settings of the intensity search it does not use.
 - `--provenance` records the effective settings of a run in the
   `[config_effective]` table of `run.toml`, with the same keys (see
   [Memory and performance](resources.md#provenance)). To reuse them, copy

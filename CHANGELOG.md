@@ -73,12 +73,12 @@ the library API.
   extreme float32 scale no longer give NaN.
 - A refused `--nsamps-gulp` is told one that fits, and a GPU run of raw
   PSRFITS keeps a longer default gulp when host memory is tight.
-- `--profile` reports the host memory of device RFI.
 
 ### Removed
 
 - `--fswap` (`input.fswap`): it reversed the channels together with their
   frequencies, so it only renumbered channels. frost reads either order.
+- `--profile`: `-v` prints the stage times.
 - `--rfi-equalize` (`rfi.equalize`): the search calibrates every channel
   afterwards, so it changed nothing that was searched.
 - `--max-giant-rate` (`search.max_giant_rate`): it dropped detections in

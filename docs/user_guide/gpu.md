@@ -15,7 +15,7 @@ HIP when it finds ROCm, otherwise neither. To require one:
 :::{tab-item} CUDA
 :sync: cuda
 
-Needs the CUDA Toolkit 12.2 or newer.
+Needs the CUDA Toolkit 12.2 or newer and CMake 3.25.2 or newer.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFROST_BUILD_TESTING=OFF -DFROST_GPU=CUDA

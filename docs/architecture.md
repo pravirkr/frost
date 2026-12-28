@@ -23,7 +23,9 @@ lib/
   prepare/                      shared RFI configuration, kill-file and host decisions
   cpu/*.cpp                     CPU implementations (RFI, bandpass)
   cuda/*_cuda.cu, *.cuh         CUDA/HIP implementations and toolkit helpers
-applications/frost.cpp          the single CLI
+applications/
+  frost.cpp                     the single CLI
+  report.cpp, report.hpp        its log and end-of-run summary
 cmake/
   CPM.cmake                     vendored CPM 0.43.1, byte-identical to upstream
   frostBuildInfo.cmake          build metadata header generation
