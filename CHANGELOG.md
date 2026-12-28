@@ -8,6 +8,8 @@ the library API.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Changed
 
 - frost builds against dmt 0.10.0 (0.9.5 before) and psrio 0.7.6 (0.7.5
@@ -162,6 +164,7 @@ The first release, 0.1.0.
 - The frost logo (a snowflake of FDMT merge trees), tagline lockup and
   favicon, generated reproducibly by `docs/logo-src/make_logo.py`.
 
-[Unreleased]: https://github.com/pravirkr/frost/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/pravirkr/frost/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/pravirkr/frost/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/pravirkr/frost/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/pravirkr/frost/releases/tag/v0.1.0
