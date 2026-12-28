@@ -12,17 +12,16 @@ if(FROST_GPU_BACKEND)
   if(FROST_LIBRARY_GPU_SOURCES STREQUAL "")
     message(FATAL_ERROR "A GPU backend was selected, but lib/cuda has no .cu sources.")
   endif()
-  if(NOT FROST_LIBRARY_GPU_SOURCES STREQUAL "")
-    set_source_files_properties(
-      ${FROST_LIBRARY_GPU_SOURCES} PROPERTIES LANGUAGE ${FROST_GPU_BACKEND}
-    )
-    list(APPEND FROST_LIBRARY_ALL_SOURCES ${FROST_LIBRARY_GPU_SOURCES})
-  endif()
+  set_source_files_properties(
+    ${FROST_LIBRARY_GPU_SOURCES} PROPERTIES LANGUAGE ${FROST_GPU_BACKEND}
+  )
+  list(APPEND FROST_LIBRARY_ALL_SOURCES ${FROST_LIBRARY_GPU_SOURCES})
 endif()
 
 add_library(${FROST_LIBRARY_NAME} ${FROST_LIBRARY_ALL_SOURCES})
 add_library(${PROJECT_NAME}::${FROST_LIBRARY_NAME} ALIAS ${FROST_LIBRARY_NAME})
 frost_enable_warnings_as_errors(${FROST_LIBRARY_NAME})
+frost_enable_coverage(${FROST_LIBRARY_NAME})
 # A shared frost's ABI may change with every minor release while on 0.x, so
 # the soname carries MAJOR.MINOR until 1.0 and MAJOR afterwards. This matches
 # the compatibility rule in frostConfigVersion.cmake.
@@ -68,7 +67,9 @@ set(FROST_GPU_INCLUDE_DIRS "")
 if(FROST_GPU_BACKEND STREQUAL "CUDA")
   set(FROST_GPU_INCLUDE_DIRS ${CUDAToolkit_INCLUDE_DIRS})
   if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-    list(PREPEND FROST_GPU_INCLUDE_DIRS "${CUDAToolkit_INCLUDE_DIRS}/cccl")
+    # CUDA 13 moved Thrust, CUB and libcu++ into cccl/ under an include root.
+    list(TRANSFORM CUDAToolkit_INCLUDE_DIRS APPEND "/cccl" OUTPUT_VARIABLE _frost_cccl_dirs)
+    list(PREPEND FROST_GPU_INCLUDE_DIRS ${_frost_cccl_dirs})
   endif()
   target_include_directories(${FROST_LIBRARY_NAME} SYSTEM PRIVATE ${FROST_GPU_INCLUDE_DIRS})
 endif()
@@ -78,8 +79,6 @@ target_link_libraries(
   ${FROST_LIBRARY_NAME}
   PUBLIC psrio::psrio dmt::dmt
   PRIVATE $<BUILD_INTERFACE:${FROST_COMPILE_OPTIONS}>
-          $<BUILD_INTERFACE:CLI11::CLI11>
-          $<BUILD_INTERFACE:xsimd>
           $<BUILD_INTERFACE:tomlplusplus>
           $<BUILD_INTERFACE:HighFive::HighFive>
           $<BUILD_INTERFACE:fmt::fmt-header-only>
@@ -124,7 +123,9 @@ endif()
 # GPU options and libraries (FROST_GPU_LIBRARIES, see cmake/frostGPU.cmake).
 # Private: a static frost still carries them onto the consumer's link line.
 if(FROST_GPU_BACKEND)
-  target_link_libraries(${FROST_LIBRARY_NAME} PRIVATE ${FROST_GPU_OPTIONS} ${FROST_GPU_LIBRARIES})
+  target_link_libraries(
+    ${FROST_LIBRARY_NAME} PRIVATE $<BUILD_INTERFACE:${FROST_GPU_OPTIONS}> ${FROST_GPU_LIBRARIES}
+  )
 endif()
 
 # In-tree white-box access. This target is deliberately not exported: only

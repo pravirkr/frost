@@ -1,9 +1,8 @@
 #pragma once
 
 #include <bit>
-#include <cstddef>
+#include <concepts>
 #include <cstdint>
-#include <cstring>
 #include <type_traits>
 
 namespace frost {
@@ -26,20 +25,22 @@ bool finite_double_representation(const void* data) noexcept;
 }
 
 [[nodiscard]] constexpr bool is_finite(const float& x) noexcept {
-    if (std::is_constant_evaluated())
+    if (std::is_constant_evaluated()) {
         return is_finite_bits(std::bit_cast<std::uint32_t>(x));
+    }
     return detail::finite_float_representation(&x);
 }
 
 [[nodiscard]] constexpr bool is_finite(const double& x) noexcept {
-    if (std::is_constant_evaluated())
+    if (std::is_constant_evaluated()) {
         return is_finite_bits(std::bit_cast<std::uint64_t>(x));
+    }
     return detail::finite_double_representation(&x);
 }
 
 /** Checks the stored representation before comparing the finite value. */
-template <typename T>
-[[nodiscard]] constexpr bool is_positive_finite(const T& x) {
+template <std::floating_point T>
+[[nodiscard]] constexpr bool is_positive_finite(const T& x) noexcept {
     return is_finite(x) && x > T{0};
 }
 

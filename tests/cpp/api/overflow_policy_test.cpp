@@ -1,21 +1,20 @@
+#include <algorithm>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
-#include <sstream>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
+#include "support/cand_reader.hpp"
 #include "support/fake_filterbank.hpp"
 #include "support/temp_dir.hpp"
 
 using frost::SizeType;
+using frost::test::read_cand;
 
 namespace {
 
@@ -30,22 +29,14 @@ std::pair<SizeType, double> run(frost::config::PipelineConfig cfg) {
         dropped = pipeline.profile().dropped_global +
                   pipeline.profile().dropped_per_dm;
     }
-    std::ifstream in(std::filesystem::path(cfg.output.output_dir) /
-                     "candidates.cand");
-    std::string row;
-    double best = 0.0;
-    while (std::getline(in, row)) {
-        std::istringstream cols(row);
-        double snr = 0.0;
-        cols >> snr;
-        best = std::max(best, snr);
-    }
-    return {dropped, best};
+    const auto rows = read_cand(std::filesystem::path(cfg.output.output_dir) /
+                                "candidates.cand");
+    return {dropped, frost::test::brightest_row(rows).snr};
 }
 
 } // namespace
 
-TEST_CASE("keep_brightest keeps the pulse when noise fills the capacity",
+TEST_CASE("the pulse is kept when noise fills the candidate capacity",
           "[pipeline][overflow]") {
     const auto dir = frost::test::unique_temp_dir("overflow_policy");
     frost::testing::FakeFilterbankSpec spec;
@@ -69,9 +60,8 @@ TEST_CASE("keep_brightest keeps the pulse when noise fills the capacity",
     cfg.nsamps_gulp          = 4096;
     cfg.baseline_length      = 1.0F;
 
-    // Ample capacities first: nothing is dropped under either policy.
-    cfg.search.max_cands_per_dm = 4096;
-    cfg.search.overflow_policy  = dmt::OverflowPolicy::kDropNew;
+    // Ample capacities first: nothing is dropped.
+    cfg.search.max_cands_per_dm = 1024;
     auto ample                  = cfg;
     ample.output.output_dir     = (dir / "ample").string();
     std::filesystem::create_directories(ample.output.output_dir);
@@ -81,25 +71,14 @@ TEST_CASE("keep_brightest keeps the pulse when noise fills the capacity",
 
     cfg.search.max_candidates   = 32;
     cfg.search.max_cands_per_dm = 4;
-
-    // Control: at the same capacities, drop_new keeps whatever came first.
-    auto first              = cfg;
-    first.output.output_dir = (dir / "first").string();
-    std::filesystem::create_directories(first.output.output_dir);
-    const auto [first_dropped, first_kept] = run(first);
-    REQUIRE(first_dropped > 0);
-    CHECK(first_kept < pulse);
-
-    cfg.search.overflow_policy = dmt::OverflowPolicy::kKeepBrightest;
-    cfg.output.output_dir      = (dir / "capped").string();
+    cfg.output.output_dir       = (dir / "capped").string();
     std::filesystem::create_directories(cfg.output.output_dir);
     const auto [dropped, kept] = run(cfg);
     CHECK(dropped > 0);
     CHECK(kept == pulse);
-    std::filesystem::remove_all(dir);
 }
 
-TEST_CASE("keep_brightest preserves narrow pulse alongside wide red noise",
+TEST_CASE("a narrow pulse is kept alongside brighter wide red noise",
           "[pipeline][overflow]") {
     const auto dir = frost::test::unique_temp_dir("overflow_width_split");
     frost::testing::FakeFilterbankSpec spec;
@@ -112,7 +91,7 @@ TEST_CASE("keep_brightest preserves narrow pulse alongside wide red noise",
     // One narrow pulse (w = 4, ~18 sigma at w = 4) plus 20 brighter wide
     // red-noise bumps (w = 128, ~21 sigma at w = 128 but only ~7.5 sigma at
     // w <= 16) at the same DM in one gulp with max_cands_per_dm = 8 and
-    // boxcar_max = 256. Width-split keep_brightest protects the narrow band
+    // boxcar_max = 256. The width split protects the narrow band
     // (w <= 16) from eviction by the brighter wide bumps.
     std::vector<frost::testing::InjectedPulse> pulses;
     pulses.push_back(
@@ -137,7 +116,6 @@ TEST_CASE("keep_brightest preserves narrow pulse alongside wide red noise",
     cfg.search.detect_thresh    = 6.0F;
     cfg.search.max_cands_per_dm = 8;
     cfg.search.max_candidates   = 4096;
-    cfg.search.overflow_policy  = dmt::OverflowPolicy::kKeepBrightest;
     cfg.nsamps_gulp             = 16384;
     cfg.baseline_length         = 1.0F;
     cfg.output.output_dir       = (dir / "out").string();
@@ -151,25 +129,13 @@ TEST_CASE("keep_brightest preserves narrow pulse alongside wide red noise",
         CHECK(pipeline.profile().dropped_per_dm > 0);
     }
 
-    std::ifstream in(std::filesystem::path(cfg.output.output_dir) /
-                     "candidates.cand");
-    std::string row;
-    bool found_narrow = false;
-    while (std::getline(in, row)) {
-        std::istringstream cols(row);
-        double snr      = 0.0;
-        SizeType samp   = 0;
-        double time_s   = 0.0;
-        SizeType filter = 0;
-        double dm_trial = 0.0;
-        double dm       = 0.0;
-        cols >> snr >> samp >> time_s >> filter >> dm_trial >> dm;
-        // start=1000 at f_high=1500 MHz arrives at f_low=1372 MHz near
-        // sample ~1225 for DM=40 (all 20 wide excursions start >= 1600).
-        if (samp >= 1000 && samp <= 1400 && filter <= 4 && snr > 8.0) {
-            found_narrow = true;
-        }
-    }
-    CHECK(found_narrow);
-    std::filesystem::remove_all(dir);
+    // start=1000 at f_high=1500 MHz arrives at f_low=1372 MHz near
+    // sample ~1225 for DM=40 (all 20 wide excursions start >= 1600).
+    CHECK(std::ranges::any_of(
+        read_cand(std::filesystem::path(cfg.output.output_dir) /
+                  "candidates.cand"),
+        [](const auto& row) {
+            return row.samp_idx >= 1000 && row.samp_idx <= 1400 &&
+                   row.filter_idx <= 4 && row.snr > 8.0;
+        }));
 }

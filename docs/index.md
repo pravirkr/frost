@@ -9,12 +9,12 @@ sd_hide_title: true
   <div class="frost-hero-copy">
     <p class="frost-hero-title">FDMT-accelerated Optimal Search for Radio Transients</p>
     <p class="frost-hero-lede">
-      One command searches channelised intensity data for fast radio bursts
-      and single pulses: RFI excision, dedispersion with the Fast Dispersion
+      One command searches channelised intensity data, or raw baseband
+      voltages, for fast radio bursts and single pulses: RFI excision, dedispersion with the Fast Dispersion
       Measure Transform, matched filtering, and a clean list of candidates.
     </p>
     <div class="frost-badges">
-      <span class="frost-badge">Filterbank · PSRFITS · HDF5 · PSRDADA</span>
+      <span class="frost-badge">Filterbank · PSRFITS · HDF5 · PSRDADA · GUPPI RAW</span>
       <span class="frost-badge">Sub-band search</span>
       <span class="frost-badge">C++20 · OpenMP</span>
       <span class="frost-badge">CUDA &amp; HIP</span>
@@ -44,6 +44,8 @@ sub-band, and writes one row per candidate to `out/candidates.cand`.
 - Sigproc filterbank (`.fil`) and search-mode PSRFITS (`.sf`, `.fits`), single or multi-file.
 - Breakthrough Listen HDF5 filterbank, one beam of a multi-beam file.
 - Live PSRDADA ring buffers (Linux) and multi-beam searches in one process.
+- GUPPI RAW voltages, searched coherently with
+  [`frost baseband`](user_guide/baseband.md).
 :::
 
 :::{grid-item-card} RFI excision
@@ -125,16 +127,15 @@ getting_started/quickstart
 :caption: User guide
 
 user_guide/index
-user_guide/usage
 user_guide/inputs
 user_guide/configuration
 user_guide/rfi
 user_guide/search
 user_guide/candidates
+user_guide/usage
 user_guide/gpu
 user_guide/baseband
 user_guide/resources
-user_guide/quirks
 ```
 
 ```{toctree}

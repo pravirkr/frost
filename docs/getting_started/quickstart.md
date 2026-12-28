@@ -12,24 +12,27 @@ frost --file obs.fil --dm-max 1000 --output-dir out -v
 
 | Option | Meaning |
 |---|---|
-| `--file obs.fil` | The input: a sigproc filterbank, or a Breakthrough Listen HDF5 file (`.h5`). |
+| `--file obs.fil` | The input: a sigproc filterbank, search-mode PSRFITS (`.sf`, `.fits`) or Breakthrough Listen HDF5 (`.h5`) file. |
 | `--dm-max 1000` | Search DMs from 0 to 1000 pc cm⁻³. |
 | `--output-dir out` | Write candidates to `out/`, creating it if needed. |
-| `-v` | Log memory planning and one line per gulp. |
+| `-v` | Log the plan, memory and every gulp, and print a table of stage times at the end. |
 
 frost reads the file in *gulps* of up to 262144 samples. For each gulp it
 excises RFI, calibrates every channel to zero mean and unit noise,
 dedisperses every DM trial with FDMT, convolves each trial with boxcars of
 1, 2, 4, … 4096 samples, and keeps peaks above 6σ. Detections of one event
 at neighbouring times, DMs and widths are then clustered into one row. At
-the end it prints a summary line:
+the end it prints a short summary:
 
 ```text
-frost: read <N> sample(s) in <G> gulp(s) and searched <M> from obs.fil
+<C> candidates from <D> detections
+written to out/candidates.cand (<T> s of data in <W> s)
+best: S/N <S>, DM <DM>, t = <t> s, width <w> samples, <f_low>-<f_high> MHz
 ```
 
-`searched` can be smaller than `read`: the last samples of the input, shorter
-than the largest dispersion delay, cannot be searched at every DM.
+`-vv` also logs the samples read and searched. `searched` can be smaller than
+`read`: the last samples of the input, shorter than the largest dispersion
+delay, cannot be searched at every DM.
 
 If the default gulp does not fit in memory, frost picks a shorter one and
 says so in a warning. See [Memory and performance](../user_guide/resources.md).
@@ -51,8 +54,9 @@ layout:
 | 7 | `members` | Number of detections merged into this row |
 | 8, 9 | `begin`, `end` | First and last above-threshold sample |
 
-Fourteen more columns describe the frequency band of the detection; see
-[Candidates](../user_guide/candidates.md).
+Fourteen more columns describe the frequency band of the detection. In a
+sub-band search, rank by `snr_best` (column 14) and `dm_best` (column 20)
+instead; see [Candidates](../user_guide/candidates.md).
 
 To list the ten brightest candidates:
 

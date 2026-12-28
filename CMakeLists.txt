@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21...3.30)
 
 project(
   frost
-  VERSION 0.2.0
+  VERSION 0.3.0
   LANGUAGES CXX
   DESCRIPTION "FDMT-accelerated Optimal Search for Radio Transients"
 )
@@ -151,12 +151,6 @@ include("${CPM_PATH}/CPM.cmake")
 # A directory-scope variable: it applies to frost's dependencies and leaves
 # a parent project's CPM_USE_LOCAL_PACKAGES cache entry alone.
 set(CPM_USE_LOCAL_PACKAGES ${FROST_USE_SYSTEM_DEPS})
-if(DEFINED ENV{CPM_SOURCE_CACHE})
-  set(CPM_SOURCE_CACHE
-      $ENV{CPM_SOURCE_CACHE}
-      CACHE PATH "Directory to cache downloaded CPM sources"
-  )
-endif()
 
 # Target naming: library target is `frost`, exported alias is `frost::frost`.
 set(FROST_LIBRARY_NAME ${PROJECT_NAME})

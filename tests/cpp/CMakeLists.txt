@@ -1,9 +1,11 @@
 # Catch2 test framework (CPM).
-CPMFindPackage(
+CPMAddPackage(
   NAME Catch2
   VERSION 3.16.0
   GITHUB_REPOSITORY catchorg/Catch2
   OPTIONS "CATCH_INSTALL_DOCS OFF" "CATCH_INSTALL_EXTRAS OFF"
+  EXCLUDE_FROM_ALL YES
+  SYSTEM YES
 )
 if(NOT Catch2_FOUND AND NOT TARGET Catch2::Catch2WithMain)
   message(
@@ -63,8 +65,10 @@ function(frost_add_test_suite target suite)
   target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(
     ${target}
-    PRIVATE frost::frost
+    PRIVATE # First: the include directory of an environment that provides HDF5 or
+            # FFTW may hold another Catch2, which must not shadow this one.
             Catch2::Catch2WithMain
+            frost::frost
             ${FROST_COMPILE_OPTIONS}
             tomlplusplus
             OpenMP::OpenMP_CXX
@@ -80,11 +84,9 @@ function(frost_add_test_suite target suite)
   endif()
   target_compile_definitions(
     ${target} PRIVATE FROST_APP_PATH="$<TARGET_FILE:frost_app>"
-                      FROST_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
                       FROST_PROJECT_VERSION="${PROJECT_VERSION}"
                       FROST_CLI_REFERENCE="${PROJECT_SOURCE_DIR}/docs/reference/cli.md"
   )
-  frost_enable_coverage(${target})
   # One OpenMP thread per test: CTest runs tests in parallel, and more
   # threads per test oversubscribe the cores. Tests that exercise threading
   # set their own count.
@@ -121,7 +123,5 @@ frost_add_test_suite(frost_internal_tests internal)
 # Aggregate target building both test suites.
 add_custom_target(frost_tests DEPENDS frost_api_tests frost_internal_tests)
 
-add_test(NAME architecture COMMAND env SKIP_COMPILE=1
-                                   ${PROJECT_SOURCE_DIR}/scripts/check_architecture.sh
-)
+add_test(NAME architecture COMMAND ${PROJECT_SOURCE_DIR}/scripts/check_architecture.sh)
 set_tests_properties(architecture PROPERTIES LABELS "cpu;architecture")

@@ -1,12 +1,11 @@
 #pragma once
 
-#include <filesystem>
 #include <string>
 
 #include <psrio/block_source.hpp>
 
+#include <frost/common/config.hpp>
 #include <frost/common/policies.hpp>
-#include <frost/config/config.hpp>
 
 namespace frost::pipeline {
 
@@ -27,20 +26,6 @@ struct MemoryEstimate {
     SizeType total_bytes       = 0; // at the configured nsamps_gulp
 };
 
-MemoryEstimate estimate_host_memory(const config::PipelineConfig& cfg,
-                                    SizeType nchans,
-                                    SizeType ndm,
-                                    SizeType bytes_per_sample,
-                                    SizeType threads,
-                                    SizeType fdmt_state_bytes  = 0,
-                                    SizeType fdmt_hist_bytes   = 0,
-                                    SizeType search_rows       = 0,
-                                    SizeType rfi_scratch_bytes = 0);
-
-/** Largest `nsamps_gulp` whose estimate fits in `budget_bytes`; 0 when
- * even a gulp of 1 sample does not. */
-SizeType max_gulp_within(const MemoryEstimate& estimate, SizeType budget_bytes);
-
 /** Bytes this process can still allocate: `MemAvailable`, further limited
  * by the memory limit of this process's own cgroup and its ancestors (v2,
  * else v1, found through /proc/self/cgroup), less the cgroup's
@@ -48,13 +33,8 @@ SizeType max_gulp_within(const MemoryEstimate& estimate, SizeType budget_bytes);
  * macOS uses free/inactive pages. 0 when availability cannot be determined. */
 SizeType available_host_memory();
 
-/** As above with the /proc and cgroup mount points given (for tests). */
-SizeType available_host_memory(const std::filesystem::path& proc_root,
-                               const std::filesystem::path& cgroup_root);
-
 struct MemoryCheck {
-    MemoryEstimate estimate; // the selected backend's pool
-    SizeType requested_bytes = 0;
+    MemoryEstimate estimate;      // the selected backend's pool
     SizeType available_bytes = 0; // 0: unknown, nothing was enforced
     // GPU runs only: host memory of the run (raw input, host RFI, plan
     // tables, candidates) and the host memory available (0: unknown).
@@ -96,33 +76,6 @@ struct MinimumMemory {
 };
 
 /**
- * Compares the estimated host footprint of `cfg` against `available_bytes`
- * (0 queries `available_host_memory()`; if that is unknown too, nothing is
- * enforced) with 10% headroom, before execution workspaces are allocated.
- * When it does not fit: with `gulp_is_default` the gulp is lowered in
- * `cfg` to the largest multiple of 1024 samples that does (`lowered` is
- * set; the caller should warn), otherwise throws `std::runtime_error`
- * naming the estimate, the available memory and the largest gulp that fits.
- * A lowered gulp never goes below the dispersive `max_delay` at the last
- * DM trial plus `boxcar_max` (rounded up to 1024); when even that does not
- * fit, this throws.
- */
-MemoryCheck check_host_memory(config::PipelineConfig& cfg,
-                              const psrio::BlockSource& source,
-                              bool gulp_is_default,
-                              SizeType available_bytes = 0);
-
-/** Plans large buffers before allocating them. The selected backend's pool
- * (host RAM on CPU, device memory on GPU) is checked against
- * memory_limit_mib, or available memory when it is 0; an explicit limit is
- * also capped by availability. A GPU run is also checked against available
- * host memory (`available_host_bytes`, 0 queries `available_host_memory()`),
- * which memory_limit_mib does not change. When the selected pool does not
- * fit, the gulp is lowered or this throws, as for check_host_memory(). When
- * only host memory of a GPU run does not fit, a default gulp is lowered as
- * far as its floor; otherwise `host_exceeded` is set and nothing throws. Plan
- * metadata is constructed, but no FDMT engine/workspace is allocated. */
-/**
  * The smallest memory limit (`memory_limit_mib`) at which `cfg` plans at
  * cfg.nsamps_gulp on its selected backend, from
  * `FDMTBoxcar::estimate_minimum_memory()` (a few seconds on wide bands:
@@ -137,6 +90,23 @@ MinimumMemory minimum_memory(const config::PipelineConfig& cfg,
 SizeType floor_gulp(const config::PipelineConfig& cfg,
                     const psrio::BlockSource& source);
 
+/** Plans large buffers before allocating them. The selected backend's pool
+ * (host RAM on CPU, device memory on GPU) is checked against
+ * memory_limit_mib, or available memory when it is 0 (nothing is enforced
+ * when that is unknown); an explicit limit is also capped by availability.
+ *
+ * When the plan does not fit in 90% of the pool, a default gulp
+ * (`gulp_is_default`) is lowered in `cfg` to the largest multiple of 1024
+ * samples that does, never below `floor_gulp()`; `lowered` is set and the
+ * caller should warn. Otherwise this throws `std::runtime_error` naming the
+ * estimate, the pool and the largest gulp that fits.
+ *
+ * A GPU run is also checked against available host memory
+ * (`available_host_bytes`, 0 queries `available_host_memory()`), which
+ * memory_limit_mib does not change. When only that does not fit, a default
+ * gulp is lowered as far as its floor; otherwise `host_exceeded` is set and
+ * nothing throws. Plan metadata is constructed, but no FDMT
+ * engine/workspace is allocated. */
 MemoryCheck check_memory(config::PipelineConfig& cfg,
                          const psrio::BlockSource& source,
                          bool gulp_is_default,
@@ -154,4 +124,5 @@ SizeType engine_memory_budget(const config::PipelineConfig& cfg,
                               SizeType available_bytes = 0);
 
 SizeType available_device_memory(dmt::Exec exec);
+
 } // namespace frost::pipeline

@@ -30,7 +30,7 @@ parse:
         nargs: "*"
         flags: []
       spelling: CPMAddPackage
-      kwargs: &cpmaddpackagekwargs
+      kwargs:
         NAME: 1
         FORCE: 1
         VERSION: 1
@@ -58,43 +58,3 @@ parse:
         SOURCE_SUBDIR: 1
         PATCHES: +
         OPTIONS: +
-    cpmfindpackage:
-      pargs:
-        nargs: "*"
-        flags: []
-      spelling: CPMFindPackage
-      kwargs: *cpmaddpackagekwargs
-    cpmdeclarepackage:
-      pargs:
-        nargs: "*"
-        flags: []
-      spelling: CPMDeclarePackage
-      kwargs: *cpmaddpackagekwargs
-    packageproject:
-      pargs:
-        nargs: "*"
-        flags: []
-      spelling: packageProject
-      kwargs:
-        NAME: 1
-        VERSION: 1
-        NAMESPACE: 1
-        INCLUDE_DIR: 1
-        INCLUDE_DESTINATION: 1
-        INCLUDE_HEADER_PATTERN: 1
-        BINARY_DIR: 1
-        COMPATIBILITY: 1
-        VERSION_HEADER: 1
-        EXPORT_HEADER: 1
-        DISABLE_VERSION_SUFFIX: 1
-        CPACK: 1
-        DEPENDENCIES: +
-    cpmusepackagelock:
-      pargs: 1
-      spelling: CPMUsePackageLock
-    cpmregisterpackage:
-      pargs: 1
-      spelling: CPMRegisterPackage
-    cpmgetpackageversion:
-      pargs: 2
-      spelling: CPMGetPackageVersion

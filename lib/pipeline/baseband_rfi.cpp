@@ -1,9 +1,8 @@
-#include "lib/pipeline/baseband_rfi.hpp"
+#include "lib/internal/baseband_rfi.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <deque>
 #include <limits>
 #include <numbers>
@@ -14,10 +13,9 @@
 #include <dmt/algorithms/baseband_filterbank.hpp>
 #include <fmt/format.h>
 
-#include <frost/pipeline/baseband.hpp>
-
+#include "lib/internal/rfi_shared.hpp"
 #ifdef FROST_ENABLE_GPU
-#include "lib/pipeline/baseband_device.hpp"
+#include "lib/internal/device.hpp"
 #endif
 
 namespace frost::pipeline::baseband {
@@ -37,22 +35,17 @@ constexpr SizeType kMinViewRows = 256;
 constexpr SizeType kStatSamples    = 16384;
 constexpr SizeType kMinStatSamples = 64;
 
-std::uint64_t mix64(std::uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31U);
-}
+using prepare::rfi::kernels::splitmix64;
 
 // Standard normal deviates, drawn once (Box-Muller on a counter); noise
 // samples pick from them by hash, four elements per 64-bit hash, so a fill
 // costs no transcendental functions.
 constexpr SizeType kNormalBits = 16;
 const std::vector<float>& normal_table() {
-    static const std::vector<float> table = [] {
+    static const std::vector<float> kTable = [] {
         std::vector<float> out(SizeType{1} << kNormalBits);
         for (SizeType i = 0; i < out.size(); i += 2) {
-            const auto h  = mix64(i);
+            const auto h  = splitmix64(i);
             const auto u1 = (static_cast<double>(h >> 40U) + 0.5) / 16777216.0;
             const auto u2 =
                 (static_cast<double>(h & 0xFFFFFFULL) + 0.5) / 16777216.0;
@@ -63,13 +56,7 @@ const std::vector<float>& normal_table() {
         }
         return out;
     }();
-    return table;
-}
-
-SizeType sample_bytes(const psrio::BasebandSource& source) {
-    return static_cast<SizeType>(source.npol()) *
-           static_cast<SizeType>(source.ndim()) *
-           static_cast<SizeType>(source.nbit()) / 8;
+    return kTable;
 }
 
 dmt::BasebandFilterbankConfig view_config(const config::PipelineConfig& cfg,
@@ -85,8 +72,9 @@ dmt::BasebandFilterbankConfig view_config(const config::PipelineConfig& cfg,
     c.tscrunch     = geom.tscrunch;
     c.per_pol      = false;
     c.format       = baseband_format(source, cfg.baseband.sideband);
-    if (groups.size() > 1)
+    if (groups.size() > 1) {
         c.subband_groups.assign(groups.begin(), groups.end());
+    }
     return c;
 }
 
@@ -98,7 +86,6 @@ prepare::rfi::RfiConfig view_rfi_config(const config::PipelineConfig& cfg) {
     r.narrow.enabled         = false;
     r.kadane_channel.enabled = false;
     r.zero_dm                = prepare::rfi::ZeroDMMode::kOff;
-    r.equalize               = false;
     r.fill                   = prepare::rfi::FillMode::kMean;
     return r;
 }
@@ -121,12 +108,12 @@ prepare::rfi::BlockLayout view_layout(const dmt::BasebandFilterbankConfig& c,
 
 // Sorted, disjoint union of `spans`.
 void merge_spans(std::vector<psrio::SampleSpan>& spans) {
-    std::sort(spans.begin(), spans.end(),
-              [](const auto& a, const auto& b) { return a.start < b.start; });
+    std::ranges::sort(spans, {}, &psrio::SampleSpan::start);
     std::size_t out = 0;
     for (const auto& s : spans) {
-        if (s.count == 0)
+        if (s.count == 0) {
             continue;
+        }
         if (out > 0 && s.start <= spans[out - 1].start + spans[out - 1].count) {
             auto& last = spans[out - 1];
             const auto end =
@@ -159,8 +146,9 @@ float VoltageCodec::decode(const std::byte* sample, SizeType e) const {
     const auto shift    = m_msb_first ? 8U - (m_nbits * (i + 1U)) : m_nbits * i;
     const unsigned mask = (1U << m_nbits) - 1U;
     const auto code     = (byte >> shift) & mask;
-    if (m_nbits == 2)
+    if (m_nbits == 2) {
         return m_levels[code];
+    }
     const auto half = 1U << (m_nbits - 1U);
     if (m_signed) {
         return static_cast<float>(code >= half
@@ -183,7 +171,7 @@ void VoltageCodec::encode(std::byte* sample, SizeType e, float value) const {
             }
         }
     } else {
-        const int half = 1 << (m_nbits - 1U);
+        const int half = static_cast<int>(1U << (m_nbits - 1U));
         const auto q   = static_cast<int>(
             std::clamp(std::lround(value), static_cast<long>(-half),
                        static_cast<long>(half - 1)));
@@ -210,7 +198,7 @@ public:
         : m_geom(geometry(source, plan.get_n_p(), search_stride)),
           m_exec(exec),
           m_nsub(static_cast<SizeType>(source.nchan())),
-          m_slot(sample_bytes(source)),
+          m_slot(subband_sample_bytes(source)),
           m_descending(source.foff() < 0.0),
           m_codec(baseband_format(source, cfg.baseband.sideband)),
           m_seed(cfg.rfi.seed),
@@ -244,8 +232,11 @@ public:
 #endif
         if (exec.backend == dmt::Backend::kCPU) {
             m_staging.resize(groups.size());
-            for (std::size_t g = 0; g < groups.size(); ++g)
+            m_staging_spans.resize(groups.size());
+            for (std::size_t g = 0; g < groups.size(); ++g) {
                 m_staging[g].resize(bytes[g]);
+                m_staging_spans[g] = m_staging[g];
+            }
         }
         m_n_p    = plan.get_n_p();
         m_nchans = plan.get_nchans();
@@ -268,6 +259,7 @@ public:
     std::vector<SizeType> m_group_first;
     std::vector<SizeType> m_group_nchan;
     std::vector<std::vector<std::uint8_t>> m_staging;
+    std::vector<std::span<const std::uint8_t>> m_staging_spans;
 #ifdef FROST_ENABLE_GPU
     std::optional<pipeline::device::BasebandUpload> m_upload;
     std::optional<pipeline::device::DeviceFloats> m_device_view;
@@ -291,8 +283,9 @@ public:
 
     std::span<std::uint8_t> staging(SizeType g) {
 #ifdef FROST_ENABLE_GPU
-        if (m_upload)
+        if (m_upload) {
             return m_upload->host(g);
+        }
 #endif
         return m_staging.at(g);
     }
@@ -300,11 +293,11 @@ public:
     // Recorded subband `m`'s first sample in the staging.
     const std::byte* staged(SizeType m) {
         std::size_t g = 0;
-        while (m >= m_group_first[g] + m_group_nchan[g])
+        while (m >= m_group_first[g] + m_group_nchan[g]) {
             ++g;
+        }
         const auto c = m - m_group_first[g];
-        return reinterpret_cast<const std::byte*>(staging(g).data()) +
-               (c * m_geom.block * m_slot);
+        return std::as_bytes(staging(g)).data() + (c * m_geom.block * m_slot);
     }
 
     // Mean and rms of every (subband, element) over a sample of the staged
@@ -326,10 +319,12 @@ public:
             for (SizeType i = 0; i < valid; i += step) {
                 const auto t = start + i;
                 while (j < exclude.size() &&
-                       exclude[j].start + exclude[j].count <= t)
+                       exclude[j].start + exclude[j].count <= t) {
                     ++j;
-                if (j < exclude.size() && exclude[j].start <= t)
+                }
+                if (j < exclude.size() && exclude[j].start <= t) {
                     continue;
+                }
                 const auto* sample = src + (i * m_slot);
                 for (SizeType e = 0; e < kSampleElements; ++e) {
                     const double x = m_codec.decode(sample, e);
@@ -338,8 +333,9 @@ public:
                 }
                 ++n;
             }
-            if (n < kMinStatSamples && m_have_stats[m] != 0)
+            if (n < kMinStatSamples && m_have_stats[m] != 0) {
                 continue;
+            }
             for (SizeType e = 0; e < kSampleElements; ++e) {
                 const auto k    = (m * kSampleElements) + e;
                 const auto nn   = static_cast<double>(std::max<SizeType>(n, 1));
@@ -348,20 +344,21 @@ public:
                 m_rms[k]        = static_cast<float>(
                     std::sqrt(std::max(0.0, (sum2[e] / nn) - (mean * mean))));
             }
-            if (n > 0)
+            if (n > 0) {
                 m_have_stats[m] = 1U;
+            }
         }
     }
 
     void fill(SizeType m, SizeType t, std::byte* dst, SizeType n) const {
         const auto* mean              = m_mean.data() + (m * kSampleElements);
         const auto* rms               = m_rms.data() + (m * kSampleElements);
-        const auto seed               = mix64(m_seed);
+        const auto seed               = splitmix64(m_seed);
         const auto& table             = normal_table();
         constexpr std::uint64_t kMask = (std::uint64_t{1} << kNormalBits) - 1;
         for (SizeType i = 0; i < n; ++i) {
             auto* sample = dst + (i * m_slot);
-            auto h       = mix64((((t + i) * m_nsub) + m) ^ seed);
+            auto h       = splitmix64((((t + i) * m_nsub) + m) ^ seed);
             for (SizeType e = 0; e < kSampleElements; ++e) {
                 m_codec.encode(sample, e,
                                mean[e] + (rms[e] * table[h & kMask]));
@@ -373,7 +370,7 @@ public:
     void fill_staging(SizeType start,
                       std::span<const psrio::SampleSpan> spans) {
         for (std::size_t g = 0; g < m_group_first.size(); ++g) {
-            auto* base = reinterpret_cast<std::byte*>(staging(g).data());
+            auto* base = std::as_writable_bytes(staging(g)).data();
             for (SizeType c = 0; c < m_group_nchan[g]; ++c) {
                 auto* chan = base + (c * m_geom.block * m_slot);
                 for (const auto& s : spans) {
@@ -394,11 +391,8 @@ public:
         }
 #endif
         (void)stream;
-        std::vector<std::span<const std::uint8_t>> in(m_staging.size());
-        for (std::size_t g = 0; g < m_staging.size(); ++g)
-            in[g] = m_staging[g];
         m_fb.execute<std::uint8_t>(
-            std::span<const std::span<const std::uint8_t>>(in),
+            std::span<const std::span<const std::uint8_t>>(m_staging_spans),
             std::span<float>(m_view));
     }
 
@@ -408,17 +402,10 @@ public:
             std::span<const psrio::SampleSpan> gaps,
             dmt::Stream stream) {
         m_spans.assign(gaps.begin(), gaps.end());
-        for (const auto& g : gaps)
+        for (const auto& g : gaps) {
             m_totals.samples_gap += g.count;
-        // The view sees noise where the recorder lost samples.
-        if (!gaps.empty()) {
-            measure(start, valid, gaps);
-            fill_staging(start, gaps);
         }
-        auto t = Clock::now();
-        run_view(stream);
-        m_totals.view_s += seconds_since(t);
-
+        m_totals.last       = {};
         const auto row_step = m_geom.tscrunch * m_geom.hop;
         const auto overlap  = m_geom.n_v - m_geom.hop;
         SizeType rows       = m_geom.rows;
@@ -427,16 +414,27 @@ public:
                        ? std::min(rows, (valid - overlap) / row_step)
                        : 0;
         }
-        t = Clock::now();
         if (rows > 0) {
+            // The view sees noise where the recorder lost samples.
+            auto t = Clock::now();
+            if (!gaps.empty()) {
+                measure(start, valid, gaps);
+                m_totals.stats_s += seconds_since(t);
+                fill_staging(start, gaps);
+                t = Clock::now();
+            }
+            run_view(stream);
+            m_totals.view_s += seconds_since(t);
+
+            t                 = Clock::now();
             const auto nchans = m_fb.get_nchans();
-            m_cleaner.execute({reinterpret_cast<std::uint8_t*>(m_view.data()),
-                               rows * nchans * sizeof(float)});
+            m_cleaner.execute(std::span(m_view).first(rows * nchans));
             m_totals.last    = m_cleaner.report();
             const auto flags = m_cleaner.time_flags();
             for (SizeType r = 0; r < flags.size() && r < rows; ++r) {
-                if (flags[r] == 0)
+                if (flags[r] == 0) {
                     continue;
+                }
                 ++m_totals.rows_flagged;
                 const auto lo = r * row_step;
                 const auto hi = std::min(lo + row_step + overlap, valid);
@@ -456,27 +454,30 @@ public:
                 entry.start = start;
                 entry.end   = start + (rows * row_step) + overlap;
                 m_flagged.push_back(std::move(entry));
-                ++m_totals.blocks_chan_rfi;
             }
+            m_totals.clean_s += seconds_since(t);
         }
-        m_totals.clean_s += seconds_since(t);
         m_totals.rows += rows;
-        ++m_totals.blocks;
+        // The gaps alone were measured before the view, if there was one.
+        const bool flagged = m_spans.size() > gaps.size();
         merge_spans(m_spans);
-        t = Clock::now();
-        if (!m_spans.empty())
+        const auto t = Clock::now();
+        if (flagged || (rows == 0 && !gaps.empty())) {
             measure(start, valid, m_spans);
+        }
         m_totals.stats_s += seconds_since(t);
-        for (const auto& s : m_spans)
+        for (const auto& s : m_spans) {
             m_totals.samples_noise += s.count;
+        }
         return m_spans;
     }
 
     std::span<const std::uint8_t>
     plan_mask(SizeType p, std::span<const SizeType> offsets, SizeType block) {
-        const auto min_off = *std::min_element(offsets.begin(), offsets.end());
-        while (!m_flagged.empty() && m_flagged.front().end <= p + min_off)
+        const auto min_off = std::ranges::min(offsets);
+        while (!m_flagged.empty() && m_flagged.front().end <= p + min_off) {
             m_flagged.pop_front();
+        }
         m_plan_mask.assign(m_nchans, 1U);
         bool any = false;
         // Each subband's own read window of the block; view channels match
@@ -486,8 +487,9 @@ public:
             const auto lo = p + offsets[m];
             const auto hi = lo + block;
             for (const auto& f : m_flagged) {
-                if (f.start >= hi || f.end <= lo)
+                if (f.start >= hi || f.end <= lo) {
                     continue;
+                }
                 for (SizeType u = 0; u < m_n_p; ++u) {
                     const auto c = (s * m_n_p) + u;
                     if (f.channels[c] != 0) {
@@ -497,8 +499,9 @@ public:
                 }
             }
         }
-        if (!any)
+        if (!any) {
             return {};
+        }
         return m_plan_mask;
     }
 
@@ -506,9 +509,7 @@ public:
         RfiMemory out;
         const auto fb = m_fb.get_memory_usage().total();
         out.host = m_view.size() * sizeof(float) + m_cleaner.memory_usage();
-        SizeType staging = 0;
-        for (std::size_t g = 0; g < m_group_nchan.size(); ++g)
-            staging += m_group_nchan[g] * m_geom.block * m_slot;
+        const SizeType staging = m_nsub * m_geom.block * m_slot;
         out.host += staging;
         if (m_exec.backend == dmt::Backend::kCPU) {
             out.host += fb;
@@ -530,11 +531,10 @@ RfiViewGeometry BasebandRfi::geometry(const psrio::BasebandSource& source,
             n_p));
     }
     RfiViewGeometry g;
-    g.n_v = n_p;
-    g.hop = std::max<SizeType>(1, g.n_v / 2);
-    const auto frame_s =
-        static_cast<double>(g.hop) * static_cast<double>(source.tsamp());
-    g.tscrunch = std::max<SizeType>(
+    g.n_v              = n_p;
+    g.hop              = std::max<SizeType>(1, g.n_v / 2);
+    const auto frame_s = static_cast<double>(g.hop) * source.tsamp();
+    g.tscrunch         = std::max<SizeType>(
         1, static_cast<SizeType>(std::llround(kViewTsamp / frame_s)));
     const auto row_step = g.tscrunch * g.hop;
     g.rows              = std::max(kMinViewRows, search_stride / row_step);
@@ -558,13 +558,14 @@ RfiMemory BasebandRfi::estimate_memory(const config::PipelineConfig& cfg,
         view_rfi_config(cfg), layout, cfg.baseline_length,
         static_cast<SizeType>(std::max(exec.nthreads, 1)));
     const auto view    = layout.nchans * geom.rows * sizeof(float);
-    const auto staging = fbc.nsub * geom.block * sample_bytes(source);
+    const auto staging = fbc.nsub * geom.block * subband_sample_bytes(source);
     RfiMemory out;
     out.host = view + cleaner + staging;
-    if (exec.backend == dmt::Backend::kCPU)
+    if (exec.backend == dmt::Backend::kCPU) {
         out.host += fb.total();
-    else
+    } else {
         out.device = fb.total() + staging + view;
+    }
     return out;
 }
 

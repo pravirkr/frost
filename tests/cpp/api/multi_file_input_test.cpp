@@ -1,28 +1,29 @@
 // Input from several contiguous files and from search-mode PSRFITS: the
 // pipeline must see the same stream as from one file, so candidates match
 // exactly; requantised 8-bit PSRFITS must still find an injected pulse.
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <memory>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
-#include <spdlog/sinks/ostream_sink.h>
-#include <spdlog/spdlog.h>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
+#include "support/cand_reader.hpp"
 #include "support/fake_filterbank.hpp"
 #include "support/fake_psrfits.hpp"
 #include "support/temp_dir.hpp"
+#include "support/test_helpers.hpp"
 
 using Catch::Matchers::ContainsSubstring;
 using frost::SizeType;
@@ -73,20 +74,9 @@ std::string run(frost::config::PipelineConfig cfg) {
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
-// The brightest row: (S/N, sample).
-std::pair<double, SizeType> brightest(const std::string& cands) {
-    std::istringstream rows(cands);
-    std::string row;
-    std::pair<double, SizeType> best{0.0, 0};
-    while (std::getline(rows, row)) {
-        std::istringstream cols(row);
-        double snr   = 0.0;
-        SizeType idx = 0;
-        cols >> snr >> idx;
-        if (snr > best.first)
-            best = {snr, idx};
-    }
-    return best;
+frost::test::CandRow brightest(const std::string& cands) {
+    std::istringstream in(cands);
+    return frost::test::brightest_row(frost::test::read_cand(in));
 }
 
 } // namespace
@@ -146,7 +136,14 @@ TEST_CASE("contiguous sigproc files read as one stream", "[input]") {
         in.files = {a, c};
         CHECK_THROWS(frost::pipeline::open_input(in));
     }
-    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("open_input takes either files or a PSRDADA key", "[input]") {
+    CHECK_THROWS_AS(frost::pipeline::open_input({}), std::invalid_argument);
+    frost::config::InputConfig both;
+    both.files    = {"a.fil"};
+    both.dada_key = "0xdada";
+    CHECK_THROWS_AS(frost::pipeline::open_input(both), std::invalid_argument);
 }
 
 TEST_CASE("search-mode PSRFITS is searched as calibrated Stokes I",
@@ -199,11 +196,11 @@ TEST_CASE("search-mode PSRFITS is searched as calibrated Stokes I",
             CHECK(frost::pipeline::resolve_coherent_dm(coherent.dedisp,
                                                        source) == 12.5);
         }
-        const auto [fil_snr, fil_samp] = brightest(from_fil);
-        const auto [coh_snr, coh_samp] = brightest(run(coherent));
-        CHECK(coh_snr > 0.9 * fil_snr);
-        CHECK((coh_samp > fil_samp ? coh_samp - fil_samp
-                                   : fil_samp - coh_samp) <= 2);
+        const auto want = brightest(from_fil);
+        const auto got  = brightest(run(coherent));
+        CHECK(got.snr > 0.9 * want.snr);
+        CHECK(std::abs(static_cast<double>(got.samp_idx) -
+                       static_cast<double>(want.samp_idx)) <= 2.0);
     }
     SECTION("contiguous PSRFITS files join in start-time order") {
         constexpr SizeType kSplit = 4096;
@@ -233,7 +230,6 @@ TEST_CASE("search-mode PSRFITS is searched as calibrated Stokes I",
         in.files = {sf, fil};
         CHECK_THROWS(frost::pipeline::open_input(in));
     }
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("a PSRFITS NSTOT short of the file's rows is reported",
@@ -247,45 +243,69 @@ TEST_CASE("a PSRFITS NSTOT short of the file's rows is reported",
     const auto full_sf = frost::testing::write_fake_psrfits(
         (dir / "full.sf").string(), s, samples, 2048, 0.0, kNSamps);
 
-    std::ostringstream captured;
-    auto previous = spdlog::default_logger();
-    auto logger   = std::make_shared<spdlog::logger>(
-        "nstot", std::make_shared<spdlog::sinks::ostream_sink_mt>(captured));
-    logger->set_level(spdlog::level::warn);
-    logger->set_pattern("%v");
-    spdlog::set_default_logger(logger);
+    frost::test::LogCapture capture;
     frost::config::InputConfig in;
     in.files          = {short_sf};
     const auto shortn = frost::pipeline::open_input(in).nsamples();
-    logger->flush();
-    const auto warned = captured.str();
-    captured.str("");
+    const auto warned = capture.text();
+    capture.clear();
     in.files         = {full_sf};
     const auto fulln = frost::pipeline::open_input(in).nsamples();
-    logger->flush();
-    const auto quiet = captured.str();
-    spdlog::set_default_logger(previous);
 
     CHECK(shortn == 2048);
     CHECK_THAT(warned, ContainsSubstring("NSTOT is 2048 samples but the file "
                                          "holds 4 sub-integrations of 2048"));
     CHECK(fulln == kNSamps);
-    CHECK(quiet.empty());
-    std::filesystem::remove_all(dir);
+    CHECK(capture.text().empty());
 }
 
 TEST_CASE("input file configuration", "[input][config]") {
-    // The 0.1 key names one file; both keys at once are an error.
-    const auto alias = frost::config::PipelineConfig::from_toml_string(
-        "[input]\nsigproc_file = \"a.fil\"\n");
-    CHECK(alias.input.files == std::vector<std::string>{"a.fil"});
     const auto list = frost::config::PipelineConfig::from_toml_string(
         "[input]\nfiles = [\"a.sf\", \"b.sf\"]\n");
     CHECK(list.input.files == std::vector<std::string>{"a.sf", "b.sf"});
-    CHECK_THROWS_WITH(frost::config::PipelineConfig::from_toml_string(
-                          "[input]\nfiles = [\"a.fil\"]\n"
-                          "sigproc_file = \"b.fil\"\n"),
-                      ContainsSubstring("not both"));
     CHECK_THROWS(frost::config::PipelineConfig::from_toml_string(
         "[input]\nfiles = [1]\n"));
+}
+
+TEST_CASE("32-bit sigproc samples stay IEEE float", "[input]") {
+    const std::vector<float> values{1.0F, 2.0F, 3.0F, 4.0F,
+                                    5.0F, 6.0F, 7.0F, 8.0F};
+    frost::testing::FakeFilterbankSpec s;
+    s.nchans = 2;
+    s.nbits  = 32;
+    s.beam   = 3;
+    frost::config::InputConfig input;
+    input.files = {frost::testing::write_sigproc(
+        (frost::test::unique_temp_dir("float_fil") / "in.fil").string(), s,
+        std::as_bytes(std::span(values)))};
+    auto file   = frost::pipeline::open_input(input);
+    CHECK(frost::to_data_type(file.sample_type()) == frost::DataType::kFloat32);
+    CHECK(file.beam() == 3);
+    std::vector<float> got(values.size());
+    CHECK(file.read_block(4, std::as_writable_bytes(std::span(got))) == 4);
+    CHECK(got == values);
+}
+
+TEST_CASE("the RFI layout uses the stored channel axis", "[input][robust]") {
+    const std::vector<uint8_t> values{10, 20, 30, 40};
+    frost::testing::FakeFilterbankSpec s;
+    s.nchans = 4;
+    frost::config::InputConfig input;
+    input.files       = {frost::testing::write_sigproc(
+        (frost::test::unique_temp_dir("stored_order") / "in.fil").string(), s,
+        std::span<const uint8_t>(values))};
+    auto source       = frost::pipeline::open_input(input);
+    const auto layout = frost::pipeline::rfi_block_layout(source, 16);
+    CHECK(layout.f0 == 1400.0);
+    CHECK(layout.df == -1.0);
+    CHECK(layout.tsamp == 0.001);
+    std::vector<uint8_t> got(4);
+    CHECK(source.read_block(1, std::as_writable_bytes(std::span(got))) == 1);
+    CHECK(got == values);
+
+    // A caller's source that reverses its channels would not match that axis.
+    source.set_fswap(true);
+    CHECK_THROWS_WITH(
+        frost::pipeline::Pipeline(frost::config::PipelineConfig{}, source),
+        ContainsSubstring("stored channel order"));
 }

@@ -1,19 +1,15 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <filesystem>
 #include <limits>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,12 +25,12 @@
 #include <frost/search/candidate.hpp>
 #include <frost/search/postprocess.hpp>
 
-#include "lib/pipeline/baseband_rfi.hpp"
-#include "lib/pipeline/engine_config.hpp"
+#include "lib/internal/baseband_rfi.hpp"
 #ifdef FROST_ENABLE_GPU
-#include "lib/pipeline/baseband_device.hpp"
-#include "lib/prepare/device_rfi.hpp" // WaterfallBuffer: the explicit stream
+#include "lib/internal/device.hpp"
 #endif
+#include "lib/internal/engine_config.hpp"
+#include "lib/internal/prefetch.hpp"
 
 namespace frost::pipeline {
 
@@ -47,210 +43,14 @@ double seconds_since(Clock::time_point start) {
 double mib(SizeType bytes) { return static_cast<double>(bytes) / 1048576.0; }
 double gib(SizeType bytes) { return static_cast<double>(bytes) / 1073741824.0; }
 
-// Recorded channel and band order: dmt reads descending subbands directly,
-// so nothing is reversed on the host.
-constexpr psrio::VoltageRead kRecorded{
-    .order               = psrio::VoltageOrder::kFreqMajor,
-    .frequency_ascending = false,
-};
-
-// Bytes of one time sample of one subband: two polarisations, complex.
-SizeType subband_sample_bytes(const psrio::BasebandSource& source) {
-    const auto bits = static_cast<SizeType>(source.npol()) *
-                      static_cast<SizeType>(source.ndim()) *
-                      static_cast<SizeType>(source.nbit());
-    if (bits % 8 != 0) {
-        throw std::invalid_argument(
-            "frost baseband: a subband sample is not a whole number of bytes");
-    }
-    return bits / 8;
-}
-
 // Without a limit or a measurable pool, dmt's own default budget.
 constexpr SizeType kUnknownPoolBytes = SizeType{10} << 30U;
 
-SizeType pool_bytes(const config::PipelineConfig& cfg, const dmt::Exec& exec) {
-    if (cfg.memory_limit_mib > 0)
-        return cfg.memory_limit_mib << 20U;
-    const auto available = exec.backend == dmt::Backend::kCPU
-                               ? available_host_memory()
-                               : available_device_memory(exec);
-    return available > 0 ? available : kUnknownPoolBytes;
-}
-
-// Double-buffered baseband chunk reader: when `async` is true, one reader
-// thread fills the idle buffer while the caller analyses RFI and searches.
-class BasebandPrefetch {
-public:
-    BasebandPrefetch(psrio::BasebandSource& source,
-                     std::span<const std::uint64_t> groups,
-                     SizeType chunk,
-                     SizeType slot_bytes,
-                     bool async)
-        : m_source(&source),
-          m_chunk(chunk),
-          m_async(async) {
-        const std::size_t nslots = async ? 2 : 1;
-        for (std::size_t s = 0; s < nslots; ++s) {
-            m_bufs[s].resize(groups.size());
-            m_spans[s].resize(groups.size());
-            for (std::size_t g = 0; g < groups.size(); ++g) {
-                const auto nbytes =
-                    static_cast<SizeType>(groups[g]) * chunk * slot_bytes;
-                m_bufs[s][g].resize(nbytes);
-                m_spans[s][g] = m_bufs[s][g];
-                m_total_bytes += nbytes;
-            }
-        }
-    }
-
-    BasebandPrefetch(const BasebandPrefetch&)            = delete;
-    BasebandPrefetch& operator=(const BasebandPrefetch&) = delete;
-    ~BasebandPrefetch() { shutdown(); }
-
-    struct Chunk {
-        std::span<const std::vector<std::byte>> groups;
-        SizeType nread = 0;
-    };
-
-    Chunk next() {
-        if (!m_async) {
-            const auto start = Clock::now();
-            const auto got =
-                m_source->read_groups(m_chunk, kRecorded, m_spans[0]);
-            m_read_s += seconds_since(start);
-            return {m_bufs[0], got};
-        }
-        ensure_thread();
-        if (!m_have_current) {
-            request(0);
-            m_current      = 0;
-            m_have_current = true;
-        }
-        wait_ready(m_current);
-        rethrow();
-        const int done = m_current;
-        const auto got = m_nread[static_cast<std::size_t>(done)];
-        if (got == m_chunk) {
-            const int other = 1 - done;
-            request(other);
-            m_current = other;
-        }
-        return {m_bufs[static_cast<std::size_t>(done)], got};
-    }
-
-    void shutdown() {
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            m_stop = true;
-            m_cv.notify_all();
-        }
-        if (m_thread.joinable()) {
-            m_thread.join();
-        }
-    }
-
-    double read_seconds() const {
-        std::lock_guard<std::mutex> lock(m_mu);
-        return m_read_s;
-    }
-
-    SizeType bytes() const noexcept { return m_total_bytes; }
-
-private:
-    void ensure_thread() {
-        if (!m_thread.joinable()) {
-            m_thread = std::thread([this] { run(); });
-        }
-    }
-
-    void request(int slot) {
-        std::lock_guard<std::mutex> lock(m_mu);
-        m_ready[static_cast<std::size_t>(slot)] = false;
-        m_requested                             = slot;
-        m_cv.notify_all();
-    }
-
-    void wait_ready(int slot) {
-        std::unique_lock<std::mutex> lock(m_mu);
-        m_cv.wait(lock, [&] {
-            return m_ready[static_cast<std::size_t>(slot)] || m_eptr;
-        });
-    }
-
-    void rethrow() {
-        std::exception_ptr eptr;
-        {
-            std::lock_guard<std::mutex> lock(m_mu);
-            eptr = m_eptr;
-        }
-        if (eptr) {
-            std::rethrow_exception(eptr);
-        }
-    }
-
-    void run() {
-        while (true) {
-            int slot = -1;
-            {
-                std::unique_lock<std::mutex> lock(m_mu);
-                m_cv.wait(lock, [&] { return m_stop || m_requested >= 0; });
-                if (m_stop) {
-                    return;
-                }
-                slot        = m_requested;
-                m_requested = -1;
-            }
-            SizeType got   = 0;
-            double seconds = 0.0;
-            std::exception_ptr eptr;
-            try {
-                const auto start = Clock::now();
-                got              = m_source->read_groups(
-                    m_chunk, kRecorded,
-                    m_spans[static_cast<std::size_t>(slot)]);
-                seconds = seconds_since(start);
-            } catch (...) {
-                eptr = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lock(m_mu);
-                if (eptr) {
-                    m_eptr = eptr;
-                    m_cv.notify_all();
-                    return;
-                }
-                m_nread[static_cast<std::size_t>(slot)] = got;
-                m_read_s += seconds;
-                m_ready[static_cast<std::size_t>(slot)] = true;
-                m_cv.notify_all();
-            }
-        }
-    }
-
-    psrio::BasebandSource* m_source;
-    SizeType m_chunk;
-    bool m_async;
-    SizeType m_total_bytes = 0;
-    std::array<std::vector<std::vector<std::byte>>, 2> m_bufs;
-    std::array<std::vector<std::span<std::byte>>, 2> m_spans;
-    std::array<SizeType, 2> m_nread{};
-    std::array<bool, 2> m_ready{};
-    mutable std::mutex m_mu;
-    std::condition_variable m_cv;
-    std::thread m_thread;
-    int m_requested     = -1;
-    int m_current       = 0;
-    bool m_have_current = false;
-    bool m_stop         = false;
-    double m_read_s     = 0.0;
-    std::exception_ptr m_eptr;
-};
-
 } // namespace
 
-dmt::BasebandFormat baseband_format(const psrio::BasebandSource& source,
-                                    config::Sideband sideband) {
+dmt::BasebandFormat
+baseband::baseband_format(const psrio::BasebandSource& source,
+                          config::Sideband sideband) {
     if (sideband == config::Sideband::kUnset) {
         throw std::invalid_argument(
             "frost baseband: the sideband (upper or lower) must be given");
@@ -266,9 +66,9 @@ dmt::BasebandFormat baseband_format(const psrio::BasebandSource& source,
 }
 
 dmt::CohFDMTBoxcarConfig
-make_cohfdmt_config(const config::PipelineConfig& cfg,
-                    const psrio::BasebandSource& source,
-                    SizeType max_memory_bytes) {
+baseband::make_cohfdmt_config(const config::PipelineConfig& cfg,
+                              const psrio::BasebandSource& source,
+                              SizeType max_memory_bytes) {
     dmt::CohFDMTBoxcarConfig out;
     auto& c            = out.cfdmt;
     c.f_center         = static_cast<float>(source.center_frequency());
@@ -292,7 +92,7 @@ make_cohfdmt_config(const config::PipelineConfig& cfg,
     b.peak_mode        = cfg.search.peak_mode;
     b.max_candidates   = cfg.search.max_candidates;
     b.max_cands_per_dm = cfg.search.max_cands_per_dm;
-    b.overflow_policy = engine::dmt_overflow_policy(cfg.search.overflow_policy);
+    b.overflow_policy  = engine::kOverflowPolicy;
     return out;
 }
 
@@ -302,7 +102,7 @@ public:
         : m_cfg(validated(cfg)),
           m_source(source),
           m_exec(engine::execution(m_cfg.dedisp)),
-          m_slot(subband_sample_bytes(source)),
+          m_slot(baseband::subband_sample_bytes(source)),
           m_groups(source.group_nchans(kRecorded)),
           m_engine(build_engine()),
           m_postprocess(m_cfg.search, postprocess_layout()) {
@@ -310,7 +110,7 @@ public:
         m_offsets        = plan.get_subband_read_offsets();
         m_block          = m_engine.get_block_nsamps();
         m_stride         = m_engine.get_stride_nsamps();
-        m_max_offset = *std::max_element(m_offsets.begin(), m_offsets.end());
+        m_max_offset     = std::ranges::max(m_offsets);
         allocate_buffers();
         m_rfi.emplace(m_cfg, m_source, plan, m_exec, m_groups, m_stride);
         // The ring keeps every sample a block reads, from the block start to
@@ -322,7 +122,7 @@ public:
         if (!m_cfg.output.per_gulp_files) {
             m_writer.emplace(std::filesystem::path(m_cfg.output.output_dir) /
                                  "candidates.cand",
-                             static_cast<double>(plan.get_tsamp()),
+                             plan.get_tsamp(),
                              output::CandWriter::OpenMode::kTruncate,
                              plan.get_output_time_offset());
         }
@@ -341,20 +141,20 @@ public:
     }
 
     SizeType execute() {
-        if (m_done)
+        if (m_done) {
             return 0;
+        }
         const engine::ThreadScope scope(m_exec.nthreads);
         const auto start  = Clock::now();
         const auto before = m_read_end;
         const auto need   = m_position + m_max_offset + m_block;
         clean_to(need);
         if (m_clean_end >= need) {
-            search_block(m_block + m_max_offset);
+            search_and_publish(m_block + m_max_offset, false);
             m_position += m_stride;
         } else {
             // End of the stream: the rest is shorter than a block.
-            const auto valid = m_clean_end - m_position;
-            search_tail(valid);
+            search_and_publish(m_clean_end - m_position, true);
             m_done = true;
             finish();
         }
@@ -372,8 +172,8 @@ private:
     static config::PipelineConfig validated(const config::PipelineConfig& c) {
         c.validate_baseband();
         auto out = c;
-        if (out.dedisp.device != dmt::Backend::kCPU)
-            out.dedisp.nthreads = 1;
+        engine::set_log_level(out.verbosity);
+        engine::clamp_gpu_threads(out.dedisp);
         return out;
     }
 
@@ -388,11 +188,14 @@ private:
             bool host_limited = false;
             try {
                 if (auto config =
-                        plan_engine(kUsefulFractions[i], false, host_limited))
+                        plan_engine(kUsefulFractions[i], false, host_limited)) {
                     return dmt::algorithms::CohFDMTBoxcar(*config, m_exec);
+                }
+                // NOLINTBEGIN(bugprone-empty-catch) -- fall through to next fraction
             } catch (const dmt::MemoryBudgetError&) {
-                // dmt: that fraction's block is over the budget.
+                // dmt: that fraction's block is over the budget; try next.
             }
+            // NOLINTEND(bugprone-empty-catch)
             if (host_limited) {
                 spdlog::warn("Blocks with {:.0f}% useful output exceed "
                              "available host memory; trying {:.0f}% with more "
@@ -432,20 +235,22 @@ private:
     std::optional<dmt::CohFDMTBoxcarConfig>
     plan_engine(float useful, bool last, bool& host_limited) {
         host_limited      = false;
-        const auto pool   = pool_bytes(m_cfg, m_exec);
+        const auto known  = engine::memory_pool_bytes(m_cfg);
+        const auto pool   = known != 0 ? known : kUnknownPoolBytes;
         const auto target = pool - (pool / 10);
         const auto postproc =
             search::CandidatePostprocessPlan::estimate_memory(m_cfg.search);
         auto budget = target;
         for (int attempt = 0; attempt < 4; ++attempt) {
-            auto config = make_cohfdmt_config(m_cfg, m_source, budget);
+            auto config =
+                baseband::make_cohfdmt_config(m_cfg, m_source, budget);
             config.cfdmt.min_useful_fraction = useful;
             const auto est =
                 dmt::algorithms::CohFDMTBoxcar::estimate_plan(config, m_exec);
             const auto block   = est.plan.get_block_nsamps();
             const auto stride  = est.plan.get_stride_nsamps();
             const auto& offs   = est.plan.get_subband_read_offsets();
-            const auto max_off = *std::max_element(offs.begin(), offs.end());
+            const auto max_off = std::ranges::max(offs);
             const auto nsub    = static_cast<SizeType>(m_source.nchan());
             const auto n_p     = est.plan.get_n_p();
             const auto rfi     = baseband::BasebandRfi::estimate_memory(
@@ -485,8 +290,9 @@ private:
             }
             const auto over = used - target;
             if (own >= target || over >= budget) {
-                if (!last)
+                if (!last) {
                     return std::nullopt;
+                }
                 throw std::runtime_error(fmt::format(
                     "frost baseband: the search needs {:.1f} MiB of {} memory "
                     "({:.1f} MiB frost buffers) but {:.1f} MiB is available; "
@@ -497,8 +303,9 @@ private:
             }
             budget -= over;
         }
-        if (!last)
+        if (!last) {
             return std::nullopt;
+        }
         throw std::runtime_error(
             "frost baseband: could not fit the search in the memory budget");
     }
@@ -513,14 +320,15 @@ private:
         m_dense_row.assign(owned.size(), kUnowned);
         m_trial_dms.clear();
         for (SizeType row = 0; row < owned.size(); ++row) {
-            if (owned[row] == 0)
+            if (owned[row] == 0) {
                 continue;
+            }
             m_dense_row[row] = static_cast<std::uint32_t>(m_trial_dms.size());
             m_trial_dms.push_back(plan.get_dm(row / nfine, row % nfine));
         }
         search::CandidatePostprocessLayout layout;
         layout.nchans         = plan.get_nchans();
-        layout.tsamp          = static_cast<double>(plan.get_tsamp());
+        layout.tsamp          = plan.get_tsamp();
         layout.frequency_step = static_cast<double>(plan.get_bw_chan());
         layout.f_bottom_mhz   = static_cast<double>(plan.get_f_min());
         layout.trial_dms      = m_trial_dms;
@@ -539,8 +347,9 @@ private:
         }
         // Subband s in recorded order: its group and channel in the group.
         for (std::size_t g = 0; g < ngroups; ++g) {
-            for (SizeType c = 0; c < m_groups[g]; ++c)
+            for (SizeType c = 0; c < m_groups[g]; ++c) {
                 m_subband.push_back({g, c});
+            }
         }
         if (m_subband.size() != m_offsets.size()) {
             throw std::logic_error("frost baseband: subband count mismatch");
@@ -549,15 +358,20 @@ private:
         if (m_exec.backend != dmt::Backend::kCPU) {
             m_queue.emplace(m_exec.backend, m_exec.device);
             m_upload.emplace(m_exec.backend, m_exec.device, block_bytes);
+            for (std::size_t g = 0; g < ngroups; ++g) {
+                m_staging_spans.push_back(m_upload->host(g));
+            }
             m_profile.device_upload_reserved_bytes = m_upload->device_bytes();
             return;
         }
 #endif
         m_staging.resize(ngroups);
         m_staging_spans.resize(ngroups);
+        m_staging_const_spans.resize(ngroups);
         for (std::size_t g = 0; g < ngroups; ++g) {
             m_staging[g].resize(block_bytes[g]);
-            m_staging_spans[g] = m_staging[g];
+            m_staging_spans[g]       = m_staging[g];
+            m_staging_const_spans[g] = m_staging[g];
         }
     }
 
@@ -570,15 +384,19 @@ private:
 
     SizeType host_buffer_bytes() const {
         SizeType total = 0;
-        for (const auto& r : m_ring)
+        for (const auto& r : m_ring) {
             total += r.size();
-        if (m_prefetch)
+        }
+        if (m_prefetch) {
             total += m_prefetch->bytes();
-        for (const auto& s : m_staging)
+        }
+        for (const auto& s : m_staging) {
             total += s.size();
+        }
 #ifdef FROST_ENABLE_GPU
-        if (m_upload)
+        if (m_upload) {
             total += m_upload->device_bytes(); // pinned staging
+        }
 #endif
         return total;
     }
@@ -587,8 +405,9 @@ private:
     // notched bins are removed before the channel statistics, so the noise
     // tables do not change.
     void build_notches() {
-        for (const auto& range : m_cfg.rfi.zap_freqs)
+        for (const auto& range : m_cfg.rfi.zap_freqs) {
             m_notches.push_back({range.lo, range.hi});
+        }
     }
 
     // Reads up to one stride of samples and appends them to the ring.
@@ -596,10 +415,12 @@ private:
         const auto chunk = m_prefetch->next();
         m_profile.read_s = m_prefetch->read_seconds() + m_extract_s;
         const auto got   = chunk.nread;
-        if (got < m_stride)
+        if (got < m_stride) {
             m_eof = true;
-        if (got == 0)
+        }
+        if (got == 0) {
             return;
+        }
         for (std::size_t g = 0; g < m_groups.size(); ++g) {
             for (SizeType c = 0; c < m_groups[g]; ++c) {
                 const auto* src =
@@ -625,8 +446,9 @@ private:
                 continue;
             }
             if (m_eof) {
-                if (m_read_end > m_rfi_pos)
+                if (m_read_end > m_rfi_pos) {
                     analyse(m_read_end - m_rfi_pos);
+                }
                 m_rfi_pos   = m_read_end;
                 m_clean_end = m_read_end;
                 return;
@@ -642,7 +464,7 @@ private:
         const auto t     = Clock::now();
         const auto& view = m_rfi->view();
         for (std::size_t g = 0; g < m_groups.size(); ++g) {
-            auto* base = reinterpret_cast<std::byte*>(m_rfi->staging(g).data());
+            auto* base = std::as_writable_bytes(m_rfi->staging(g)).data();
             for (SizeType c = 0; c < m_groups[g]; ++c) {
                 auto* dst = base + (c * view.block * m_slot);
                 ring_read(g, c, m_rfi_pos, dst, valid);
@@ -674,6 +496,10 @@ private:
         m_profile.rfi_moments_s += totals.last.t_moments;
         m_profile.rfi_scan_s += totals.last.t_scan;
         m_profile.rfi_flags_s += totals.last.t_flags;
+        m_profile.rfi_apply_s += totals.last.t_apply;
+        // The cleaner sizes its workspace on the first block.
+        m_profile.rfi_reserved_bytes =
+            std::max(m_profile.rfi_reserved_bytes, m_rfi->memory().host);
         log_analysis(totals, valid);
     }
 
@@ -704,17 +530,25 @@ private:
                (((c * m_capacity) + (sample % m_capacity)) * m_slot);
     }
 
+    template <class Fn>
+    void for_ring_segments(
+        std::size_t g, SizeType c, SizeType sample, SizeType n, const Fn& fn) {
+        const auto first = std::min(n, m_capacity - (sample % m_capacity));
+        fn(ring_at(g, c, sample), SizeType{0}, first);
+        if (first < n) {
+            fn(ring_at(g, c, sample + first), first, n - first);
+        }
+    }
+
     void ring_write(std::size_t g,
                     SizeType c,
                     SizeType sample,
                     const std::byte* src,
                     SizeType n) {
-        const auto first = std::min(n, m_capacity - (sample % m_capacity));
-        std::memcpy(ring_at(g, c, sample), src, first * m_slot);
-        if (first < n) {
-            std::memcpy(ring_at(g, c, sample + first), src + (first * m_slot),
-                        (n - first) * m_slot);
-        }
+        for_ring_segments(
+            g, c, sample, n, [&](std::byte* dst, SizeType off, SizeType count) {
+                std::memcpy(dst, src + (off * m_slot), count * m_slot);
+            });
     }
 
     void ring_read(std::size_t g,
@@ -722,22 +556,20 @@ private:
                    SizeType sample,
                    std::byte* dst,
                    SizeType n) {
-        const auto first = std::min(n, m_capacity - (sample % m_capacity));
-        std::memcpy(dst, ring_at(g, c, sample), first * m_slot);
-        if (first < n) {
-            std::memcpy(dst + (first * m_slot), ring_at(g, c, sample + first),
-                        (n - first) * m_slot);
-        }
+        for_ring_segments(
+            g, c, sample, n,
+            [&](const std::byte* src, SizeType off, SizeType count) {
+                std::memcpy(dst + (off * m_slot), src, count * m_slot);
+            });
     }
 
     // Noise over `n` samples of recorded subband `s` from stream `sample`.
     void ring_fill(
         std::size_t g, SizeType c, SizeType s, SizeType sample, SizeType n) {
-        const auto first = std::min(n, m_capacity - (sample % m_capacity));
-        m_rfi->fill(s, sample, ring_at(g, c, sample), first);
-        if (first < n)
-            m_rfi->fill(s, sample + first, ring_at(g, c, sample + first),
-                        n - first);
+        for_ring_segments(g, c, sample, n,
+                          [&](std::byte* dst, SizeType off, SizeType count) {
+                              m_rfi->fill(s, sample + off, dst, count);
+                          });
     }
 
     // Fills the block staging: subband s from its own offset, `valid`
@@ -745,15 +577,17 @@ private:
     void extract(std::span<std::span<std::uint8_t>> staging, SizeType valid) {
         for (std::size_t s = 0; s < m_subband.size(); ++s) {
             const auto [g, c] = m_subband[s];
-            auto* dst        = reinterpret_cast<std::byte*>(staging[g].data()) +
-                               (c * m_block * m_slot);
-            const auto start = m_position + m_offsets[s];
-            const auto n     = valid > m_offsets[s]
-                                   ? std::min(valid - m_offsets[s], m_block)
-                                   : SizeType{0};
+            auto* dst         = std::as_writable_bytes(staging[g]).data() +
+                                (c * m_block * m_slot);
+            const auto start  = m_position + m_offsets[s];
+            const auto n      = valid > m_offsets[s]
+                                    ? std::min(valid - m_offsets[s], m_block)
+                                    : SizeType{0};
             if (n > 0) {
-                if (start + m_capacity < m_read_end || start + n > m_clean_end)
+                if (start + m_capacity < m_read_end ||
+                    start + n > m_clean_end) {
                     throw std::logic_error("frost baseband: ring underrun");
+                }
                 ring_read(g, c, start, dst, n);
             }
             if (n < m_block) {
@@ -765,82 +599,47 @@ private:
     dmt::CohFDMTMask block_mask() {
         const auto channel = m_rfi->plan_mask(m_position, m_offsets, m_block);
         // dmt rebuilds its noise tables whenever the mask changes.
-        if (!std::equal(channel.begin(), channel.end(), m_last_mask.begin(),
-                        m_last_mask.end())) {
+        if (!std::ranges::equal(channel, m_last_mask)) {
             ++m_mask_changes;
-            if (spdlog::should_log(spdlog::level::debug)) {
-                const auto killed = [](std::span<const std::uint8_t> m,
-                                       SizeType c) {
-                    return c < m.size() && m[c] == 0;
-                };
-                SizeType masked  = 0;
-                SizeType changed = 0;
-                const auto n     = std::max(channel.size(), m_last_mask.size());
-                for (SizeType c = 0; c < n; ++c) {
-                    const bool now    = killed(channel, c);
-                    const bool before = killed(m_last_mask, c);
-                    masked += now ? 1 : 0;
-                    changed += now != before ? 1 : 0;
-                }
-                spdlog::debug("Channel mask at sample {}: {} channels masked, "
-                              "{} changed",
-                              m_position, masked, changed);
-            }
             m_last_mask.assign(channel.begin(), channel.end());
         }
-        if (!channel.empty())
+        if (!channel.empty()) {
             ++m_masked_blocks;
+        }
         return {.channel = channel, .notch = m_notches};
     }
 
-    // A full block: every subband's samples are in the ring.
-    void search_block(SizeType valid) {
-        auto view = run_engine(valid, false);
-        publish(view, false);
-    }
-
-    // The last block, of which the first `valid` raw samples (from the
-    // block start, before subband offsets) are data.
-    void search_tail(SizeType valid) {
-        if (valid == 0) {
+    void search_and_publish(SizeType valid, bool tail) {
+        if (tail && valid == 0) {
             publish(dmt::CandidateResultView{}, true);
             return;
         }
-        auto view = run_engine(valid, true);
-        publish(view, true);
+        publish(run_engine(valid, tail), tail);
     }
 
     dmt::CandidateResultView run_engine(SizeType valid, bool tail) {
         const auto mask = block_mask();
         auto t          = Clock::now();
-#ifdef FROST_ENABLE_GPU
-        if (m_upload) {
-            std::vector<std::span<std::uint8_t>> spans(m_groups.size());
-            for (std::size_t g = 0; g < m_groups.size(); ++g)
-                spans[g] = m_upload->host(g);
-            extract(spans, valid);
-            m_extract_s += seconds_since(t);
-            m_profile.read_s  = m_prefetch->read_seconds() + m_extract_s;
-            t                 = Clock::now();
-            const auto stream = m_queue->stream();
-            const auto groups = m_upload->upload(stream);
-            const auto view =
-                tail ? m_engine.execute_tail(groups, valid, mask, stream)
-                     : m_engine.execute(groups, mask, stream);
-            m_profile.dedisp_s += seconds_since(t);
-            return view;
-        }
-#endif
         extract(m_staging_spans, valid);
         m_extract_s += seconds_since(t);
         m_profile.read_s = m_prefetch->read_seconds() + m_extract_s;
         t                = Clock::now();
-        std::vector<std::span<const std::uint8_t>> groups(m_groups.size());
-        for (std::size_t g = 0; g < m_groups.size(); ++g)
-            groups[g] = m_staging[g];
-        const std::span<const std::span<const std::uint8_t>> in(groups);
-        const auto view = tail ? m_engine.execute_tail(in, valid, mask)
-                               : m_engine.execute(in, mask);
+        // The stream follows on a GPU only.
+        const auto search = [&](const auto& groups, auto... stream) {
+            return tail ? m_engine.execute_tail(groups, valid, mask, stream...)
+                        : m_engine.execute(groups, mask, stream...);
+        };
+        dmt::CandidateResultView view;
+#ifdef FROST_ENABLE_GPU
+        if (m_upload) {
+            const auto stream = m_queue->stream();
+            view              = search(m_upload->upload(stream), stream);
+        }
+#endif
+        if (!m_staging.empty()) {
+            view = search(std::span<const std::span<const std::uint8_t>>(
+                m_staging_const_spans));
+        }
         m_profile.dedisp_s += seconds_since(t);
         return view;
     }
@@ -855,10 +654,8 @@ private:
             p.dropped_global += view.dropped_global;
             p.dropped_per_dm += view.dropped_per_dm;
         }
-        if (view.overflowed() && !m_overflow_warned) {
-            spdlog::warn("CohFDMTBoxcar candidate capacity exceeded: dropped "
-                         "{} per DM and {} globally",
-                         view.dropped_per_dm, view.dropped_global);
+        if (view.dropped_global > 0 && !m_overflow_warned) {
+            engine::warn_gulp_limit(m_cfg.search);
             m_overflow_warned = true;
         }
         // Rows of DMs another coarse trial owns are dropped; the rest get
@@ -866,75 +663,76 @@ private:
         m_filtered.clear();
         for (auto raw : view.candidates) {
             if (raw.dm_idx >= m_dense_row.size() ||
-                m_dense_row[raw.dm_idx] == kUnowned)
+                m_dense_row[raw.dm_idx] == kUnowned) {
                 continue;
+            }
             raw.dm_idx = m_dense_row[raw.dm_idx];
             m_filtered.push_back(raw);
         }
         dmt::CandidateResultView owned = view;
         owned.candidates               = m_filtered;
-        // The engine counts output samples over the stream; a later block
-        // never reports a peak before what it has searched.
-        const auto searched =
+        m_profile.samples_searched =
             static_cast<SizeType>(m_engine.get_searched_nsamps());
-        m_profile.samples_searched = searched;
-        const auto processed       = postprocess(owned, searched, final);
+        const auto processed = postprocess(owned, final);
         m_profile.cluster_s += processed.cluster_s;
         m_profile.dedup_s += processed.dedup_s;
         m_profile.peak_pending_candidates = std::max(
             m_profile.peak_pending_candidates, processed.pending_candidates);
         const auto t = Clock::now();
-        if (m_writer)
+        if (m_writer) {
             m_writer->write(processed.candidates);
+        }
         m_profile.write_s += seconds_since(t);
         m_profile.candidates += processed.candidates.size();
-        for (const auto& giant : processed.candidates) {
-            if (search::giant_boxcar_width(giant) >= kWideBoxcarSamples)
-                ++m_profile.wide_boxcars;
-        }
+        const auto& plan = m_engine.get_plan();
+        engine::note_best(m_profile, processed.candidates, plan.get_tsamp(),
+                          plan.get_output_time_offset());
     }
 
     // The shared overflow message names intensity remedies (gulp length);
     // a baseband run has none, so its remedies replace them.
-    search::CandidatePostprocessResult postprocess(
-        const dmt::CandidateResultView& owned, SizeType searched, bool final) {
+    search::CandidatePostprocessResult
+    postprocess(const dmt::CandidateResultView& owned, bool final) {
         try {
             // No channel mask: baseband searches only the full band
             // (validate_baseband() rejects subband_levels), and the sub-band
             // sliver skip never applies to level 0.
-            return m_postprocess.execute(owned, searched, owned.input_nsamps,
-                                         final, searched);
+            return m_postprocess.execute(
+                owned, m_profile.samples_searched, final,
+                static_cast<SizeType>(m_engine.get_candidate_frontier()));
         } catch (const std::runtime_error& e) {
             constexpr std::string_view kOverflow =
                 "Pending candidate capacity exceeded";
-            if (!std::string_view(e.what()).starts_with(kOverflow))
+            if (!std::string_view(e.what()).starts_with(kOverflow)) {
                 throw;
+            }
             throw std::runtime_error(
                 "Pending candidate capacity exceeded; increase "
-                "--max-pending-candidates or reduce candidate production (a "
-                "higher --detect-thresh, a smaller --boxcar-max or a "
-                "narrower DM range); --max-pending-candidates 0 means "
-                "--max-candidates, at most 1048576");
+                "search.max_pending_candidates or reduce candidate production "
+                "(a higher --detect-thresh, a smaller --boxcar-max or a "
+                "narrower DM range); search.max_pending_candidates 0 means "
+                "max_candidates, at most 1048576");
         }
     }
 
     void finish() {
-        if (m_prefetch)
+        if (m_prefetch) {
             m_prefetch->shutdown();
+        }
         const auto& totals = m_rfi->totals();
-        spdlog::info(
+        spdlog::debug(
             "RFI: {} of {} view rows flagged; {} raw samples per subband "
             "replaced with noise ({} lost by the recorder); channel mask on "
             "{} of {} blocks, changed {} times",
             totals.rows_flagged, totals.rows, totals.samples_noise,
             totals.samples_gap, m_masked_blocks, m_profile.gulps + 1,
             m_mask_changes);
-        spdlog::info("Read seconds: disk {:.2f}, extract {:.2f}; RFI seconds: "
-                     "copy {:.2f}, view {:.2f}, clean {:.2f}, noise "
-                     "statistics {:.2f}, noise fill {:.2f}",
-                     m_prefetch ? m_prefetch->read_seconds() : 0.0, m_extract_s,
-                     m_rfi_copy_s, totals.view_s, totals.clean_s,
-                     totals.stats_s, m_rfi_fill_s);
+        spdlog::debug("Read seconds: disk {:.2f}, extract {:.2f}; RFI seconds: "
+                      "copy {:.2f}, view {:.2f}, clean {:.2f}, noise "
+                      "statistics {:.2f}, noise fill {:.2f}",
+                      m_prefetch ? m_prefetch->read_seconds() : 0.0,
+                      m_extract_s, m_rfi_copy_s, totals.view_s, totals.clean_s,
+                      totals.stats_s, m_rfi_fill_s);
         const auto lost = m_source.dropped_samples();
         if (lost > 0) {
             spdlog::warn("{} raw samples were lost by the recorder and read "
@@ -946,19 +744,19 @@ private:
     void log_plan() const {
         const auto& plan = m_engine.get_plan();
         const auto tbin  = plan.get_tbin();
-        spdlog::info(
+        spdlog::debug(
             "Baseband: {} subbands in {} group(s), {:.4f}-{:.4f} MHz, {:.4g} "
             "MHz each, {} sideband, {} bits",
             plan.get_nsub(), m_groups.size(), plan.get_f_min(),
             plan.get_f_max(), plan.get_bw_sub(),
             config::to_string(m_cfg.baseband.sideband), m_source.nbit());
-        spdlog::info("CohFDMT plan: n_p {}, tsamp {:.4g} us, {} channels; DM "
-                     "{}-{}: {} coherent x {} fine trials ({} owned)",
-                     plan.get_n_p(), plan.get_tsamp() * 1.0E6,
-                     plan.get_nchans(), plan.get_dm_min(), plan.get_dm_max(),
-                     plan.get_ndm_coh(), plan.get_ndm_fine(),
-                     m_trial_dms.size());
-        spdlog::info(
+        spdlog::debug("CohFDMT plan: n_p {}, tsamp {:.4g} us, {} channels; DM "
+                      "{}-{}: {} coherent x {} fine trials ({} owned)",
+                      plan.get_n_p(), plan.get_tsamp() * 1.0E6,
+                      plan.get_nchans(), plan.get_dm_min(), plan.get_dm_max(),
+                      plan.get_ndm_coh(), plan.get_ndm_fine(),
+                      m_trial_dms.size());
+        spdlog::debug(
             "Blocks of {} raw samples ({:.3f} s), stride {} ({:.3f} s); "
             "subband offsets up to {} ({:.3f} s); host ring {:.2f} GiB",
             m_block, static_cast<double>(m_block) * tbin, m_stride,
@@ -966,21 +764,21 @@ private:
             static_cast<double>(m_max_offset) * tbin, gib(host_buffer_bytes()));
         const auto& view = m_rfi->view();
         const auto rfi   = m_rfi->memory();
-        spdlog::info("RFI view: {} channels per subband, {:.4g} ms rows, {} "
-                     "rows per analysis ({:.3f} s); one channel mask per "
-                     "block; {:.1f} MiB host, {:.1f} MiB device",
-                     view.n_v,
-                     static_cast<double>(view.tscrunch * view.hop) * tbin *
-                         1.0E3,
-                     view.rows, static_cast<double>(view.stride) * tbin,
-                     mib(rfi.host), mib(rfi.device));
+        spdlog::debug("RFI view: {} channels per subband, {:.4g} ms rows, {} "
+                      "rows per analysis ({:.3f} s); one channel mask per "
+                      "block; {:.1f} MiB host, {:.1f} MiB device",
+                      view.n_v,
+                      static_cast<double>(view.tscrunch * view.hop) * tbin *
+                          1.0E3,
+                      view.rows, static_cast<double>(view.stride) * tbin,
+                      mib(rfi.host), mib(rfi.device));
         const auto usage = m_engine.get_memory_usage();
-        spdlog::info("device {}; nthreads {}; CohFDMTBoxcar {:.1f} MiB of {} "
-                     "memory ({:.1f} MiB more on the host)",
-                     dmt::to_string(m_exec.backend), m_exec.nthreads,
-                     mib(usage.budgeted()),
-                     m_exec.backend == dmt::Backend::kCPU ? "host" : "device",
-                     mib(usage.host));
+        spdlog::debug("device {}; nthreads {}; CohFDMTBoxcar {:.1f} MiB of {} "
+                      "memory ({:.1f} MiB more on the host)",
+                      dmt::to_string(m_exec.backend), m_exec.nthreads,
+                      mib(usage.budgeted()),
+                      m_exec.backend == dmt::Backend::kCPU ? "host" : "device",
+                      mib(usage.host));
     }
 
     static constexpr std::uint32_t kUnowned =
@@ -1010,8 +808,9 @@ private:
     std::optional<BasebandPrefetch> m_prefetch;
     std::vector<std::vector<std::uint8_t>> m_staging;
     std::vector<std::span<std::uint8_t>> m_staging_spans;
+    std::vector<std::span<const std::uint8_t>> m_staging_const_spans;
 #ifdef FROST_ENABLE_GPU
-    std::optional<device::WaterfallBuffer> m_queue;
+    std::optional<device::DeviceQueue> m_queue;
     std::optional<device::BasebandUpload> m_upload;
 #endif
     std::optional<baseband::BasebandRfi> m_rfi;

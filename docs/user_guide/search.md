@@ -14,21 +14,13 @@ trials stays small:
 - `--dm-max-snr-loss F` (default 0.1) is the largest fractional S/N loss
   of a pulse halfway between two trials, using dmt's model of every channel
   (dispersion across the band, smearing inside each channel, sampling and
-  the widths searched). Smaller values mean more, finer trials. The default
-  is provisional and will be calibrated with injected pulses.
-- `--dm-pulse-width` (default 40 µs) is the intrinsic pulse width assumed
-  when spacing the trials.
+  the widths searched). Smaller values mean more, finer trials.
+- `dedisp.dm_pulse_width` (default 40 µs; a configuration key) is the
+  intrinsic pulse width assumed when spacing the trials.
 
-The trials end at `--dm-max`, so the DM range must span at least one
-sample of dispersion delay across the band; frost refuses a smaller range.
-Raise `--dm-max` for distant sources. The number of trials grows with the
+The delay across the band at `--dm-max` must be at least half a sample; frost
+refuses a smaller one. Raise `--dm-max` for distant sources. The number of trials grows with the
 range and the band, and so do run time and memory.
-
-`--dm-max-snr-loss 0` uses the earlier rule instead (Levin 2012), with
-`--dm-tol` (default 1.25) as the allowed smearing growth between trials.
-It evaluates the smearing at the band centre, so on wide bands it can lose
-more than intended (up to 16% on Parkes UWL at 704–4032 MHz), and it
-ignores coherent dedispersion. Its last trial may lie beyond `--dm-max`.
 
 ### Coherently dedispersed data
 
@@ -39,13 +31,13 @@ be finer to keep it:
 
 - `--coherent-dm DM` tells frost the DM the channels were dedispersed to,
   and `--coherent-dm auto` reads it from the input. The default is 0,
-  which treats the data as ordinary filterbank data. frost logs the input's
-  value when it records one and the option is 0.
+  which treats the data as ordinary filterbank data. With `-v`, frost prints the
+  input's value when it records one and the option is 0. Some recorders leave
+  the header field empty: check `coherent_dm` in `run.toml` or the log, and
+  give the DM yourself if so.
 - With a coherent DM, the matched filters in each channel cover only the
   remaining smearing, `|DM - coherent DM|`, which keeps S/N near that DM.
-- The default DM grid then places more trials near the coherent DM. The
-  `--dm-tol` rule does not model coherent dedispersion and is far too
-  coarse there (frost warns).
+- The DM grid then places more trials near the coherent DM.
 
 Candidate times still refer to the arrival time at the bottom edge of the
 band. A peak can move by a sample, because the matched filters in each
@@ -61,9 +53,11 @@ Each DM trial is convolved with filters 1, 2, 4, … samples wide, up to
 `--boxcar-max` (default and maximum 4096):
 
 - `--wtsp` sets the spacing of widths: 2 doubles each time, 1 tries every
-  width, and values in between (1.5) give a geometric spacing.
-- `--trapezoid` uses trapezoids, whose two edge samples carry half weight,
-  for widths of 3 and more. They suit pulses that fall between samples or
+  width, and values in between give a geometric spacing. `1.5` or `1.25`
+  recovers about 5-8% of the S/N of a pulse midway between two powers of 2, for
+  more search time.
+- `search.use_trapezoid = true` (a configuration key) uses trapezoids, whose
+  two edge samples carry half weight, for widths of 3 and more. They suit pulses that fall between samples or
   have soft edges, and cost about 5% S/N on flat pulses aligned with the
   samples. Boxcars are the default.
 
@@ -101,11 +95,12 @@ their boundaries. The deepest level is one short of the FDMT tree's depth:
 12 for 6656 channels, 9 for 1024; frost says so if a level is too deep.
 
 All planes use the same `--detect-thresh`. Searching more planes also means
-more trials, and so more false detections from noise at a given threshold;
-frost does not yet correct for this.
+more trials, and so more false detections from noise: raise `--detect-thresh`
+if weak candidates are a problem. A plane left with fewer than 25% of its
+channels unmasked is not reported.
 
-`--subband-max-snr-loss F` makes sub-band searches cheaper: each
-sub-band searches only the DM trials it needs at that S/N loss (a narrow
+`dedisp.subband_max_snr_loss = F` (a configuration key) makes sub-band
+searches cheaper: each sub-band searches only the DM trials it needs at that S/N loss (a narrow
 band needs far fewer than the full band) instead of every trial the
 transform computes. The full band is never pruned. Narrow sub-bands can
 lose up to about 1.5 times `F`.
@@ -118,40 +113,22 @@ detected it and the band where it was strongest.
 frost --file obs.fil --dm-max 2000 --subband-levels 2
 ```
 
-## Rate limit
-
-`--max-giant-rate R` caps the detections kept from each plane at `R` per
-minute of data. Once a gulp exceeds the cap in a plane, frost drops that
-plane's remaining detections for the gulp and logs a warning. Detections
-are dropped in engine order, not by S/N, so this is a guard against RFI
-storms, not a way to choose the best candidates. It is off by default.
-
 ## Capacities
 
 Two limits bound the memory used for detections:
 
-- `--max-candidates` (default 131072) per engine call, over all planes;
-- `--max-cands-per-dm` (default 16) per plane and DM trial.
+- `--max-cands-per-dm` (default 16, at most 1024) per plane and DM trial and
+  gulp;
+- `search.max_candidates` (default 131072, a configuration key) per gulp, over
+  all planes. A sub-band search raises it, so that it never drops what the
+  first limit kept.
 
-With `keep_brightest` (below) and `--subband-levels` above 0, frost raises
-`--max-candidates` to the DM rows searched over all planes (narrow
-sub-bands search fewer) times `--max-cands-per-dm`, and logs it, so the call-wide limit does not drop
-detections the per-trial stores kept. A larger value you set is kept.
+When a gulp produces more, the brightest detections are kept. A bright burst
+or RFI fills the first limit in most searches, so what it drops is only
+counted, in `run.toml` and at `-vv`; frost warns once when the second one drops
+detections. Half of the slots of each DM trial are reserved for
+narrow widths (`width^2 <= boxcar_max`) and half for wide ones, and unused
+slots are lent across, so wide RFI cannot crowd out narrow bursts.
 
-When a gulp produces more, the extra detections are dropped and frost warns
-once with the counts. `--overflow-policy` chooses which survive:
-
-- `keep_brightest` (default): each plane and DM trial keeps its
-  `--max-cands-per-dm` brightest detections using a soft-floor logarithmic
-  width split (`width^2 <= boxcar_max` vs `width^2 > boxcar_max`, reserving
-  half the per-trial slots for narrow detections and half for wide ones while
-  lending unused slots across bands so wide-boxcar red noise cannot evict
-  narrow bursts), and the call keeps the `--max-candidates` brightest of
-  those. The result is deterministic. The per-trial store is held in memory,
-  so `--max-cands-per-dm` must be at most 1024.
-- `drop_new`: the first ones found are kept. Which those are depends on
-  the order the engine works in, so a bright burst can be dropped while
-  RFI elsewhere in the gulp is kept.
-
- Persistent overflow usually means unexcised RFI or a
-threshold that is too low; see [RFI excision](rfi.md).
+Persistent overflow usually means unexcised RFI or a threshold that is too
+low; see [RFI excision](rfi.md).

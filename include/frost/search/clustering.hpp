@@ -21,9 +21,9 @@ namespace frost::search {
  * in DM). `dm_smear == 0` uses the trial count only.
  */
 struct ClusterTolerances {
-    SizeType time_tol;
-    SizeType filter_tol;
-    SizeType dm_tol;
+    SizeType time_tol{};
+    SizeType filter_tol{};
+    SizeType dm_tol{};
     double dm_smear = 0.0;
     double tsamp    = 0.0; // seconds
     // Detection threshold. A pulse of S/N `s` stays above it out to
@@ -38,9 +38,10 @@ struct ClusterTolerances {
  * distant events. `kSeeded` takes giants by descending S/N; each unassigned
  * giant becomes a seed and claims every unassigned giant coincident with
  * *it*, so a cluster is bounded by one tolerance around its brightest
- * member and a strong pulse is never absorbed by a chain.
+ * member and a strong pulse is never absorbed by a chain. `kOff` leaves
+ * every giant on its own.
  */
-enum class ClusterMode : uint8_t { kChain, kSeeded };
+enum class ClusterMode : uint8_t { kOff, kChain, kSeeded };
 
 /**
  * Pairwise friends-of-friends clustering of candidates, implemented as a

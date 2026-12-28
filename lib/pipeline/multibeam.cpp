@@ -3,16 +3,15 @@
 #include <exception>
 #include <filesystem>
 #include <stdexcept>
-#include <string>
 #include <utility>
 
+#include <fmt/format.h>
 #include <omp.h>
-#include <spdlog/spdlog.h>
 
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/multibeam.hpp>
 
-#include "lib/pipeline/engine_config.hpp"
+#include "lib/internal/engine_config.hpp"
 
 namespace frost::pipeline {
 
@@ -23,14 +22,12 @@ constexpr SizeType kMiB = 1048576;
 void require_same_setup(const psrio::BlockSource& first,
                         const psrio::BlockSource& other,
                         SizeType beam) {
-    const auto a = data_frequency_axis(first);
-    const auto b = data_frequency_axis(other);
     if (other.nchans() != first.nchans() || other.tsamp() != first.tsamp() ||
-        a.f0 != b.f0 || a.df != b.df) {
-        throw std::invalid_argument(
-            "frost: beam " + std::to_string(beam) +
-            " has a different observing setup (channels, sampling time or "
-            "frequency axis) than beam 1");
+        other.fch1() != first.fch1() || other.foff() != first.foff()) {
+        throw std::invalid_argument(fmt::format(
+            "frost: beam {} has a different observing setup (channels, "
+            "sampling time or frequency axis) than beam 1",
+            beam));
     }
 }
 
@@ -66,14 +63,7 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
     const auto nbeams = static_cast<SizeType>(sources.size());
     const bool device = cfg.dedisp.device != dmt::Backend::kCPU;
     // Read the pool once, before any beam allocates.
-    SizeType pool =
-        device ? available_device_memory({.backend = cfg.dedisp.device,
-                                          .device  = cfg.dedisp.device_id})
-               : available_host_memory();
-    const SizeType limit = cfg.memory_limit_mib * kMiB;
-    if (limit != 0) {
-        pool = pool != 0 ? std::min(pool, limit) : limit;
-    }
+    const SizeType pool = engine::memory_pool_bytes(cfg);
     if (pool == 0) {
         throw std::runtime_error(
             "frost: available memory unknown; set --memory-mib for a "
@@ -87,33 +77,45 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
     out.beam_threads         = split_threads(cfg.dedisp, nbeams).inner;
     const SizeType share_mib = out.share_bytes / kMiB;
     if (share_mib == 0) {
-        throw std::runtime_error("frost: memory pool too small for " +
-                                 std::to_string(nbeams) + " beams");
+        throw std::runtime_error(
+            fmt::format("frost: memory pool too small for {} beams", nbeams));
     }
     out.configs.reserve(nbeams);
     out.checks.reserve(nbeams);
-    SizeType gulp = 0;
+    auto base = cfg;
+    engine::clamp_gpu_threads(base.dedisp);
+    SizeType gulp     = 0;
+    SizeType shortest = 0; // the beam that sets the gulp
     for (SizeType k = 0; k < nbeams; ++k) {
-        auto beam_cfg             = cfg;
-        beam_cfg.dedisp.nthreads  = engine::effective_threads(cfg.dedisp);
+        auto beam_cfg             = base;
         beam_cfg.memory_limit_mib = share_mib;
+        // The beam's Pipeline raises max_candidates the same way: plan for it.
+        (void)resolve_search_capacity(beam_cfg, *sources[k]);
         beam_cfg.output.output_dir =
             (std::filesystem::path(cfg.output.output_dir) /
-             ("beam" + std::to_string(k + 1)))
+             fmt::format("beam{}", k + 1))
                 .string();
         out.checks.push_back(check_memory(beam_cfg, *sources[k],
                                           gulp_is_default, share_mib * kMiB,
                                           host / nbeams));
-        gulp = k == 0 ? beam_cfg.nsamps_gulp
-                      : std::min(gulp, beam_cfg.nsamps_gulp);
+        if (k == 0 || beam_cfg.nsamps_gulp < gulp) {
+            gulp     = beam_cfg.nsamps_gulp;
+            shortest = k;
+        }
         out.configs.push_back(std::move(beam_cfg));
     }
     // One gulp for every beam: re-check any beam planned at a longer one.
     for (SizeType k = 0; k < nbeams; ++k) {
         if (out.configs[k].nsamps_gulp != gulp) {
             out.configs[k].nsamps_gulp = gulp;
-            out.checks[k] = check_memory(out.configs[k], *sources[k], false,
-                                         share_mib * kMiB, host / nbeams);
+            auto& check                = out.checks[k];
+            check = check_memory(out.configs[k], *sources[k], false,
+                                 share_mib * kMiB, host / nbeams);
+            // Shortened for the beam that needed it, not chosen by the user.
+            const auto& cause    = out.checks[shortest];
+            check.gulp_requested = cause.gulp_requested;
+            check.lowered        = cause.lowered;
+            check.subband_floor  = cause.subband_floor;
         }
     }
     return out;
@@ -145,13 +147,9 @@ public:
                     "frost: every beam must use the same device backend");
             }
         }
-        if (configs[0].dedisp.device != dmt::Backend::kCPU &&
-            max_requested > 1) {
-            spdlog::warn("Backend {} ignores nthreads ({}); using 1 host "
-                         "thread",
-                         dmt::to_string(configs[0].dedisp.device),
-                         max_requested);
-        }
+        auto dedisp     = configs[0].dedisp;
+        dedisp.nthreads = max_requested;
+        engine::clamp_gpu_threads(dedisp);
         const auto split = split_threads(configs[0].dedisp, sources.size());
         m_outer_threads  = split.outer;
         m_inner_threads  = split.inner;

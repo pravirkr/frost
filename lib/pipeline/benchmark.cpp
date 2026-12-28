@@ -11,8 +11,6 @@
 #include <psrio/formats/memory.hpp>
 #include <unistd.h>
 
-#include <frost/dedisp/dedisp.hpp>
-#include <frost/pipeline/benchmark.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
 namespace frost::pipeline {
@@ -101,7 +99,8 @@ std::vector<uint8_t> make_samples() {
 std::string workload_text(bool async_io) {
     return fmt::format(
         "benchmark: {} channels, 8-bit, tsamp {:.6g} s, {} samples (33 s), "
-        "f0 {:.1f} MHz, df {:.1f} MHz, DM 0-1000, boxcar_max 4096, wtsp 2, "
+        "f0 {:.1f} MHz, df {:.1f} MHz, DM 0-1000 (loss 0.1), "
+        "boxcar_max 4096, wtsp 2, "
         "threshold 6, baseline 2 s, RFI off, async_io {}, "
         "noise seed {:#x}, injected DM {} width {} at sample {}\n",
         kNChan, kTsamp, kNSamps, kF0, kDf, async_io ? "on" : "off", kNoiseSeed,
@@ -110,34 +109,28 @@ std::string workload_text(bool async_io) {
 
 } // namespace
 
-BenchmarkReport run_benchmark(config::PipelineConfig cfg) {
-    cfg.rfi                = {};
-    cfg.rfi.narrow.enabled = false;
-    cfg.rfi.broad.enabled  = false;
-    cfg.dedisp.dm_min      = 0.0F;
-    cfg.dedisp.dm_max      = 1000.0F;
-    cfg.dedisp.dm_tol      = 1.25F;
-    // The fixed workload predates dmt's grid and keep_brightest.
-    cfg.dedisp.dm_max_snr_loss  = 0.0F;
-    cfg.dedisp.coherent_dm      = 0.0F;
-    cfg.dedisp.dm_pulse_width   = 40.0F;
-    cfg.dedisp.dm_dtype         = DataType::kFloat32;
-    cfg.search.boxcar_max       = 4096;
-    cfg.search.peak_mode        = dmt::PeakFindingMode::kContiguousPeakPerWidth;
-    cfg.search.max_candidates   = 131'072;
-    cfg.search.max_cands_per_dm = 4096;
-    cfg.search.overflow_policy  = dmt::OverflowPolicy::kDropNew;
-    cfg.search.wtsp             = 2.0F;
-    cfg.search.detect_thresh    = 6.0F;
-    cfg.search.cand_sep_time    = 3;
-    cfg.search.cand_sep_filter  = 3;
-    cfg.search.cand_sep_dm      = 200;
-    cfg.search.max_giant_rate   = 0.0F;
-    cfg.search.cluster          = true;
-    cfg.search.subband_levels   = 0;
-    cfg.nsamps_gulp             = 262144;
-    cfg.baseline_length         = 2.0F;
-    cfg.profile                 = true;
+BenchmarkReport run_benchmark(const config::PipelineConfig& user) {
+    // Only what selects the machine is the user's; every other setting is the
+    // default or fixed here, so no option can alter the workload.
+    config::PipelineConfig cfg;
+    cfg.dedisp.device    = user.dedisp.device;
+    cfg.dedisp.nthreads  = user.dedisp.nthreads;
+    cfg.dedisp.device_id = user.dedisp.device_id;
+    cfg.async_io         = user.async_io;
+    cfg.verbosity        = user.verbosity;
+
+    cfg.rfi.narrow.enabled     = false;
+    cfg.rfi.broad.enabled      = false;
+    cfg.dedisp.dm_min          = 0.0F;
+    cfg.dedisp.dm_max          = 1000.0F;
+    cfg.dedisp.dm_max_snr_loss = 0.10F;
+    cfg.dedisp.dm_pulse_width  = 40.0F;
+    cfg.search.boxcar_max      = 4096;
+    cfg.search.max_candidates  = 131'072;
+    cfg.search.wtsp            = 2.0F;
+    cfg.search.detect_thresh   = 6.0F;
+    cfg.nsamps_gulp            = 262144;
+    cfg.baseline_length        = 2.0F;
 
     // The benchmark writes candidates only to keep the writer in the profile.
     // Give it a private directory: the user's `--output-dir` may hold a real
@@ -148,11 +141,17 @@ BenchmarkReport run_benchmark(config::PipelineConfig cfg) {
     std::filesystem::create_directories(scratch);
     struct ScratchCleanup {
         std::filesystem::path path;
+        explicit ScratchCleanup(std::filesystem::path p) : path(std::move(p)) {}
+        ScratchCleanup(const ScratchCleanup&)            = delete;
+        ScratchCleanup& operator=(const ScratchCleanup&) = delete;
+        ScratchCleanup(ScratchCleanup&&)                 = delete;
+        ScratchCleanup& operator=(ScratchCleanup&&)      = delete;
         ~ScratchCleanup() {
             std::error_code ec;
             std::filesystem::remove_all(path, ec);
         }
-    } cleanup{scratch};
+    };
+    const ScratchCleanup cleanup(scratch);
     cfg.output.output_dir     = scratch.string();
     cfg.output.per_gulp_files = false;
 

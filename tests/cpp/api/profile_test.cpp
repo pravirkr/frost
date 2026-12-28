@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -17,8 +18,8 @@
 #include <psrio/block_source.hpp>
 #include <psrio/formats/memory.hpp>
 
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/pipeline/profile.hpp>
 
@@ -116,7 +117,6 @@ tiny_config(const std::string& out_dir, bool async_io, SizeType gulp) {
     cfg.rfi.narrow.enabled       = false;
     cfg.dedisp.dm_min            = 0.0F;
     cfg.dedisp.dm_max            = 50.0F;
-    cfg.dedisp.dm_tol            = 1.25F;
     cfg.dedisp.dm_pulse_width    = 1000.0F;
     cfg.search.boxcar_max        = 32;
     cfg.search.detect_thresh     = 5.0F;
@@ -124,7 +124,6 @@ tiny_config(const std::string& out_dir, bool async_io, SizeType gulp) {
     cfg.search.cand_sep_filter   = 2;
     cfg.search.cand_sep_dm       = 1'000'000;
     cfg.search.cand_sep_dm_smear = 0.0F; // trial-count merge only
-    cfg.search.max_giant_rate    = 0.0F;
     cfg.nsamps_gulp              = gulp;
     cfg.baseline_length          = 1.0F;
     cfg.output.output_dir        = out_dir;
@@ -157,7 +156,7 @@ std::string run_memory(const std::vector<uint8_t>& bytes,
     std::vector<std::byte> packed(bytes.size());
     std::memcpy(packed.data(), bytes.data(), bytes.size());
     psrio::BlockSource source(psrio::MemoryBlock(info, std::move(packed)));
-    auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+    auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
     REQUIRE(cfg.nsamps_gulp > dedisperser.get_dt_max() + cfg.search.boxcar_max);
     frost::pipeline::Pipeline pipeline(cfg, source);
@@ -171,23 +170,18 @@ std::string run_memory(const std::vector<uint8_t>& bytes,
 
 } // namespace
 
-TEST_CASE("format_run_profile prints realtime and wide boxcars", "[profile]") {
+TEST_CASE("format_run_profile gives each stage's share of the stage time",
+          "[profile]") {
+    // Reading overlaps the search, so the stages sum to more than the wall
+    // time; their shares still sum to 100%.
     frost::pipeline::RunProfile profile;
-    profile.wall_s       = 2.0;
-    profile.read_s       = 1.0;
-    profile.samples_read = 1000;
-    profile.tsamp        = 0.001F;
-    profile.wide_boxcars = 2;
-    profile.dedisp_steps.push_back({"execute", 0.25});
-    const auto text = frost::pipeline::format_run_profile(profile);
-    CHECK(text.find("1.0x") != std::string::npos);
-    CHECK(text.find("wide boxcars") != std::string::npos);
-    CHECK(text.find("execute") != std::string::npos);
-
-    profile.read_s = 3.0;
-    profile.wall_s = 2.0;
-    CHECK(frost::pipeline::format_run_profile(profile).find(
-              "read overlapped compute") != std::string::npos);
+    profile.wall_s   = 3.0;
+    profile.read_s   = 1.0;
+    profile.dedisp_s = 3.0;
+    const auto text  = frost::pipeline::format_run_profile(profile);
+    CHECK(text.find("read                1.00    25.0\n") != std::string::npos);
+    CHECK(text.find("search              3.00    75.0\n") != std::string::npos);
+    CHECK(text.find("total wall          3.00\n") != std::string::npos);
 }
 
 TEST_CASE("async reads the next gulp before the first execute returns",
@@ -200,7 +194,7 @@ TEST_CASE("async reads the next gulp before the first execute returns",
     std::atomic<int> reads{0};
     psrio::BlockSource source(CountingSource(kNSamps, kNChan, reads));
     auto cfg         = tiny_config(dir.string(), /*async_io=*/true, kGulp);
-    auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
+    auto dedisperser = frost::pipeline::make_dmt_fdmt_plan(
         frost::pipeline::make_dedisp_plan_config(cfg, source));
     REQUIRE(kGulp > dedisperser.get_dt_max() + cfg.search.boxcar_max);
     frost::pipeline::Pipeline pipeline(cfg, source);
@@ -217,7 +211,6 @@ TEST_CASE("async reads the next gulp before the first execute returns",
     CHECK(pipeline.profile().read_s > 0.0);
     CHECK(pipeline.profile().dedisp_s > 0.0);
     CHECK(pipeline.profile().wall_s > 0.0);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("synchronous reads stay one gulp behind", "[profile]") {
@@ -229,13 +222,10 @@ TEST_CASE("synchronous reads stay one gulp behind", "[profile]") {
 
     std::atomic<int> reads{0};
     psrio::BlockSource source(CountingSource(kNSamps, kNChan, reads));
-    auto cfg         = tiny_config(dir.string(), /*async_io=*/false, kGulp);
-    auto dedisperser = frost::dedisp::make_dmt_fdmt_plan(
-        frost::pipeline::make_dedisp_plan_config(cfg, source));
+    auto cfg = tiny_config(dir.string(), /*async_io=*/false, kGulp);
     frost::pipeline::Pipeline pipeline(cfg, source);
     REQUIRE(pipeline.execute() == kGulp);
     CHECK(reads.load() == 1);
-    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("async and sync runs write the same candidates", "[profile]") {
@@ -262,6 +252,9 @@ TEST_CASE("async and sync runs write the same candidates", "[profile]") {
     CHECK(profile.read_s > 0.0);
     CHECK(profile.wall_s > 0.0);
     CHECK(profile.candidates >= 1);
+    // The injected pulse is the strongest row: 4 samples at 4.000 s.
+    CHECK(profile.best.snr > 5.0F);
+    CHECK(std::abs(profile.best.time_s - 4.0) < 0.01);
+    CHECK(profile.best.width == 4);
     CHECK(profile.dm_trials >= 1);
-    std::filesystem::remove_all(root);
 }

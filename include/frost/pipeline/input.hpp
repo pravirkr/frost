@@ -3,7 +3,7 @@
 #include <psrio/baseband.hpp>
 #include <psrio/block_source.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 
 namespace frost::pipeline {
 
@@ -13,7 +13,7 @@ namespace frost::pipeline {
  * or more contiguous search-mode PSRFITS files (`.sf`, `.fits`, `.sfits`),
  * or one or more contiguous sigproc filterbanks; psrio rejects gaps and
  * header mismatches. PSRFITS is decoded to calibrated float32 Stokes I. A
- * PSRDADA key opens that ring. `input.fswap` reverses channels on each block.
+ * PSRDADA key opens that ring.
  * `input.beam` selects the HDF5 beam axis (0-based) and is ignored otherwise.
  */
 psrio::BlockSource open_input(const config::InputConfig& input);

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <span>
@@ -15,14 +16,12 @@
 #include <omp.h>
 #include <spdlog/spdlog.h>
 
+#include <frost/common/config.hpp>
 #include <frost/common/numeric.hpp>
 #include <frost/common/policies.hpp>
-#include <frost/config/config.hpp>
 #include <frost/search/candidate.hpp>
 #include <frost/search/clustering.hpp>
-#include <frost/search/merge.hpp>
 #include <frost/search/postprocess.hpp>
-#include <frost/search/rate_limiter.hpp>
 #include <frost/search/subband_dedup.hpp>
 
 namespace frost::search {
@@ -39,6 +38,34 @@ using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
+// One row per cluster of `labels` (one per candidate): its brightest member,
+// with `members` summed over the cluster.
+std::vector<Giant> merge_clusters(std::span<const Giant> candidates,
+                                  std::span<const SizeType> labels) {
+    // Output is ordered by label, so runs are reproducible.
+    std::map<SizeType, Giant> best;
+    for (SizeType i = 0; i < candidates.size(); ++i) {
+        const SizeType label = labels[i];
+        auto const it        = best.find(label);
+        if (it == best.end()) {
+            best.emplace(label, candidates[i]);
+            continue;
+        }
+        const auto members_sum = it->second.members + candidates[i].members;
+        if (candidates[i].snr > it->second.snr) {
+            it->second = candidates[i];
+        }
+        it->second.members = members_sum;
+    }
+
+    std::vector<Giant> merged;
+    merged.reserve(best.size());
+    for (const auto& [label, giant] : best) {
+        merged.push_back(giant);
+    }
+    return merged;
+}
+
 // The decimal a float trial DM stands for (411.1, not 411.100006...): the
 // shortest digits that read back as the same float, as a double. The
 // engine computes its trial DMs in double and stores them as float.
@@ -46,9 +73,10 @@ double float_dm(float dm) {
     std::array<char, 32> text{};
     const auto [end, ec] =
         std::to_chars(text.data(), text.data() + text.size(), dm);
-    double value = static_cast<double>(dm);
-    if (ec == std::errc{})
+    auto value = static_cast<double>(dm);
+    if (ec == std::errc{}) {
         std::from_chars(text.data(), end, value);
+    }
     return value;
 }
 // Default ceiling for carried-over pending candidates when
@@ -64,7 +92,7 @@ constexpr SizeType kDefaultPendingCap = 1'048'576;
 constexpr SizeType kMinActiveDenominator = 4;
 
 SizeType pending_limit(const config::SearchConfig& cfg) {
-    return (cfg.max_pending_candidates != 0u)
+    return (cfg.max_pending_candidates != 0U)
                ? cfg.max_pending_candidates
                : std::min<SizeType>(cfg.max_candidates, kDefaultPendingCap);
 }
@@ -87,16 +115,16 @@ class CandidatePostprocessPlan::Impl {
 public:
     Impl(const config::SearchConfig& cfg, CandidatePostprocessLayout layout)
         : m_cfg(cfg),
-          m_layout(layout),
+          m_layout(std::move(layout)),
           m_cluster(cfg.cluster_mode),
-          m_dedup(cfg.subband_dedup) {
-        if (layout.nchans < 2 || !is_positive_finite(layout.tsamp) ||
-            !is_finite(layout.frequency_step) || layout.frequency_step == 0 ||
-            cfg.boxcar_max == 0) {
+          m_dedup(cfg.cluster_mode) {
+        if (m_layout.nchans < 2 || !is_positive_finite(m_layout.tsamp) ||
+            !is_finite(m_layout.frequency_step) ||
+            m_layout.frequency_step == 0 || cfg.boxcar_max == 0) {
             throw std::invalid_argument(
                 "Invalid candidate post-processing layout");
         }
-        if (holds_for_dedup() && !is_positive_finite(layout.f_bottom_mhz)) {
+        if (holds_for_dedup() && !is_positive_finite(m_layout.f_bottom_mhz)) {
             throw std::invalid_argument(
                 "Sub-band post-processing needs the band's bottom edge");
         }
@@ -106,12 +134,12 @@ public:
         m_ready.reserve(total);
         m_pending.reserve(pending_limit(cfg));
         m_next_pending.reserve(pending_limit(cfg));
-        if (holds_for_dedup())
+        if (holds_for_dedup()) {
             m_held.reserve(pending_limit(cfg));
+        }
     }
     CandidatePostprocessResult execute(dmt::CandidateResultView result,
                                        SizeType samples_read,
-                                       SizeType duration_samples,
                                        bool final,
                                        SizeType candidate_frontier,
                                        std::span<const uint8_t> channel_mask) {
@@ -186,12 +214,10 @@ public:
                 raw.subband_idx;
             m_incoming.push_back(g);
         }
-        std::sort(
-            m_incoming.begin(), m_incoming.end(),
-            [](const Giant& a, const Giant& b) {
-                return std::tie(a.plane, a.dm_idx, a.filter_idx, a.samp_idx) <
-                       std::tie(b.plane, b.dm_idx, b.filter_idx, b.samp_idx);
-            });
+        std::ranges::sort(m_incoming, [](const Giant& a, const Giant& b) {
+            return std::tie(a.plane, a.dm_idx, a.filter_idx, a.samp_idx) <
+                   std::tie(b.plane, b.dm_idx, b.filter_idx, b.samp_idx);
+        });
         // Every later peak is at or after the engine's candidate frontier,
         // and links only within cand_sep_time * width of a member.
         const auto max_size  = std::numeric_limits<SizeType>::max();
@@ -220,22 +246,10 @@ public:
                     : std::min(m_incoming[i].plane, m_pending[j].plane);
             PlaneSlice slice;
             slice.in_begin = i;
-            RateLimiter limiter(m_cfg.max_giant_rate);
-            limiter.record(0, static_cast<double>(duration_samples) *
-                                  m_layout.tsamp);
-            SizeType kept = 0;
             while (i < m_incoming.size() && m_incoming[i].plane == plane) {
-                if (!limiter.exceeded()) {
-                    ++kept;
-                    limiter.record(1, 0.0);
-                }
                 ++i;
             }
-            if (limiter.exceeded()) {
-                spdlog::warn("Exceeded max giant rate ({} /min)",
-                             m_cfg.max_giant_rate);
-            }
-            slice.in_end     = slice.in_begin + kept;
+            slice.in_end     = i;
             slice.pend_begin = j;
             while (j < m_pending.size() && m_pending[j].plane == plane) {
                 ++j;
@@ -246,33 +260,26 @@ public:
                 slices.push_back(slice);
             }
         }
+        const auto append_slice = [&](std::vector<Giant>& dst,
+                                      const PlaneSlice& s) {
+            dst.insert(
+                dst.end(),
+                m_incoming.begin() + static_cast<std::ptrdiff_t>(s.in_begin),
+                m_incoming.begin() + static_cast<std::ptrdiff_t>(s.in_end));
+            dst.insert(
+                dst.end(),
+                m_pending.begin() + static_cast<std::ptrdiff_t>(s.pend_begin),
+                m_pending.begin() + static_cast<std::ptrdiff_t>(s.pend_end));
+        };
         const auto limit = pending_limit(m_cfg);
-        if (!m_cfg.cluster) {
+        if (!clusters()) {
             for (const auto& s : slices) {
-                m_ready.insert(m_ready.end(),
-                               m_incoming.begin() +
-                                   static_cast<std::ptrdiff_t>(s.in_begin),
-                               m_incoming.begin() +
-                                   static_cast<std::ptrdiff_t>(s.in_end));
-                m_ready.insert(m_ready.end(),
-                               m_pending.begin() +
-                                   static_cast<std::ptrdiff_t>(s.pend_begin),
-                               m_pending.begin() +
-                                   static_cast<std::ptrdiff_t>(s.pend_end));
+                append_slice(m_ready, s);
             }
         } else if (slices.size() <= 1 || omp_get_max_threads() <= 1) {
             for (const auto& s : slices) {
                 m_work.clear();
-                m_work.insert(m_work.end(),
-                              m_incoming.begin() +
-                                  static_cast<std::ptrdiff_t>(s.in_begin),
-                              m_incoming.begin() +
-                                  static_cast<std::ptrdiff_t>(s.in_end));
-                m_work.insert(m_work.end(),
-                              m_pending.begin() +
-                                  static_cast<std::ptrdiff_t>(s.pend_begin),
-                              m_pending.begin() +
-                                  static_cast<std::ptrdiff_t>(s.pend_end));
+                append_slice(m_work, s);
                 const auto start = Clock::now();
                 reduce_plane(m_work, watermark, final, limit, m_ready,
                              m_next_pending);
@@ -289,27 +296,17 @@ public:
             const auto start = Clock::now();
             std::vector<PlaneOutput> outputs(slices.size());
             std::exception_ptr first_error;
+            const auto nslices = static_cast<std::ptrdiff_t>(slices.size());
 #pragma omp parallel
             {
                 std::vector<Giant> work;
 #pragma omp for schedule(dynamic, 1)
-                for (std::ptrdiff_t idx = 0;
-                     idx < static_cast<std::ptrdiff_t>(slices.size()); ++idx) {
+                for (std::ptrdiff_t idx = 0; idx < nslices; ++idx) {
                     const auto& s = slices[static_cast<std::size_t>(idx)];
                     auto& out     = outputs[static_cast<std::size_t>(idx)];
                     try {
                         work.clear();
-                        work.insert(work.end(),
-                                    m_incoming.begin() +
-                                        static_cast<std::ptrdiff_t>(s.in_begin),
-                                    m_incoming.begin() +
-                                        static_cast<std::ptrdiff_t>(s.in_end));
-                        work.insert(
-                            work.end(),
-                            m_pending.begin() +
-                                static_cast<std::ptrdiff_t>(s.pend_begin),
-                            m_pending.begin() +
-                                static_cast<std::ptrdiff_t>(s.pend_end));
+                        append_slice(work, s);
                         reduce_plane(work, watermark, final, limit, out.ready,
                                      out.pending);
                     } catch (...) {
@@ -337,7 +334,7 @@ public:
             cluster_s = seconds_since(start);
         }
         m_pending.swap(m_next_pending);
-        if (m_cfg.cluster) {
+        if (clusters()) {
             const auto start = Clock::now();
             dedup(final, candidate_frontier);
             dedup_s = seconds_since(start);
@@ -355,8 +352,11 @@ public:
     }
 
 private:
+    bool clusters() const noexcept {
+        return m_cfg.cluster_mode != ClusterMode::kOff;
+    }
     bool holds_for_dedup() const noexcept {
-        return m_cfg.cluster && m_cfg.subband_levels > 0;
+        return clusters() && m_cfg.subband_levels > 0;
     }
 
     // Latest sample at which a row still meeting `g` could be reported:
@@ -366,13 +366,12 @@ private:
         const auto tsamp = static_cast<float>(m_layout.tsamp);
         const double smear =
             m_cfg.cand_sep_dm_smear > 0.0 ? m_cfg.cand_sep_dm_smear : 1.0;
-        const double widest = static_cast<double>(m_cfg.boxcar_max);
-        const double dm_max = static_cast<double>(g.dm) +
-                              (smear * std::max(2.0, widest) *
-                               subband_dm_step(g.f_low, g.f_high, tsamp));
-        const double shift  = subband_time_shift_samples(
-            static_cast<float>(dm_max),
-            static_cast<float>(m_layout.f_bottom_mhz), g.f_low, tsamp);
+        const auto widest = static_cast<double>(m_cfg.boxcar_max);
+        const double dm_max =
+            g.dm + (smear * std::max(2.0, widest) *
+                    subband_dm_step(g.f_low, g.f_high, tsamp));
+        const double shift = subband_time_shift_samples(
+            dm_max, static_cast<float>(m_layout.f_bottom_mhz), g.f_low, tsamp);
         return static_cast<double>(g.samp_idx) + std::max(shift, 0.0) +
                (static_cast<double>(m_cfg.cand_sep_time) * widest) + 1.0;
     }
@@ -396,13 +395,15 @@ private:
         // Later rows peak at or after the frontier; rows of groups pass 1
         // still holds can be reported earlier, at their members' peaks.
         auto bound = static_cast<double>(candidate_frontier);
-        for (const auto& g : m_pending)
+        for (const auto& g : m_pending) {
             bound = std::min(bound, static_cast<double>(g.samp_idx));
+        }
         const auto labels = m_dedup.groups(m_ready, tol, tsamp);
         std::vector<uint8_t> open(m_ready.size(), 0);
         for (SizeType i = 0; i < m_ready.size(); ++i) {
-            if (dedup_horizon(m_ready[i]) >= bound)
+            if (dedup_horizon(m_ready[i]) >= bound) {
                 open[labels[i]] = 1;
+            }
         }
         // Compact released rows to the front of m_ready, in order.
         std::vector<SizeType> released_labels;
@@ -432,23 +433,25 @@ private:
         auto tol          = tolerances();
         tol.snr_floor     = 0;
         const auto labels = m_cluster.execute(work, tol);
-        auto merged       = m_merge.execute(work, labels);
-        // Chain roots are minimum input indices and MergeCandidatesPlan emits
-        // them in ascending order. Map each raw member to its merged row.
+        auto merged       = merge_clusters(work, labels);
+        // In either mode a cluster's label is the index of a member that
+        // labels itself, and merge_clusters() emits labels in ascending
+        // order: map each raw member to its merged row.
         std::vector<SizeType> merged_index(work.size());
         SizeType rank = 0;
         for (SizeType i = 0; i < labels.size(); ++i) {
-            if (labels[i] == i)
+            if (labels[i] == i) {
                 merged_index[i] = rank++;
+            }
         }
         std::vector<SizeType> groups(merged.size());
         std::iota(groups.begin(), groups.end(), SizeType{0});
-        if (tol.dm_smear > 0 && merged.size() > 1) {
+        const bool run_wings = tol.dm_smear > 0 && merged.size() > 1;
+        if (run_wings) {
             groups = m_wings.execute(merged, tolerances());
         }
-        const auto reduced = tol.dm_smear > 0 && merged.size() > 1
-                                 ? m_merge.execute(merged, groups)
-                                 : std::move(merged);
+        const auto reduced =
+            run_wings ? merge_clusters(merged, groups) : std::move(merged);
         if (final) {
             ready_out.insert(ready_out.end(), reduced.begin(), reduced.end());
             return;
@@ -464,8 +467,9 @@ private:
             }
         }
         for (SizeType i = 0; i < work.size(); ++i) {
-            if (recent[groups[merged_index[labels[i]]]] == 0)
+            if (recent[groups[merged_index[labels[i]]]] == 0) {
                 continue;
+            }
             if (pending_out.size() == limit) {
                 throw std::runtime_error(kPendingOverflow);
             }
@@ -473,10 +477,12 @@ private:
         }
         rank = 0;
         for (SizeType group = 0; group < groups.size(); ++group) {
-            if (groups[group] != group)
+            if (groups[group] != group) {
                 continue;
-            if (recent[group] == 0)
+            }
+            if (recent[group] == 0) {
                 ready_out.push_back(reduced[rank]);
+            }
             ++rank;
         }
     }
@@ -495,14 +501,13 @@ private:
     CandidatePostprocessLayout m_layout;
     ClusterLabelPlan m_cluster;
     ClusterLabelPlan m_wings{ClusterMode::kSeeded};
-    MergeCandidatesPlan m_merge;
     SubbandDedupPlan m_dedup;
     std::vector<Giant> m_incoming, m_work, m_ready, m_pending, m_next_pending,
         m_held;
 };
 CandidatePostprocessPlan::CandidatePostprocessPlan(
     const config::SearchConfig& cfg, CandidatePostprocessLayout layout)
-    : m_impl(std::make_unique<Impl>(cfg, layout)) {}
+    : m_impl(std::make_unique<Impl>(cfg, std::move(layout))) {}
 CandidatePostprocessPlan::~CandidatePostprocessPlan() = default;
 CandidatePostprocessPlan::CandidatePostprocessPlan(
     CandidatePostprocessPlan&&) noexcept = default;
@@ -511,12 +516,11 @@ CandidatePostprocessPlan& CandidatePostprocessPlan::operator=(
 CandidatePostprocessResult
 CandidatePostprocessPlan::execute(dmt::CandidateResultView result,
                                   SizeType samples_read,
-                                  SizeType duration_samples,
                                   bool final,
                                   SizeType candidate_frontier,
                                   std::span<const uint8_t> channel_mask) {
-    return m_impl->execute(result, samples_read, duration_samples, final,
-                           candidate_frontier, channel_mask);
+    return m_impl->execute(result, samples_read, final, candidate_frontier,
+                           channel_mask);
 }
 SizeType CandidatePostprocessPlan::memory_usage() const noexcept {
     return m_impl->memory_usage();
@@ -533,4 +537,5 @@ CandidatePostprocessPlan::estimate_memory(const config::SearchConfig& cfg) {
     return (((4 * cfg.max_candidates) + (6 * pending)) * sizeof(Giant)) +
            (total * 192);
 }
+
 } // namespace frost::search

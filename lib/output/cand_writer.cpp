@@ -17,8 +17,9 @@ void ensure_parent_dir(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::create_directories(parent, ec);
     if (ec) {
-        throw std::runtime_error("Cannot create output directory " +
-                                 parent.string() + ": " + ec.message());
+        throw std::runtime_error(
+            fmt::format("Cannot create output directory {}: {}",
+                        parent.string(), ec.message()));
     }
 }
 } // namespace
@@ -34,8 +35,8 @@ CandWriter::CandWriter(const std::filesystem::path& path,
                           ? std::ios::out | std::ios::app
                           : std::ios::out | std::ios::trunc);
     if (!m_file) {
-        throw std::runtime_error("Failed to open candidate file: " +
-                                 path.string());
+        throw std::runtime_error(
+            fmt::format("Failed to open candidate file: {}", path.string()));
     }
 }
 

@@ -7,7 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/prepare/rfi.hpp>
 
 namespace {
@@ -32,6 +32,8 @@ void check_rejected(const RfiConfig& cfg, const char* field) {
     pipeline.rfi = cfg;
     CHECK_THROWS_WITH(pipeline.validate(), message);
     CHECK_THROWS_WITH(RFICleaner(cfg, valid_layout(), 1.0F), message);
+    CHECK_THROWS_AS(RFICleaner(cfg, valid_layout(), 1.0F),
+                    std::invalid_argument);
 }
 
 } // namespace
@@ -163,27 +165,12 @@ TEST_CASE("RFI observing geometry rejects non-finite metadata",
     }
 }
 
-TEST_CASE("TOML RFI values receive the same validation as direct configuration",
-          "[rfi][config][robust]") {
-    for (const auto text :
-         {"[rfi.moments]\nthreshold = nan\n", "[rfi.iqrm]\nthreshold = inf\n",
-          "[rfi.dropout]\nmin_std_fraction = 1.1\n",
-          "[rfi.kadane_channel]\nmin_duration = -0.1\n",
-          "[rfi.kadane_spectrum]\nwhole_band_fraction = nan\n",
-          "[rfi]\nzap_freqs = [[nan, 1500.0]]\n"}) {
-        CAPTURE(text);
-        CHECK_THROWS_AS(
-            frost::config::PipelineConfig::from_toml_string(text).validate(),
-            std::invalid_argument);
-    }
-}
-
 TEST_CASE("TOML rejects non-finite numeric tokens while preserving strings and "
           "comments",
           "[rfi][config][robust]") {
     using frost::config::PipelineConfig;
     const auto cfg = PipelineConfig::from_toml_string(
-        "# nan +inf -inf\n[input]\nsigproc_file = '''nan\ninf'''\n");
+        "# nan +inf -inf\n[input]\nfiles = ['''nan\ninf''']\n");
     CHECK(cfg.input.files == std::vector<std::string>{"nan\ninf"});
     for (const auto token : {"nan", "+nan", "-nan", "inf", "+inf", "-inf"}) {
         const auto text =

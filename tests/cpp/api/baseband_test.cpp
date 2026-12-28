@@ -7,8 +7,10 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
-#include <sstream>
+#include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -18,21 +20,25 @@
 #include <dmt/common/baseband.hpp>
 #include <dmt/common/types.hpp>
 #include <dmt/utils/simulate.hpp>
+#include <fmt/format.h>
 #include <psrio/baseband.hpp>
+#include <spdlog/spdlog.h>
 #include <toml++/toml.h>
 
-#include <frost/config/config.hpp>
+#include <frost/common/config.hpp>
 #include <frost/pipeline/baseband.hpp>
 #include <frost/pipeline/input.hpp>
 
-#include "support/fake_guppi.hpp"
+#include "support/cand_reader.hpp"
 #include "support/temp_dir.hpp"
+#include "support/test_helpers.hpp"
 
 namespace {
 
 using frost::SizeType;
 using frost::config::PipelineConfig;
 using frost::config::Sideband;
+using frost::test::CandRow;
 
 // A small coherent setup: 8 subbands of 1 MHz at 400 MHz, 1 us sampling.
 constexpr float kFCenter   = 400.0F;
@@ -50,31 +56,56 @@ double arrival_for_bottom(double t) {
     return t - (dmt::kDispConst * kDm / (kFMin * kFMin));
 }
 
-struct Row {
-    float snr      = 0.0F;
-    SizeType samp  = 0;
-    double time    = 0.0;
-    SizeType width = 0;
-    SizeType dmidx = 0;
-    double dm      = 0.0;
+/** One bank of a GUPPI RAW recording: header cards and one data block. */
+struct FakeGuppiBank {
+    double obsfreq_mhz  = 0.0; // centre of the bank
+    double chan_bw_mhz  = 0.0; // negative: channels run down in frequency
+    std::uint64_t nchan = 0;
+    double tbin_s       = 0.0;
+    // FTPRI payload: nchan * nsamps * 2 polarisations * (re, im), 8-bit.
+    std::span<const std::uint8_t> payload;
 };
 
-std::vector<Row> read_cand(const std::filesystem::path& path) {
-    std::vector<Row> rows;
-    std::ifstream in(path);
-    std::string line;
-    while (std::getline(in, line)) {
-        std::istringstream fields(line);
-        Row r;
-        SizeType filter = 0;
-        fields >> r.snr >> r.samp >> r.time >> filter >> r.dmidx >> r.dm;
-        std::string skip;
-        for (int i = 0; i < 14; ++i)
-            fields >> skip;
-        fields >> r.width;
-        rows.push_back(r);
-    }
-    return rows;
+std::string guppi_card(std::string_view key, std::string_view value) {
+    auto card = fmt::format("{:<8}= {}", key, value);
+    if (card.size() > 80)
+        throw std::invalid_argument("GUPPI card longer than 80 characters");
+    card.resize(80, ' ');
+    return card;
+}
+
+/** Writes `bank` as a one-block GUPPI RAW file (8-bit, dual polarisation,
+ * no DIRECTIO padding) at packet index 0. */
+void write_fake_guppi(const std::filesystem::path& path,
+                      const FakeGuppiBank& bank) {
+    std::string header;
+    header += guppi_card("BACKEND", "'GUPPI   '");
+    header += guppi_card("TELESCOP", "'GBT     '");
+    header += guppi_card("SRC_NAME", "'FAKE    '");
+    header += guppi_card("OBSFREQ", fmt::format("{:.10g}", bank.obsfreq_mhz));
+    header += guppi_card("CHAN_BW", fmt::format("{:.10g}", bank.chan_bw_mhz));
+    header += guppi_card(
+        "OBSBW", fmt::format("{:.10g}", bank.chan_bw_mhz *
+                                            static_cast<double>(bank.nchan)));
+    header += guppi_card("OBSNCHAN", fmt::format("{}", bank.nchan));
+    header += guppi_card("NPOL", "4");
+    header += guppi_card("NBITS", "8");
+    header += guppi_card("TBIN", fmt::format("{:.17g}", bank.tbin_s));
+    header += guppi_card("BLOCSIZE", fmt::format("{}", bank.payload.size()));
+    header += guppi_card("DIRECTIO", "0");
+    header += guppi_card("OVERLAP", "0");
+    header += guppi_card("PKTSIZE", "8192");
+    header += guppi_card("PKTIDX", "0");
+    header += guppi_card("STT_IMJD", "60000");
+    header += guppi_card("STT_SMJD", "0");
+    header += guppi_card("STT_OFFS", "0");
+    header.append("END").append(77, ' ');
+    std::ofstream out(path, std::ios::binary);
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    out.write(reinterpret_cast<const char*>(bank.payload.data()),
+              static_cast<std::streamsize>(bank.payload.size()));
+    if (!out)
+        throw std::runtime_error("cannot write " + path.string());
 }
 
 // One psrio stream per bank, recorded the GUPPI way (highest subband first,
@@ -148,7 +179,7 @@ PipelineConfig base_config(const std::filesystem::path& out) {
 }
 
 struct Run {
-    std::vector<Row> rows;
+    std::vector<CandRow> rows;
     SizeType blocks   = 0;
     SizeType searched = 0;
     double tsamp      = 0.0;
@@ -178,13 +209,14 @@ Run search(const PipelineConfig& cfg, psrio::BasebandSource& source) {
             run.owned_dms.push_back(plan.get_dm(row / plan.get_ndm_fine(),
                                                 row % plan.get_ndm_fine()));
     }
-    run.rows = read_cand(std::filesystem::path(cfg.output.output_dir) /
-                         "candidates.cand");
+    run.rows = frost::test::read_cand(
+        std::filesystem::path(cfg.output.output_dir) / "candidates.cand");
     return run;
 }
 
-const Row* brightest_near(const std::vector<Row>& rows, double t, double tol) {
-    const Row* best = nullptr;
+const CandRow*
+brightest_near(const std::vector<CandRow>& rows, double t, double tol) {
+    const CandRow* best = nullptr;
     for (const auto& r : rows) {
         if (std::abs(r.time - t) <= tol &&
             (best == nullptr || r.snr > best->snr))
@@ -206,15 +238,40 @@ TEST_CASE("baseband settings are required, validated and kept apart",
     CHECK_NOTHROW(cfg.validate_baseband());
     // An intensity run refuses baseband settings, and the reverse.
     CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
-    auto intensity        = cfg;
-    intensity.nsamps_gulp = 8192;
-    CHECK_THROWS_AS(intensity.validate_baseband(), std::invalid_argument);
-    intensity                       = cfg;
-    intensity.search.subband_levels = 1;
-    CHECK_THROWS_AS(intensity.validate_baseband(), std::invalid_argument);
-    intensity               = cfg;
-    intensity.rfi.zap_chans = {{0, 3}};
-    CHECK_THROWS_AS(intensity.validate_baseband(), std::invalid_argument);
+    auto intensity = cfg;
+    using Change   = void (*)(PipelineConfig&);
+    const std::vector<std::pair<const char*, Change>> changes{
+        {"dada_key", [](auto& c) { c.input.dada_key = "dada"; }},
+        {"input beam", [](auto& c) { c.input.beam = 1; }},
+        {"dm_pulse_width", [](auto& c) { c.dedisp.dm_pulse_width = 80.0F; }},
+        {"dm_max_snr_loss", [](auto& c) { c.dedisp.dm_max_snr_loss = 0.2F; }},
+        {"coherent_dm", [](auto& c) { c.dedisp.coherent_dm = 12.5F; }},
+        {"subband_max_snr_loss",
+         [](auto& c) { c.dedisp.subband_max_snr_loss = 0.1F; }},
+        {"trapezoid", [](auto& c) { c.search.use_trapezoid = true; }},
+        {"subband_levels", [](auto& c) { c.search.subband_levels = 1; }},
+        {"waterfall_nbits", [](auto& c) { c.search.waterfall_nbits = 8; }},
+        {"per_gulp_files", [](auto& c) { c.output.per_gulp_files = true; }},
+        {"nsamps_gulp", [](auto& c) { c.nsamps_gulp = 8192; }},
+        {"output beam", [](auto& c) { c.output.beam = 2; }},
+        {"zap_chans", [](auto& c) { c.rfi.zap_chans = {{0, 3}}; }},
+        // RFI settings the zero-DM view would ignore.
+        {"fill",
+         [](auto& c) { c.rfi.fill = frost::prepare::rfi::FillMode::kNoise; }},
+        {"zero_dm",
+         [](auto& c) {
+             c.rfi.zero_dm = frost::prepare::rfi::ZeroDMMode::kPoly;
+         }},
+        {"zero_dm_degree", [](auto& c) { c.rfi.zero_dm_degree = 3; }},
+        {"kadane_channel",
+         [](auto& c) { c.rfi.kadane_channel.enabled = true; }}};
+    for (const auto& [name, change] : changes) {
+        INFO(name);
+        intensity = cfg;
+        change(intensity);
+        CHECK_THROWS_WITH(intensity.validate_baseband(),
+                          Catch::Matchers::ContainsSubstring(name));
+    }
     auto range                = cfg;
     range.baseband.freq_range = frost::prepare::rfi::FrequencyRange{900, 700};
     CHECK_THROWS_AS(range.validate_baseband(), std::invalid_argument);
@@ -260,12 +317,13 @@ TEST_CASE("baseband search finds dispersed pulses at their DM and time",
         REQUIRE(hit != nullptr);
         CHECK(hit->snr > 15.0F);
         CHECK(std::abs(hit->dm - kDm) < 0.3);
-        CHECK(hit->width <= 4);
+        CHECK(hit->best_width <= 4);
         // The time column is the window's trailing end at the band bottom;
         // the arrival falls inside a sample, so the end may be the sample
         // before it.
         CHECK(hit->time >= t - run.tsamp);
-        CHECK(hit->time - t <= static_cast<double>(hit->width + 1) * run.tsamp);
+        CHECK(hit->time - t <=
+              static_cast<double>(hit->best_width + 1) * run.tsamp);
     }
     // Nothing else crosses 8 sigma in Gaussian noise.
     for (const auto& r : run.rows) {
@@ -282,21 +340,22 @@ TEST_CASE("baseband search finds dispersed pulses at their DM and time",
     const auto sync   = search(sync_cfg, sync_source);
     REQUIRE(sync.rows.size() == run.rows.size());
     for (std::size_t i = 0; i < run.rows.size(); ++i) {
-        CHECK(sync.rows[i].samp == run.rows[i].samp);
-        CHECK(sync.rows[i].dmidx == run.rows[i].dmidx);
-        CHECK(sync.rows[i].width == run.rows[i].width);
+        CHECK(sync.rows[i].samp_idx == run.rows[i].samp_idx);
+        CHECK(sync.rows[i].dm_idx == run.rows[i].dm_idx);
+        CHECK(sync.rows[i].best_width == run.rows[i].best_width);
         CHECK(sync.rows[i].snr == run.rows[i].snr);
     }
 }
 
 TEST_CASE("baseband rows never repeat a DM that two coherent trials compute",
           "[baseband]") {
-    const auto volts   = simulate({0.45});
-    const auto out     = frost::test::unique_temp_dir("baseband_seams");
-    auto source        = make_source(volts, {8});
-    auto cfg           = base_config(out);
-    cfg.search.cluster = false; // every detection is written
-    const auto run     = search(cfg, source);
+    const auto volts = simulate({0.45});
+    const auto out   = frost::test::unique_temp_dir("baseband_seams");
+    auto source      = make_source(volts, {8});
+    auto cfg         = base_config(out);
+    cfg.search.cluster_mode =
+        frost::search::ClusterMode::kOff; // every detection is written
+    const auto run = search(cfg, source);
     // The plan has coarse seams: several coherent trials whose DM windows
     // overlap, so some rows are not owned.
     REQUIRE(run.ndm_coh >= 2);
@@ -309,7 +368,7 @@ TEST_CASE("baseband rows never repeat a DM that two coherent trials compute",
     std::set<std::tuple<SizeType, SizeType, std::int64_t>> seen;
     for (const auto& r : run.rows) {
         const auto key =
-            std::tuple{r.samp, r.width,
+            std::tuple{r.samp_idx, r.best_width,
                        static_cast<std::int64_t>(std::llround(r.dm * 1.0E6))};
         CHECK(seen.insert(key).second);
     }
@@ -481,20 +540,47 @@ TEST_CASE("baseband pending overflow names the baseband remedies",
     cfg.search.max_pending_candidates = 1;
     CHECK_THROWS_WITH(
         search(cfg, source),
-        Catch::Matchers::ContainsSubstring("--max-pending-candidates") &&
+        Catch::Matchers::ContainsSubstring("max_pending_candidates") &&
             Catch::Matchers::ContainsSubstring("--boxcar-max") &&
             !Catch::Matchers::ContainsSubstring("nsamps_gulp"));
 }
 
+TEST_CASE("a baseband pipeline applies its verbosity and accounts for RFI",
+          "[baseband][profile]") {
+    const auto level = spdlog::get_level();
+    const auto root  = frost::test::unique_temp_dir("baseband_profile");
+    auto source      = make_source(simulate({0.45}), {8});
+    auto cfg         = base_config(root);
+    cfg.verbosity    = 2;
+    frost::pipeline::BasebandPipeline pipeline(cfg, source);
+    const auto set = spdlog::get_level();
+    spdlog::set_level(level);
+    CHECK(set == spdlog::level::debug);
+    const auto planned = pipeline.profile().rfi_reserved_bytes;
+    while (!pipeline.finished())
+        (void)pipeline.execute();
+    // The cleaner allocates its workspace on its first block.
+    CHECK(pipeline.profile().rfi_reserved_bytes > planned);
+    CHECK(pipeline.profile().rfi_apply_s > 0.0);
+}
+
+TEST_CASE("a baseband GPU run warns that it ignores nthreads",
+          "[baseband][gpu]") {
+    const auto gpu      = frost::test::require_gpu_backend();
+    const auto root     = frost::test::unique_temp_dir("baseband_threads");
+    auto source         = make_source(simulate({0.45}), {8});
+    auto cfg            = base_config(root);
+    cfg.dedisp.device   = gpu;
+    cfg.dedisp.nthreads = 4;
+    const frost::test::LogCapture capture;
+    const frost::pipeline::BasebandPipeline pipeline(cfg, source);
+    CHECK(pipeline.profile().threads == 1);
+    CHECK(capture.text().find("ignores nthreads (4)") != std::string::npos);
+}
+
 TEST_CASE("baseband search on a GPU matches the CPU",
           "[baseband][gpu][parity]") {
-    dmt::Backend gpu = dmt::Backend::kCPU;
-    for (const auto backend : dmt::available_backends()) {
-        if (backend != dmt::Backend::kCPU)
-            gpu = backend;
-    }
-    if (gpu == dmt::Backend::kCPU)
-        SKIP("no CUDA or HIP backend in this build");
+    const auto gpu = frost::test::require_gpu_backend();
     const std::vector<double> bottoms{0.45, 0.99};
     const auto volts      = simulate(bottoms);
     const auto root       = frost::test::unique_temp_dir("baseband_parity");
@@ -508,9 +594,9 @@ TEST_CASE("baseband search on a GPU matches the CPU",
     CHECK(cpu.blocks == dev.blocks);
     REQUIRE(cpu.rows.size() == dev.rows.size());
     for (std::size_t i = 0; i < cpu.rows.size(); ++i) {
-        CHECK(cpu.rows[i].samp == dev.rows[i].samp);
-        CHECK(cpu.rows[i].dmidx == dev.rows[i].dmidx);
-        CHECK(cpu.rows[i].width == dev.rows[i].width);
+        CHECK(cpu.rows[i].samp_idx == dev.rows[i].samp_idx);
+        CHECK(cpu.rows[i].dm_idx == dev.rows[i].dm_idx);
+        CHECK(cpu.rows[i].best_width == dev.rows[i].best_width);
         CHECK(std::abs(cpu.rows[i].snr - dev.rows[i].snr) <=
               0.01F * cpu.rows[i].snr);
     }
@@ -532,14 +618,14 @@ TEST_CASE("frost baseband reads GUPPI RAW banks and records the plan",
         format.lower_sideband = true;
         const auto payload    = dmt::utils::pack_baseband(
             volts, kNsub, kNsamps, format, 16.0F, bank * 4, 4);
-        frost::testing::FakeGuppiBank spec;
+        FakeGuppiBank spec;
         spec.obsfreq_mhz = bank == 0 ? 402.0 : 398.0;
         spec.chan_bw_mhz = -1.0;
         spec.nchan       = 4;
         spec.tbin_s      = 1.0E-6;
         spec.payload     = payload;
         files.push_back(dir / fmt::format("bank{}.raw", bank));
-        frost::testing::write_fake_guppi(files.back(), spec);
+        write_fake_guppi(files.back(), spec);
     }
 
     PipelineConfig cfg = base_config(dir / "lib");
@@ -567,7 +653,7 @@ TEST_CASE("frost baseband reads GUPPI RAW banks and records the plan",
         "--boxcar-max 32 --detect-thresh 8 --provenance --output-dir " +
         out.string() + " > " + (dir / "log.txt").string() + " 2>&1";
     REQUIRE(std::system(command.c_str()) == 0);
-    const auto rows = read_cand(out / "candidates.cand");
+    const auto rows = frost::test::read_cand(out / "candidates.cand");
     for (const auto t : bottoms) {
         const auto* hit = brightest_near(rows, t, 8.0 * 32.0E-6);
         INFO("pulse reaching the band bottom at " << t << " s");
@@ -612,14 +698,19 @@ TEST_CASE("frost baseband reads GUPPI RAW banks and records the plan",
     CHECK(eff2["rfi"]["moments"]["enabled"].value_or(false));
     CHECK_FALSE(eff2["rfi"]["iqrm"]["enabled"].value_or(true));
 
-    // CLI RFI flags override the baseband defaults.
-    const auto cli_rfi_out = dir / "cli_rfi";
+    // CLI RFI flags override the baseband defaults, beside a file's settings.
+    const auto cli_rfi_out  = dir / "cli_rfi";
+    const auto cli_rfi_toml = dir / "cli_rfi.toml";
+    std::ofstream(cli_rfi_toml)
+        << "[rfi]\nmask_grow = 2\n[rfi.dropout]\nenabled = true\n"
+           "[rfi.kadane_spectrum]\nenabled = true\n";
     const std::string cli_rfi_cmd =
-        std::string(FROST_APP_PATH) + " baseband --file " + files[0].string() +
-        " " + files[1].string() +
+        std::string(FROST_APP_PATH) + " baseband --config " +
+        cli_rfi_toml.string() + " --file " + files[0].string() + " " +
+        files[1].string() +
         " --sideband lower --tsamp 32 --dm-min 30 --dm-max 70 "
-        "--no-rfi-moments --no-rfi-iqrm --no-clean-broad --rfi-tol 6 "
-        "--rfi-mask-grow 2 --rfi-dropout --rfi-kadane-spectrum "
+        "--no-rfi-moments --no-rfi-iqrm --no-rfi-broad --rfi-thresh 6 "
+        "--freq-range 399 405 --zap-freqs 401 402 "
         "--provenance --output-dir " +
         cli_rfi_out.string() + " > " + (dir / "cli_rfi.log").string() + " 2>&1";
     REQUIRE(std::system(cli_rfi_cmd.c_str()) == 0);
@@ -632,4 +723,7 @@ TEST_CASE("frost baseband reads GUPPI RAW banks and records the plan",
     CHECK(rfi3["mask_grow"].value_or(std::int64_t{0}) == 2);
     CHECK(rfi3["dropout"]["enabled"].value_or(false));
     CHECK(rfi3["kadane_spectrum"]["enabled"].value_or(false));
+    CHECK(rfi3["zap_freqs"][0][0].value_or(0.0) == 401.0);
+    CHECK(rfi3["zap_freqs"][0][1].value_or(0.0) == 402.0);
+    CHECK(cli_rfi["input"]["nsub"].value_or(std::int64_t{0}) == 5);
 }

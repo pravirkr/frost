@@ -2,56 +2,30 @@
 // carry, the final partial gulp, trailing-window sample indexing, manual
 // channel zapping, and per-gulp output naming.
 
-#include <algorithm>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <frost/config/config.hpp>
-#include <frost/dedisp/dedisp.hpp>
+#include <frost/common/config.hpp>
+#include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
+#include "support/cand_reader.hpp"
 #include "support/fake_filterbank.hpp"
 #include "support/temp_dir.hpp"
 
 using frost::SizeType;
+using frost::test::CandRow;
+using frost::test::read_cand;
 using frost::testing::FakeFilterbankSpec;
 using frost::testing::InjectedPulse;
 using frost::testing::write_fake_filterbank;
 
 namespace {
-
-struct CandRow {
-    float snr           = 0.0F;
-    SizeType samp_idx   = 0;
-    float time          = 0.0F;
-    SizeType filter_idx = 0;
-    SizeType dm_idx     = 0;
-    float dm            = 0.0F;
-};
-
-std::vector<CandRow> read_cand_file(const std::filesystem::path& path) {
-    std::vector<CandRow> rows;
-    std::ifstream in(path);
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        std::istringstream iss(line);
-        CandRow r;
-        iss >> r.snr >> r.samp_idx >> r.time >> r.filter_idx >> r.dm_idx >>
-            r.dm;
-        rows.push_back(r);
-    }
-    return rows;
-}
 
 std::filesystem::path fresh_dir(const std::string& name) {
     return frost::test::unique_temp_dir(name);
@@ -87,7 +61,6 @@ base_config(const std::filesystem::path& out_dir) {
 struct RunResult {
     std::vector<CandRow> rows;
     SizeType nsamps_processed = 0;
-    SizeType max_delay        = 0;
     SizeType gulps            = 0;
 };
 
@@ -97,9 +70,6 @@ RunResult run(const frost::config::PipelineConfig& cfg,
     frost::config::InputConfig input;
     input.files = {fil};
     auto source = frost::pipeline::open_input(input);
-    auto engine = frost::dedisp::make_dmt_fdmt_plan(
-        frost::pipeline::make_dedisp_plan_config(cfg, source));
-    result.max_delay = engine.get_dt_max();
     {
         frost::pipeline::Pipeline pipeline(cfg, source);
         while (pipeline.execute() != 0) {
@@ -108,8 +78,8 @@ RunResult run(const frost::config::PipelineConfig& cfg,
         result.nsamps_processed = pipeline.nsamps_processed();
     }
     if (!cfg.output.per_gulp_files) {
-        result.rows = read_cand_file(
-            std::filesystem::path(cfg.output.output_dir) / "candidates.cand");
+        result.rows = read_cand(std::filesystem::path(cfg.output.output_dir) /
+                                "candidates.cand");
     }
     return result;
 }
@@ -123,8 +93,8 @@ std::vector<CandRow> near(const FakeFilterbankSpec& spec,
                           const InjectedPulse& p,
                           float thresh,
                           SizeType tol) {
-    const SizeType arrival = p.start + frost::testing::detail::dispersion_delay(
-                                           spec, spec.nchans - 1, p.dm);
+    const SizeType arrival =
+        p.start + frost::testing::dispersion_delay(spec, spec.nchans - 1, p.dm);
     std::vector<CandRow> hits;
     for (const auto& r : rows) {
         if (r.snr > thresh && r.samp_idx + tol >= arrival &&
@@ -133,12 +103,6 @@ std::vector<CandRow> near(const FakeFilterbankSpec& spec,
         }
     }
     return hits;
-}
-
-const CandRow& best(const std::vector<CandRow>& rows) {
-    return *std::max_element(
-        rows.begin(), rows.end(),
-        [](const auto& a, const auto& b) { return a.snr < b.snr; });
 }
 
 } // namespace
@@ -160,7 +124,7 @@ TEST_CASE("Pipeline recovers a dispersed pulse at its DM, time and width "
     CHECK(std::abs(b.dm - pulse.dm) < 10.0F);
     CHECK(b.filter_idx == 2); // width 4
     CHECK(b.snr > 12.0F);
-    CHECK(std::abs(b.time - static_cast<float>(b.samp_idx) * 0.001F) < 1.0e-5F);
+    CHECK(std::abs(b.time - static_cast<double>(b.samp_idx) * 0.001) < 1.0e-5);
 }
 
 TEST_CASE("Pipeline carries the gulp overlap: a pulse straddling a gulp "
@@ -177,7 +141,7 @@ TEST_CASE("Pipeline carries the gulp overlap: a pulse straddling a gulp "
         write_fake_filterbank((dir / "probe.fil").string(), spec, {})};
     auto probe = frost::pipeline::open_input(probe_input);
     const SizeType max_delay =
-        frost::dedisp::make_dmt_fdmt_plan(
+        frost::pipeline::make_dmt_fdmt_plan(
             frost::pipeline::make_dedisp_plan_config(cfg, probe))
             .get_dt_max();
     // The pulse crosses the actual FDMT input boundary.
@@ -220,7 +184,7 @@ TEST_CASE(
     const auto hits   = near(wide_band_spec(16384), result.rows, pulse,
                              cfg.search.detect_thresh, 16);
     REQUIRE_FALSE(hits.empty());
-    const auto& b = best(hits);
+    const auto b = frost::test::brightest_row(hits);
     CHECK(b.filter_idx >= 4); // detected on a wide (>= 16) filter
     CHECK(b.samp_idx >= pulse.start);
     CHECK(b.samp_idx <= pulse.start + pulse.width);
@@ -288,7 +252,6 @@ TEST_CASE("Pipeline RFI cleaning removes a zero-DM broadband burst and "
         cfg.rfi.kadane_channel.enabled  = true;
         cfg.rfi.kadane_spectrum.enabled = true;
         cfg.rfi.zero_dm   = frost::prepare::rfi::ZeroDMMode::kZdot;
-        cfg.rfi.equalize  = true;
         const auto result = run(cfg, fil);
         CHECK(near(wide_band_spec(16384), result.rows, burst,
                    cfg.search.detect_thresh, 8)
@@ -317,7 +280,7 @@ TEST_CASE("Pipeline per_gulp_files writes per-gulp .cand files", "[pipeline]") {
     // peak is in the second input gulp.
     const auto first = dir / "2017-09-04-00:00:00_03.cand";
     REQUIRE(std::filesystem::exists(first));
-    CHECK_FALSE(read_cand_file(first).empty());
+    CHECK_FALSE(read_cand(first).empty());
     SizeType cand_files = 0;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
         cand_files += entry.path().extension() == ".cand" ? 1 : 0;

@@ -22,6 +22,8 @@ public:
     TempDirectoryRegistry()                                        = default;
     TempDirectoryRegistry(const TempDirectoryRegistry&)            = delete;
     TempDirectoryRegistry& operator=(const TempDirectoryRegistry&) = delete;
+    TempDirectoryRegistry(TempDirectoryRegistry&&)                 = delete;
+    TempDirectoryRegistry& operator=(TempDirectoryRegistry&&)      = delete;
     ~TempDirectoryRegistry() {
         for (const auto& path : m_paths) {
             std::error_code error;
@@ -38,14 +40,15 @@ public:
 #endif
         const auto prefix = std::filesystem::temp_directory_path() /
                             ("frost_" + name + "_" + std::to_string(pid));
-        std::lock_guard lock(m_mutex);
+        const std::scoped_lock lock(m_mutex);
         for (;;) {
             auto path = std::filesystem::path(
                 prefix.string() + "_" + std::to_string(counter.fetch_add(1)));
             // Never delete an existing directory: a recycled process ID may
             // collide with an older interrupted run's artifacts.
-            if (!std::filesystem::create_directory(path))
+            if (!std::filesystem::create_directory(path)) {
                 continue;
+            }
             m_paths.push_back(path);
             return path;
         }

@@ -51,5 +51,4 @@ TEST_CASE("provenance records effective config and updates run outcome",
     CHECK(record["status"].value<std::string>() == "failed");
     CHECK(record["error"].value<std::string>() == "read error");
     CHECK_FALSE(record.contains("run"));
-    std::filesystem::remove_all(dir);
 }

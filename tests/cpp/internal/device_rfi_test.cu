@@ -1,5 +1,3 @@
-#include "lib/prepare/device_rfi.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -10,18 +8,20 @@
 #include <stdexcept>
 #include <vector>
 
-#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <frost/common/numeric.hpp>
 #include <frost/prepare/rfi.hpp>
 
-#include "lib/cuda/gpu_utils.cuh"
-#include "lib/prepare/waterfall_codes.hpp"
+#include "lib/internal/rfi_shared.hpp"
+
+#include "device_fixture.cuh"
 
 using frost::DataType;
 using frost::SizeType;
+using frost::gpu::kBackend;
 using frost::pipeline::device::DeviceRfi;
 using frost::pipeline::device::kFloatFillAbsTol;
 using frost::prepare::rfi::BlockLayout;
@@ -30,13 +30,10 @@ using frost::prepare::rfi::FillMode;
 using frost::prepare::rfi::RFICleaner;
 using frost::prepare::rfi::RfiConfig;
 using frost::prepare::rfi::ZeroDMMode;
+using frost::test::have_device;
+using frost::test::Queue;
 
 namespace {
-
-// fill=noise, zero-DM, zdot and equalise are tolerance-only. This is the
-// absolute margin a device comparison of those passes must use on the
-// unpacked sample. The default integer neighbour path below is bit-exact.
-constexpr float kNamedFloatFillTol = 1.0e-3F;
 
 BlockLayout layout_for(SizeType nchans, SizeType nsamps, DataType dtype) {
     BlockLayout layout;
@@ -49,23 +46,11 @@ BlockLayout layout_for(SizeType nchans, SizeType nsamps, DataType dtype) {
     return layout;
 }
 
-// A missing device is a skip; any other CUDA/HIP failure must fail the test.
-bool have_device() {
-    int n = 0;
-    return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
-}
-
 uint8_t noise_byte(SizeType t, SizeType c) {
     uint32_t x = static_cast<uint32_t>((t * 131U) + (c * 17U) + 3U);
     x          = (x * 1664525U) + 1013904223U;
     return static_cast<uint8_t>(40U + (x % 50U));
 }
-
-#if defined(FROST_ENABLE_HIP)
-constexpr auto kBackend = dmt::Backend::kHIP;
-#else
-constexpr auto kBackend = dmt::Backend::kCUDA;
-#endif
 
 // One device clean of `nsamps` rows into a `block`-sample waterfall,
 // copied back for comparison with RFICleaner::execute_normalized.
@@ -95,17 +80,29 @@ device_normalized(DeviceRfi& device,
 
 float max_abs_diff(std::span<const float> a, std::span<const float> b) {
     REQUIRE(a.size() == b.size());
-    float worst = 0.0F;
+    float worst  = 0.0F;
+    SizeType bad = 0; // by bit pattern: fast-math ignores NaN
     for (SizeType i = 0; i < a.size(); ++i) {
+        bad += frost::is_finite(a[i]) && frost::is_finite(b[i]) ? 0 : 1;
         worst = std::max(worst, std::abs(a[i] - b[i]));
     }
+    REQUIRE(bad == 0);
     return worst;
 }
 
 } // namespace
 
-TEST_CASE("float RFI fills name an absolute tolerance", "[gpu][parity]") {
-    REQUIRE(kFloatFillAbsTol == kNamedFloatFillTol);
+TEST_CASE("device RFI rejects what RFICleaner rejects", "[gpu][parity]") {
+    if (!have_device()) {
+        SKIP("no CUDA or HIP device is visible");
+    }
+    auto layout = layout_for(16, 256, DataType::kUInt8);
+    layout.df   = 0.0;
+    RfiConfig cfg;
+    cfg.kadane_spectrum.enabled = true;
+    CHECK_THROWS_AS(RFICleaner(cfg, layout, 0.05F), std::invalid_argument);
+    CHECK_THROWS_AS(DeviceRfi(kBackend, 0, cfg, layout, 0.05F),
+                    std::invalid_argument);
 }
 
 TEST_CASE("device integer neighbour RFI matches RFICleaner", "[gpu][parity]") {
@@ -121,8 +118,9 @@ TEST_CASE("device integer neighbour RFI matches RFICleaner", "[gpu][parity]") {
     // Either detector may be off, and the broad-band one may search wider
     // boxcars; every combination stays on the device path.
     cfg.narrow.enabled   = GENERATE(true, false);
-    cfg.broad.enabled    = GENERATE(true, false);
-    cfg.broad.boxcar_max = GENERATE(SizeType{1}, SizeType{8});
+    const auto boxcar    = GENERATE(SizeType{0}, SizeType{1}, SizeType{8});
+    cfg.broad.enabled    = boxcar > 0;
+    cfg.broad.boxcar_max = std::max<SizeType>(boxcar, 1);
     INFO("narrow " << cfg.narrow.enabled << " broad " << cfg.broad.enabled
                    << " boxcar " << cfg.broad.boxcar_max);
 
@@ -149,15 +147,12 @@ TEST_CASE("device integer neighbour RFI matches RFICleaner", "[gpu][parity]") {
     frost::pipeline::device::RfiDeviceOutput tiny_out;
     frost::pipeline::device::RfiDeviceOutput full_out;
     {
-        cudaStream_t queue = nullptr;
-        FROST_CUDA_CHECK(
-            cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+        const Queue queue;
         DeviceRfi device(kBackend, 0, cfg, layout, kBaseline);
         tiny_got = device_normalized(device, tiny, kNchans, kNchans, 3, 3, flip,
                                      queue, &tiny_out);
         got      = device_normalized(device, gulp, kNchans, kNchans, kNsamps,
                                      kNsamps, flip, queue, &full_out);
-        FROST_CUDA_CHECK(cudaStreamDestroy(queue));
     }
 
     RFICleaner host(cfg, layout, kBaseline);
@@ -219,13 +214,10 @@ TEST_CASE("device RFI matches RFICleaner on railed and rescaled channels",
     std::vector<float> got;
     frost::pipeline::device::RfiDeviceOutput out;
     {
-        cudaStream_t queue = nullptr;
-        FROST_CUDA_CHECK(
-            cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+        const Queue queue;
         DeviceRfi device(kBackend, 0, cfg, layout, kBaseline);
         got = device_normalized(device, gulp, kNchans, kNchans, kNsamps,
                                 kNsamps, flip, queue, &out);
-        FROST_CUDA_CHECK(cudaStreamDestroy(queue));
     }
     RFICleaner host(cfg, layout, kBaseline);
     auto gulp_host  = gulp;
@@ -293,13 +285,10 @@ TEST_CASE("device moments and IQRM masks match RFICleaner", "[gpu][parity]") {
     frost::pipeline::device::RfiDeviceOutput out;
     std::vector<float> got;
     {
-        cudaStream_t queue = nullptr;
-        FROST_CUDA_CHECK(
-            cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+        const Queue queue;
         DeviceRfi device(kBackend, 0, cfg, layout, kBaseline);
         got = device_normalized(device, gulp, kNchans, kNchans, kNsamps,
                                 kNsamps, layout.df < 0.0, queue, &out);
-        FROST_CUDA_CHECK(cudaStreamDestroy(queue));
     }
 
     RFICleaner host(cfg, layout, kBaseline);
@@ -352,14 +341,12 @@ TEST_CASE("device RFI handles gulps beyond 2^20 samples", "[gpu][parity]") {
     gulp[(700000 * kNchans) + 3] = 255;
     auto host_gulp               = gulp;
     std::vector<float> got;
-    cudaStream_t queue = nullptr;
-    FROST_CUDA_CHECK(cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+    const Queue queue;
     {
         DeviceRfi device(kBackend, 0, cfg, layout, kBaseline);
         got = device_normalized(device, gulp, kNchans, kNchans, kNsamps,
                                 kNsamps, layout.df < 0.0, queue);
     }
-    FROST_CUDA_CHECK(cudaStreamDestroy(queue));
 
     RFICleaner host(cfg, layout, kBaseline);
     const auto view = host.execute_normalized(host_gulp);
@@ -394,32 +381,13 @@ TEST_CASE("device normalization matches host calibration and zeros padding",
     if (warm)
         host.execute_normalized(preceding);
     const auto expected = host.execute_normalized(input, valid);
-#if defined(FROST_ENABLE_HIP)
-    const auto backend = dmt::Backend::kHIP;
-#else
-    const auto backend = dmt::Backend::kCUDA;
-#endif
-    cudaStream_t queue{};
-    FROST_CUDA_CHECK(cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
-    std::vector<float> actual(expected.size());
-    {
-        DeviceRfi device(backend, 0, cfg, layout, 0.5F);
-        if (warm)
-            device.execute(preceding, kChans, kBlock, kBlock,
-                           dmt::Stream(queue));
-        device.execute(input, kChans, valid, kBlock, dmt::Stream(queue));
-        const auto normalized = device.normalize_to_fdmt(
-            kChans, kBlock, valid, flip, dmt::Stream(queue));
-        FROST_CUDA_CHECK(cudaMemcpyAsync(actual.data(), normalized.data(),
-                                         normalized.size_bytes(),
-                                         cudaMemcpyDeviceToHost, queue));
-        FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
-    }
-    FROST_CUDA_CHECK(cudaStreamDestroy(queue));
-    REQUIRE(actual.size() == expected.size());
-    for (SizeType i = 0; i < actual.size(); ++i) {
-        CHECK(actual[i] == Catch::Approx(expected[i]).margin(2.0e-4F));
-    }
+    const Queue queue;
+    DeviceRfi device(kBackend, 0, cfg, layout, 0.5F);
+    if (warm)
+        device.execute(preceding, kChans, kBlock, kBlock, dmt::Stream(queue));
+    const auto actual = device_normalized(device, input, kChans, kChans, valid,
+                                          kBlock, flip, queue);
+    CHECK(max_abs_diff(actual, expected) <= 2.0e-4F);
 }
 
 // Polynomial zero-DM on the device output: same basis as the host, fitted
@@ -482,36 +450,17 @@ TEST_CASE("device poly zero-DM matches RFICleaner", "[gpu][parity]") {
         off.execute_normalized(off_pre);
     const auto off_view = off.execute_normalized(off_in, valid);
 
-#if defined(FROST_ENABLE_HIP)
-    const auto backend = dmt::Backend::kHIP;
-#else
-    const auto backend = dmt::Backend::kCUDA;
-#endif
-    cudaStream_t queue{};
-    FROST_CUDA_CHECK(cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
-    std::vector<float> actual(expected.size());
-    {
-        DeviceRfi device(backend, 0, cfg, layout, 0.5F);
-        if (warm)
-            device.execute(preceding, kChans, kBlock, kBlock,
-                           dmt::Stream(queue));
-        device.execute(input, kChans, valid, kBlock, dmt::Stream(queue));
-        const auto normalized = device.normalize_to_fdmt(
-            kChans, kBlock, valid, flip, dmt::Stream(queue));
-        FROST_CUDA_CHECK(cudaMemcpyAsync(actual.data(), normalized.data(),
-                                         normalized.size_bytes(),
-                                         cudaMemcpyDeviceToHost, queue));
-        FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
-    }
-    FROST_CUDA_CHECK(cudaStreamDestroy(queue));
-    REQUIRE(actual.size() == expected.size());
-    double removed = 0.0;
-    float worst    = 0.0F;
+    const Queue queue;
+    DeviceRfi device(kBackend, 0, cfg, layout, 0.5F);
+    if (warm)
+        device.execute(preceding, kChans, kBlock, kBlock, dmt::Stream(queue));
+    const auto actual = device_normalized(device, input, kChans, kChans, valid,
+                                          kBlock, flip, queue);
+    double removed    = 0.0;
     for (SizeType i = 0; i < actual.size(); ++i) {
-        worst = std::max(worst, std::abs(actual[i] - expected[i]));
         removed += std::abs(off_view[i] - expected[i]);
     }
-    CHECK(worst <= kFloatFillAbsTol);
+    CHECK(max_abs_diff(actual, expected) <= kFloatFillAbsTol);
     // The fit changed the output well beyond the tolerance.
     CHECK(removed / static_cast<double>(kChans * valid) > 0.1);
 }
@@ -587,13 +536,6 @@ TEST_CASE("device RFI matches RFICleaner for every strategy", "[gpu][parity]") {
         {"subtract", [](RfiConfig& c) { c.zero_dm = ZM::kSubtract; },
          DataType::kUInt8},
         {"zdot", [](RfiConfig& c) { c.zero_dm = ZM::kZdot; }, DataType::kUInt8},
-        {"equalize", [](RfiConfig& c) { c.equalize = true; }, DataType::kUInt8},
-        {"zdot+equalize",
-         [](RfiConfig& c) {
-             c.zero_dm  = ZM::kZdot;
-             c.equalize = true;
-         },
-         DataType::kUInt8},
         {"fill noise", [](RfiConfig& c) { c.fill = FillMode::kNoise; },
          DataType::kUInt8},
         {"fill mean", [](RfiConfig& c) { c.fill = FillMode::kMean; },
@@ -653,15 +595,12 @@ TEST_CASE("device RFI matches RFICleaner for every strategy", "[gpu][parity]") {
         frost::pipeline::device::RfiDeviceOutput out;
         std::vector<float> got, got_tail;
         {
-            cudaStream_t queue = nullptr;
-            FROST_CUDA_CHECK(
-                cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+            const Queue queue;
             DeviceRfi device(kBackend, 0, cfg, layout, kBaseline);
             got = device_normalized(device, full, kChans, row, kBlock, kBlock,
                                     flip, queue, &out);
             got_tail = device_normalized(device, tail, kChans, row, kTail,
                                          kBlock, flip, queue);
-            FROST_CUDA_CHECK(cudaStreamDestroy(queue));
         }
 
         // The fixture exercises the strategy under test.
@@ -774,9 +713,7 @@ TEST_CASE("chunked device codes equal the quantised float waterfall",
             frost::prepare::rfi::RfiReport creport;
             SizeType float_bytes = 0, codes_bytes = 0;
             {
-                cudaStream_t queue = nullptr;
-                FROST_CUDA_CHECK(
-                    cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+                const Queue queue;
                 DeviceRfi fdev(kBackend, 0, cfg, layout, kBaseline);
                 floats      = device_normalized(fdev, full, kChans, row, kBlock,
                                                 kBlock, flip, queue, &fout);
@@ -808,7 +745,6 @@ TEST_CASE("chunked device codes equal the quantised float waterfall",
                 run(part, kPartial, codes_part, nullptr);
                 run(tail, kTail, codes_tail, nullptr);
                 codes_bytes = cdev.memory_usage();
-                FROST_CUDA_CHECK(cudaStreamDestroy(queue));
             }
             CHECK(fout.report.samps_flagged > 0);
             CHECK(creport.samps_flagged == fout.report.samps_flagged);
@@ -854,8 +790,7 @@ TEST_CASE("device RFI rejects non-finite float32 input", "[gpu][parity]") {
     samples[(70 * kChans) + 3] = std::numeric_limits<float>::infinity();
     std::vector<uint8_t> bytes(samples.size() * sizeof(float));
     std::memcpy(bytes.data(), samples.data(), bytes.size());
-    cudaStream_t queue = nullptr;
-    FROST_CUDA_CHECK(cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking));
+    const Queue queue;
     {
         DeviceRfi device(kBackend, 0, RfiConfig{}, layout, 0.05F);
         CHECK_THROWS_WITH(device.execute(bytes, kChans * 4, kBlock, kBlock,
@@ -864,5 +799,175 @@ TEST_CASE("device RFI rejects non-finite float32 input", "[gpu][parity]") {
                               "non-finite float32 input at sample 70, "
                               "channel 3"));
     }
-    FROST_CUDA_CHECK(cudaStreamDestroy(queue));
+}
+
+TEST_CASE("a scale with no normal inverse is never used on the device",
+          "[gpu][parity][robust]") {
+    if (!have_device())
+        SKIP("no CUDA or HIP device is visible");
+    constexpr SizeType kChans = 4, kBlock = 3125; // every row is sampled
+    const auto layout = layout_for(kChans, kBlock, DataType::kFloat32);
+    RfiConfig cfg;
+    cfg.narrow.enabled = cfg.broad.enabled = false;
+    std::vector<float> samples(kChans * kBlock);
+    for (SizeType t = 0; t < kBlock; ++t) {
+        samples[(t * kChans) + 0] = noise_byte(t, 0);
+        samples[(t * kChans) + 1] = t == 1000 ? 2.0e-38F : 0.0F;
+        samples[(t * kChans) + 2] = noise_byte(t, 2);
+        samples[(t * kChans) + 3] = (t % 2 == 0 ? 1.0F : -1.0F) * 2.0e38F;
+    }
+    std::vector<uint8_t> bytes(samples.size() * sizeof(float));
+    std::memcpy(bytes.data(), samples.data(), bytes.size());
+    RFICleaner host(cfg, layout, 10.0F);
+    const auto want = host.execute_normalized(bytes);
+    const Queue queue;
+    std::vector<float> got;
+    {
+        DeviceRfi device(kBackend, 0, cfg, layout, 10.0F);
+        got = device_normalized(device, bytes, kChans, kChans * 4, kBlock,
+                                kBlock, true, queue);
+    }
+    CHECK(max_abs_diff(got, want) <= kFloatFillAbsTol);
+    // Channel 3's noise is beyond float32: masked, so zero (the output runs
+    // from the lowest frequency, the last channel).
+    CHECK(host.channel_mask()[3] == 0);
+    CHECK(host.report().chans_dead == 1);
+    CHECK(std::ranges::all_of(got.begin(), got.begin() + kBlock,
+                              [](float x) { return x == 0.0F; }));
+}
+
+TEST_CASE("device RFI takes a baseline longer than any int of samples",
+          "[gpu][parity][robust]") {
+    if (!have_device())
+        SKIP("no CUDA or HIP device is visible");
+    constexpr SizeType kChans = 64, kBlock = 4096;
+    constexpr float kBaseline = 1.0e8F; // 1e11 samples
+    const auto layout         = layout_for(kChans, kBlock, DataType::kUInt8);
+    const auto rows = strategy_fixture(kChans, kBlock, DataType::kUInt8, 5);
+    const RfiConfig cfg;
+    RFICleaner host(cfg, layout, kBaseline);
+    auto host_rows  = rows;
+    const auto want = host.execute_normalized(host_rows);
+    CHECK(host.report().samps_flagged > 0);
+    const Queue queue;
+    {
+        DeviceRfi device(kBackend, 0, cfg, layout, kBaseline);
+        const auto got = device_normalized(device, rows, kChans, kChans, kBlock,
+                                           kBlock, true, queue);
+        CHECK(max_abs_diff(got, want) <= kFloatFillAbsTol);
+
+        DeviceRfi coded(kBackend, 0, cfg, layout, kBaseline, true);
+        auto r =
+            coded.execute(rows, kChans, kBlock, kBlock, dmt::Stream(queue));
+        const auto view = coded.codes_to_fdmt(kChans, kBlock, kBlock, true,
+                                              dmt::Stream(queue), r.report);
+        std::vector<uint8_t> codes(view.size());
+        FROST_CUDA_CHECK(cudaMemcpyAsync(codes.data(), view.data(),
+                                         view.size_bytes(),
+                                         cudaMemcpyDeviceToHost, queue));
+        FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
+        REQUIRE(codes.size() == got.size());
+        SizeType bad = 0;
+        for (SizeType i = 0; i < codes.size(); ++i) {
+            bad += frost::prepare::codes::quantise(got[i]) != codes[i] ? 1 : 0;
+        }
+        CHECK(bad == 0);
+    }
+}
+
+TEST_CASE("a short block after an unread transformed one is calibrated",
+          "[gpu][parity][robust]") {
+    if (!have_device())
+        SKIP("no CUDA or HIP device is visible");
+    constexpr SizeType kChans = 64, kBlock = 4096;
+    const SizeType valid = GENERATE(SizeType{40}, SizeType{0});
+    const auto layout    = layout_for(kChans, kBlock, DataType::kUInt8);
+    const auto full = strategy_fixture(kChans, kBlock, DataType::kUInt8, 5);
+    const auto tail = strategy_fixture(kChans, kBlock, DataType::kUInt8, 9);
+    RfiConfig cfg;
+    cfg.zero_dm = ZeroDMMode::kSubtract;
+    RFICleaner host(cfg, layout, 0.5F);
+    auto host_full = full;
+    auto host_tail = tail;
+    host.execute_normalized(host_full);
+    // No samples: a waterfall of padding (to the host, 0 is a whole block).
+    std::vector<float> want(kChans * kBlock, 0.0F);
+    if (valid > 0) {
+        const auto view = host.execute_normalized(host_tail, valid);
+        want.assign(view.begin(), view.end());
+    }
+    const Queue queue;
+    {
+        DeviceRfi device(kBackend, 0, cfg, layout, 0.5F);
+        // The first block's waterfall is never asked for.
+        device.execute(full, kChans, kBlock, kBlock, dmt::Stream(queue));
+        const auto got = device_normalized(device, tail, kChans, kChans, valid,
+                                           kBlock, true, queue);
+        CHECK(max_abs_diff(got, want) <= kFloatFillAbsTol);
+    }
+}
+
+TEST_CASE("device RFI matches RFICleaner at every integer depth",
+          "[gpu][parity]") {
+    if (!have_device()) {
+        SKIP("no CUDA or HIP device is visible");
+    }
+    struct Case {
+        DataType dtype;
+        float level;
+        float rms;
+        float burst;
+    };
+    const auto k = GENERATE(Case{DataType::kUInt1, 0.5F, 0.5F, 1.0F},
+                            Case{DataType::kUInt2, 1.5F, 0.8F, 3.0F},
+                            Case{DataType::kUInt4, 7.5F, 2.0F, 15.0F},
+                            Case{DataType::kUInt16, 30000.0F, 500.0F, 60000.0F},
+                            Case{DataType::kUInt32, 1.0e8F, 1.0e5F, 2.0e8F});
+    constexpr SizeType kNchans = 64;
+    constexpr SizeType kNsamps = 4096;
+    constexpr float kBaseline  = 1.0F;
+    const auto bits            = static_cast<SizeType>(frost::bits_of(k.dtype));
+    INFO("bits " << bits);
+    const SizeType row_bytes = kNchans * bits / 8;
+    const float top =
+        bits == 32 ? 4.0e9F : static_cast<float>((uint64_t{1} << bits) - 1);
+    std::mt19937 rng(27);
+    std::normal_distribution<float> noise(k.level, k.rms);
+    std::vector<uint8_t> gulp(kNsamps * row_bytes, 0);
+    for (SizeType t = 0; t < kNsamps; ++t) {
+        for (SizeType c = 0; c < kNchans; ++c) {
+            float v = noise(rng);
+            if (t >= 1000 && t < 1004) {
+                v = k.burst;
+            }
+            const auto raw =
+                static_cast<uint32_t>(std::clamp(std::nearbyint(v), 0.0F, top));
+            auto* cell = gulp.data() + (t * row_bytes) + (c * bits / 8);
+            if (bits < 8) {
+                *cell |= static_cast<uint8_t>(raw << (c * bits % 8));
+            } else {
+                std::memcpy(cell, &raw, bits / 8);
+            }
+        }
+    }
+    const auto layout = layout_for(kNchans, kNsamps, k.dtype);
+    const RfiConfig cfg;
+    frost::pipeline::device::RfiDeviceOutput out;
+    std::vector<float> got;
+    {
+        const Queue queue;
+        DeviceRfi device(kBackend, 0, cfg, layout, kBaseline);
+        got = device_normalized(device, gulp, kNchans, row_bytes, kNsamps,
+                                kNsamps, layout.df < 0.0, queue, &out);
+    }
+    RFICleaner host(cfg, layout, kBaseline);
+    const auto view = host.execute_normalized(gulp);
+    const auto mask = host.channel_mask();
+    CHECK(host.report().samps_broad >= 4);
+    REQUIRE(std::equal(out.channel_mask.begin(), out.channel_mask.end(),
+                       mask.begin(), mask.end()));
+    CHECK(out.report.chans_masked == host.report().chans_masked);
+    CHECK(out.report.samps_flagged == host.report().samps_flagged);
+    CHECK(out.report.cells_narrow == host.report().cells_narrow);
+    CHECK(max_abs_diff(got, view) <= kFloatFillAbsTol);
 }

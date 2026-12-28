@@ -7,17 +7,6 @@
 
 namespace frost::pipeline {
 
-/** Candidates at least this wide (samples) are counted in the profile.
- * The benchmark uses the count as the wide-boxcar false-positive check. */
-inline constexpr SizeType kWideBoxcarSamples = 1024;
-
-/** One FDMT step, accumulated across gulps. `execute` is a full-band
- * run; `until-N` is a sub-band stop N levels before the root. */
-struct DedispStepTiming {
-    std::string name;
-    double seconds = 0.0;
-};
-
 /** One searched FDMTBoxcar plane (full band or a sub-band) and its
  * candidate counters summed over the run. A plane that drops many of its
  * detections while others drop none was starved by the capacity. */
@@ -31,6 +20,16 @@ struct PlaneProfile {
     SizeType emitted        = 0;
     SizeType dropped_global = 0;
     SizeType dropped_per_dm = 0;
+};
+
+/** The strongest candidate written so far, in the band it was strongest in. */
+struct BestCandidate {
+    float snr         = 0.0F;
+    double dm         = 0.0;
+    double time_s     = 0.0;
+    SizeType width    = 0; // samples
+    double f_low_mhz  = 0.0;
+    double f_high_mhz = 0.0;
 };
 
 /**
@@ -48,11 +47,10 @@ struct RunProfile {
     double rfi_flags_s    = 0.0;
     double rfi_apply_s    = 0.0;
     double dedisp_s       = 0.0;
-    std::vector<DedispStepTiming> dedisp_steps;
-    double cluster_s = 0.0;
-    double dedup_s   = 0.0;
-    double write_s   = 0.0;
-    double wall_s    = 0.0;
+    double cluster_s      = 0.0;
+    double dedup_s        = 0.0;
+    double write_s        = 0.0;
+    double wall_s         = 0.0;
 
     // Resident capacities sampled at stage boundaries, plus planning bounds.
     SizeType input_reserved_bytes         = 0;
@@ -70,7 +68,7 @@ struct RunProfile {
     SizeType samples_searched           = 0;
     SizeType dm_trials                  = 0; // full-band trial count
     SizeType candidates                 = 0;
-    SizeType wide_boxcars = 0; // written rows with width >= kWideBoxcarSamples
+    BestCandidate best;
     // FDMTBoxcar's searched planes, in its search order (one when the
     // search has no sub-bands).
     std::vector<PlaneProfile> planes;
@@ -78,8 +76,8 @@ struct RunProfile {
     float tsamp = 0.0F;
 };
 
-/** Fixed-column table: seconds, percent of wall, and
- * `(samples read * tsamp) / stage time`. */
+/** Tables of the stage times (percent of their sum, since reading overlaps
+ * the search) and, for a sub-band search, of the planes. */
 std::string format_run_profile(const RunProfile& profile);
 
 } // namespace frost::pipeline

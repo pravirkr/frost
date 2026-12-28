@@ -7,16 +7,114 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <vector>
 
-#include <frost/prepare/spectra.hpp>
-
-#include "lib/cpu/bandpass_kernels.hpp"
-#include "lib/cpu/rfi_cpu_detail.hpp"
-#include "lib/prepare/bandpass_sampling.hpp"
+#include "lib/internal/rfi_cpu_detail.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 namespace frost::prepare::rfi {
 
-template <typename C> void RFICleaner::Impl::measure_bandpass() {
+namespace {
+
+// Recursively median-of-5-scrunches `in` (`count` x `nchans`, time-major)
+// down to a single `nchans`-wide row. One output row at a time, so the
+// inner loop over channels is contiguous and vectorizes; the scratch levels
+// are left uninitialised because every element is written.
+std::vector<float>
+remedian_over_time(std::span<const float> in, SizeType count, SizeType nchans) {
+    std::unique_ptr<float[]> level;
+    const float* src = in.data();
+    while (count > 1) {
+        const SizeType next_count = count / 5;
+        auto next =
+            std::make_unique_for_overwrite<float[]>(next_count * nchans);
+#pragma omp parallel for schedule(static)
+        for (SizeType o = 0; o < next_count; ++o) {
+            const float* r0 = src + (5 * o * nchans);
+            const float* r1 = r0 + nchans;
+            const float* r2 = r1 + nchans;
+            const float* r3 = r2 + nchans;
+            const float* r4 = r3 + nchans;
+            float* out      = next.get() + (o * nchans);
+            for (SizeType c = 0; c < nchans; ++c) {
+                out[c] = kernels::median5(r0[c], r1[c], r2[c], r3[c], r4[c]);
+            }
+        }
+        level = std::move(next);
+        src   = level.get();
+        count = next_count;
+    }
+    return {src, src + nchans};
+}
+
+} // namespace
+
+void detail::measure_bandpass(std::span<const float> h_in,
+                              std::span<float> h_bandpass,
+                              std::span<float> rms,
+                              SizeType nsamps,
+                              SizeType nchans) {
+    if (nchans == 0 || nsamps < 5 ||
+        nsamps > std::numeric_limits<SizeType>::max() / nchans) {
+        throw std::invalid_argument("Bandpass requires nsamps >= 5 and "
+                                    "representable nonzero channel geometry");
+    }
+    if (h_in.size() != nsamps * nchans || h_bandpass.size() != nchans ||
+        rms.size() != nchans) {
+        throw std::invalid_argument(
+            "Bandpass spans must hold nsamps * nchans samples and nchans "
+            "statistics");
+    }
+
+    // Sample spectra are taken evenly across the gulp rather than at random
+    // offsets: equally representative, and the estimator is deterministic.
+    // No channel-domain smoothing is applied to the remedian estimate.
+    const SizeType spectrum_count = prepare::detail::largest_power_of_five_leq(
+        std::min(detail::kMaxBandpassRows, nsamps));
+
+    // Evenly spaced spectra; when every spectrum is used (the usual case:
+    // `nsamps` is a power of 5) the input is read in place.
+    std::unique_ptr<float[]> gathered;
+    const float* spectra_ptr = h_in.data();
+    if (spectrum_count != nsamps) {
+        gathered =
+            std::make_unique_for_overwrite<float[]>(spectrum_count * nchans);
+#pragma omp parallel for schedule(static)
+        for (SizeType i = 0; i < spectrum_count; ++i) {
+            const SizeType t = (i * nsamps) / spectrum_count;
+            std::copy_n(h_in.data() + (t * nchans), nchans,
+                        gathered.get() + (i * nchans));
+        }
+        spectra_ptr = gathered.get();
+    }
+    const std::span<const float> sample_spectra(spectra_ptr,
+                                                spectrum_count * nchans);
+
+    const auto bandpass =
+        remedian_over_time(sample_spectra, spectrum_count, nchans);
+    std::ranges::copy(bandpass, h_bandpass.begin());
+
+    auto const abs_diff =
+        std::make_unique_for_overwrite<float[]>(spectrum_count * nchans);
+#pragma omp parallel for schedule(static)
+    for (SizeType i = 0; i < spectrum_count; ++i) {
+        for (SizeType c = 0; c < nchans; ++c) {
+            abs_diff[(i * nchans) + c] =
+                std::abs(sample_spectra[(i * nchans) + c] - h_bandpass[c]);
+        }
+    }
+    const auto mad = remedian_over_time(
+        std::span<const float>(abs_diff.get(), spectrum_count * nchans),
+        spectrum_count, nchans);
+    for (SizeType c = 0; c < nchans; ++c) {
+        rms[c] = mad[c] * detail::kMadToStd;
+    }
+}
+
+void RFICleaner::Impl::measure_bandpass() {
     const SizeType n = m_nchans;
     m_loc.assign(m_nwin * n, 0.0F);
     m_scale.assign(m_nwin * n, 0.0F);
@@ -31,258 +129,39 @@ template <typename C> void RFICleaner::Impl::measure_bandpass() {
         float* rows = m_bandpass_rows.data();
 #pragma omp parallel for schedule(static)
         for (SizeType i = 0; i < m; ++i) {
-            C::unpack(row(b + ((i * len) / m)), 0, n, rows + (i * n));
+            std::copy_n(row(b + ((i * len) / m)), n, rows + (i * n));
         }
-        std::span<float> loc(m_loc.data() + (w * n), n);
-        std::span<float> scale(m_scale.data() + (w * n), n);
-        spectra::measure_bandpass(
+        std::span<float> const loc(m_loc.data() + (w * n), n);
+        std::span<float> const scale(m_scale.data() + (w * n), n);
+        detail::measure_bandpass(
             std::span<const float>(m_bandpass_rows.data(), m * n), loc, scale,
             m, n);
 #pragma omp parallel for schedule(static)
         for (SizeType c = 0; c < n; ++c) {
-            if (detail::refine_bandpass(rows + c, m, n, loc[c], scale[c])) {
-                m_inv_scale[(w * n) + c] = 1.0F / scale[c];
-            } else {
-                ++m_unmeasured[c];
+            const float inv =
+                detail::refine_bandpass(rows + c, m, n, loc[c], scale[c])
+                    ? detail::inverse_scale(scale[c])
+                    : 0.0F;
+            m_inv_scale[(w * n) + c] = inv;
+            if (inv == 0.0F) {
+                m_unmeasured[c] =
+                    detail::count_unmeasured(m_unmeasured[c], scale[c]);
+                scale[c] = 0.0F;
             }
         }
     }
 }
-
-namespace {
-
-// Flags channels whose statistic lies more than `k` IQRs outside
-// [Q1, Q3] across the `good` channels. Does nothing when the IQR is 0.
-void flag_iqr_outliers(std::span<const double> stat,
-                       std::span<const uint8_t> good,
-                       double k,
-                       std::span<uint8_t> flags) {
-    std::vector<double> vals;
-    vals.reserve(stat.size());
-    for (SizeType c = 0; c < stat.size(); ++c) {
-        if (good[c] != 0) {
-            vals.push_back(stat[c]);
-        }
-    }
-    if (vals.size() < 4) {
-        return;
-    }
-    std::sort(vals.begin(), vals.end());
-    const double q1  = kernels::quantile_sorted(vals, 0.25);
-    const double q3  = kernels::quantile_sorted(vals, 0.75);
-    const double iqr = q3 - q1;
-    if (!(iqr > 0.0)) {
-        return;
-    }
-    const double lo = q1 - (k * iqr);
-    const double hi = q3 + (k * iqr);
-    for (SizeType c = 0; c < stat.size(); ++c) {
-        if (good[c] != 0 && (stat[c] < lo || stat[c] > hi)) {
-            flags[c] = 1;
-        }
-    }
-}
-
-// Flags channels whose combined-window moments are IQR outliers.
-void flag_moment_outliers(const RfiConfig& cfg,
-                          SizeType n,
-                          SizeType nwin,
-                          std::span<const detail::MomentSums> moments,
-                          std::span<const uint8_t> mask,
-                          std::span<uint8_t> flags) {
-    const auto& mc = cfg.moments;
-    std::vector<double> mean(n, 0.0);
-    std::vector<double> stdev(n, 0.0);
-    std::vector<double> skew(n, 0.0);
-    std::vector<double> kurt(n, 0.0);
-    std::vector<double> acf(n, 0.0);
-    std::vector<uint8_t> good(n, 0U);
-    for (SizeType c = 0; c < n; ++c) {
-        if (mask[c] == 0) {
-            continue;
-        }
-        detail::MomentSums s;
-        double lag_pairs = 0.0;
-        for (SizeType w = 0; w < nwin; ++w) {
-            const auto& sw = moments[(w * n) + c];
-            s.n += sw.n;
-            s.s1 += sw.s1;
-            s.s2 += sw.s2;
-            s.s3 += sw.s3;
-            s.s4 += sw.s4;
-            s.lag += sw.lag;
-            lag_pairs += std::max(sw.n - 1.0, 0.0);
-        }
-        if (s.n < 2.0) {
-            continue;
-        }
-        const double m1  = s.s1 / s.n;
-        const double m2  = s.s2 / s.n;
-        const double m3  = s.s3 / s.n;
-        const double m4  = s.s4 / s.n;
-        const double var = m2 - (m1 * m1);
-        if (!(var > 0.0)) {
-            continue;
-        }
-        good[c]  = 1;
-        mean[c]  = m1;
-        stdev[c] = std::sqrt(var);
-        skew[c] =
-            (m3 - (3.0 * m1 * m2) + (2.0 * m1 * m1 * m1)) / (var * stdev[c]);
-        kurt[c] = ((m4 - (4.0 * m1 * m3) + (6.0 * m1 * m1 * m2) -
-                    (3.0 * m1 * m1 * m1 * m1)) /
-                   (var * var)) -
-                  3.0;
-        acf[c] =
-            lag_pairs > 0.0 ? ((s.lag / lag_pairs) - (m1 * m1)) / var : 0.0;
-    }
-    const double k = mc.threshold;
-    if (mc.mean) {
-        flag_iqr_outliers(mean, good, k, flags);
-    }
-    if (mc.std) {
-        flag_iqr_outliers(stdev, good, k, flags);
-    }
-    if (mc.skewness) {
-        flag_iqr_outliers(skew, good, k, flags);
-    }
-    if (mc.kurtosis) {
-        flag_iqr_outliers(kurt, good, k, flags);
-    }
-    if (mc.autocorr) {
-        flag_iqr_outliers(acf, good, k, flags);
-    }
-    if (mc.kurtosis_max > 0.0F) {
-        for (SizeType c = 0; c < n; ++c) {
-            if (good[c] != 0 && std::abs(kurt[c]) > mc.kurtosis_max) {
-                flags[c] = 1;
-            }
-        }
-    }
-}
-
-} // namespace
-
-namespace detail {
-
-void flag_channels_from_moments(const RfiConfig& cfg,
-                                SizeType n,
-                                SizeType nwin,
-                                std::span<const MomentSums> moments,
-                                std::span<const float> scale,
-                                std::span<const uint8_t> partly_unmeasured,
-                                std::span<uint8_t> mask,
-                                RfiReport& report) {
-    std::vector<uint8_t> dynamic(n, 0U);
-    if (cfg.moments.enabled) {
-        flag_moment_outliers(cfg, n, nwin, moments, mask, dynamic);
-        report.chans_moments = static_cast<SizeType>(
-            std::count(dynamic.begin(), dynamic.end(), 1U));
-    }
-    if (cfg.iqrm.enabled) {
-        std::vector<float> std_data(n, 0.0F);
-        std::vector<uint8_t> ignore(n, 0U);
-        for (SizeType c = 0; c < n; ++c) {
-            ignore[c] =
-                static_cast<uint8_t>(mask[c] == 0 || partly_unmeasured[c] != 0);
-            double weight = 0.0;
-            double acc    = 0.0;
-            for (SizeType w = 0; w < nwin; ++w) {
-                const auto& s = moments[(w * n) + c];
-                if (s.n > 1.0) {
-                    const double mean = s.s1 / s.n;
-                    const double var  = (s.s2 / s.n) - (mean * mean);
-                    const double sc   = scale[(w * n) + c];
-                    acc += s.n * std::max(var, 0.0) * sc * sc;
-                    weight += s.n;
-                }
-            }
-            std_data[c] = weight > 0.0
-                              ? static_cast<float>(std::sqrt(acc / weight))
-                              : 0.0F;
-        }
-        // Mask out-of-band receiver rolloff / near-dead channels before IQRM
-        // so a wide stopband (>50% of the band, e.g. UBB search1) cannot
-        // collapse IQRM's lagged-difference IQR and falsely flag the passband
-        // edge. Comparing against the 90th percentile of unmasked channels
-        // ignores the top 10% (high-RMS RFI); it lands inside the passband
-        // while at least ~10% of those channels are passband (below that the
-        // cut only loosens). Channels with zero RMS are masked here too.
-        constexpr double kStopbandRmsFraction = 0.05;
-        std::vector<double> clean_std;
-        clean_std.reserve(n);
-        for (SizeType c = 0; c < n; ++c) {
-            if (ignore[c] == 0 && dynamic[c] == 0 && std_data[c] > 0.0F) {
-                clean_std.push_back(static_cast<double>(std_data[c]));
-            }
-        }
-        if (clean_std.size() >= 8) {
-            std::sort(clean_std.begin(), clean_std.end());
-            const double ref = kernels::quantile_sorted(clean_std, 0.90);
-            const double cut = kStopbandRmsFraction * ref;
-            if (cut > 0.0) {
-                for (SizeType c = 0; c < n; ++c) {
-                    if (ignore[c] == 0 && dynamic[c] == 0 &&
-                        static_cast<double>(std_data[c]) < cut) {
-                        dynamic[c] = 1;
-                        ignore[c]  = 1;
-                        ++report.chans_iqrm;
-                    }
-                }
-            }
-        }
-        const SizeType radius = cfg.iqrm.radius > 0
-                                    ? cfg.iqrm.radius
-                                    : std::max<SizeType>(n / 10, 1);
-        const auto flags =
-            iqrm_mask(std_data, radius, cfg.iqrm.threshold, ignore);
-        for (SizeType c = 0; c < n; ++c) {
-            if (flags[c] != 0 && ignore[c] == 0 && dynamic[c] == 0) {
-                dynamic[c] = 1;
-                ++report.chans_iqrm;
-            }
-        }
-    }
-    if (cfg.mask_grow > 0) {
-        std::vector<uint8_t> grown = dynamic;
-        const auto g               = cfg.mask_grow;
-        for (SizeType c = 0; c < n; ++c) {
-            if (dynamic[c] == 0) {
-                continue;
-            }
-            const SizeType first = c > g ? c - g : 0;
-            const SizeType last  = c + std::min(g, n - 1 - c);
-            for (SizeType d = first; d <= last; ++d) {
-                grown[d] = 1;
-            }
-        }
-        for (SizeType c = 0; c < n; ++c) {
-            if (grown[c] != 0 && dynamic[c] == 0 && mask[c] != 0) {
-                ++report.chans_grown;
-            }
-        }
-        dynamic = std::move(grown);
-    }
-    for (SizeType c = 0; c < n; ++c) {
-        if (dynamic[c] != 0) {
-            mask[c] = 0;
-        }
-    }
-}
-
-} // namespace detail
 
 // Per window and channel, raw and clipped moments of the robustly
 // normalised samples z = (x - loc) / scale, in one pass parallel over
 // (window, channel block).
-template <typename C> void RFICleaner::Impl::measure_moments() {
+void RFICleaner::Impl::measure_moments() {
     const SizeType n       = m_nchans;
     const SizeType nblocks = (n + detail::kChanBlock - 1) / detail::kChanBlock;
     m_moments.assign(m_nwin * n, detail::MomentSums{});
     const auto total = static_cast<IndexType>(m_nwin * nblocks);
 #pragma omp parallel
     {
-        std::vector<float> x(detail::kChanBlock);
         std::vector<double> prev(detail::kChanBlock);
 #pragma omp for schedule(dynamic)
         for (IndexType task = 0; task < total; ++task) {
@@ -296,7 +175,7 @@ template <typename C> void RFICleaner::Impl::measure_moments() {
             const SizeType b         = window_begin(w);
             const SizeType e         = window_end(w);
             for (SizeType t = b; t < e; ++t) {
-                C::unpack(row(t), c0, nc, x.data());
+                const float* x = row(t) + c0;
                 for (SizeType j = 0; j < nc; ++j) {
                     if (m_static_mask[c0 + j] == 0 || inv[j] == 0.0F) {
                         continue;
@@ -326,27 +205,11 @@ template <typename C> void RFICleaner::Impl::measure_moments() {
 
 void RFICleaner::Impl::build_channel_mask() {
     const SizeType n = m_nchans;
-    if (m_need_moments) {
-        m_clip_mean.assign(m_nwin * n, 0.0F);
-        m_clip_inv_std.assign(m_nwin * n, 0.0F);
-        for (SizeType i = 0; i < m_nwin * n; ++i) {
-            const auto& s = m_moments[i];
-            if (s.nc > 1.0) {
-                const double mean = s.c1 / s.nc;
-                const double var  = (s.c2 / s.nc) - (mean * mean);
-                m_clip_mean[i]    = static_cast<float>(mean);
-                m_clip_inv_std[i] =
-                    var > 0.0 ? static_cast<float>(1.0 / std::sqrt(var)) : 0.0F;
-            }
-        }
-    }
-
-    std::vector<uint8_t> partly_unmeasured(n, 0U);
-    for (SizeType c = 0; c < n; ++c) {
-        partly_unmeasured[c] = static_cast<uint8_t>(m_unmeasured[c] > 0);
+    if (m_cfg.kadane_channel.enabled) {
+        detail::clipped_moments(m_moments, m_clip_mean, m_clip_inv_std);
     }
     detail::flag_channels_from_moments(m_cfg, n, m_nwin, m_moments, m_scale,
-                                       partly_unmeasured, m_mask, m_report);
+                                       m_unmeasured, m_mask, m_report);
     m_report.chans_masked = detail::count_zeros(m_mask);
     m_good_prefix.assign(n + 1, 0);
     for (SizeType c = 0; c < n; ++c) {
@@ -357,27 +220,22 @@ void RFICleaner::Impl::build_channel_mask() {
 // One pass over every row, feeding all time- and cell-level detectors:
 // the zero-DM series, spectral spread (dropouts), Kadane along
 // frequency, and per-chunk zdot and Kadane-along-time accumulators.
-template <typename C> void RFICleaner::Impl::scan_rows() {
+void RFICleaner::Impl::scan_rows() {
     const SizeType n       = m_nchans;
     const SizeType nchunks = chunk_count();
-    const SizeType chunk   = (m_nsamps + nchunks - 1) / nchunks;
+    const SizeType chunk   = detail::chunk_rows(m_nsamps);
     const bool zdot        = m_cfg.zero_dm == ZeroDMMode::kZdot;
     const bool kchan       = m_cfg.kadane_channel.enabled;
     const bool kspec       = m_cfg.kadane_spectrum.enabled;
-    const auto& ks         = m_cfg.kadane_spectrum;
-    const double min_bw_chans =
-        kspec ? static_cast<double>(ks.min_bandwidth) / std::abs(m_layout.df)
-              : 0.0;
-    const double whole_chans =
-        static_cast<double>(ks.whole_band_fraction) * static_cast<double>(n);
-    const double kspec_thr = ks.threshold;
+    const auto limits =
+        detail::span_limits(m_cfg.kadane_spectrum, m_layout.df, n);
 
     m_s_det.assign(m_nsamps, 0.0F);
     m_s_keep.assign(m_nsamps, 0.0F);
     m_row_std.assign(m_nsamps, 0.0F);
     m_kspec_pos.assign(kspec ? m_nsamps : 0, detail::Span{});
     m_kspec_neg.assign(kspec ? m_nsamps : 0, detail::Span{});
-    m_kspec_whole.assign(m_nsamps, 0U);
+    m_kspec_whole.assign(kspec ? m_nsamps : 0, 0U);
     m_zdot_sums.assign(zdot ? nchunks * n : 0, detail::ZdotSums{});
     m_kchan_state_pos.assign(kchan ? nchunks * n : 0, kernels::KadaneState{});
     m_kchan_state_neg.assign(kchan ? nchunks * n : 0, kernels::KadaneState{});
@@ -387,25 +245,8 @@ template <typename C> void RFICleaner::Impl::scan_rows() {
         return;
     }
 
-    const auto accept_span = [&](const kernels::Run& r, detail::Span& out) {
-        if (r.length() <= 0) {
-            return false;
-        }
-        const auto lo    = static_cast<SizeType>(r.start);
-        const auto hi    = static_cast<SizeType>(r.end);
-        const auto count = m_good_prefix[hi + 1] - m_good_prefix[lo];
-        const auto nspan = static_cast<double>(hi - lo + 1);
-        const double snr = r.sum / std::sqrt(static_cast<double>(count));
-        if (snr > kspec_thr && nspan >= min_bw_chans) {
-            out = {static_cast<int32_t>(lo), static_cast<int32_t>(hi)};
-            return nspan > whole_chans;
-        }
-        return false;
-    };
-
 #pragma omp parallel
     {
-        std::vector<float> x(n);
         std::vector<float> z(n);
 #pragma omp for schedule(dynamic)
         for (SizeType k = 0; k < nchunks; ++k) {
@@ -421,13 +262,13 @@ template <typename C> void RFICleaner::Impl::scan_rows() {
                 const SizeType w = window_of(t);
                 const float* loc = m_loc.data() + (w * n);
                 const float* inv = m_inv_scale.data() + (w * n);
-                C::unpack(row(t), 0, n, x.data());
-                double sum_det  = 0.0;
-                double sum_keep = 0.0;
-                double n_keep   = 0.0;
-                double sx       = 0.0;
-                double sxx      = 0.0;
-                double n_meas   = 0.0;
+                const float* x   = row(t);
+                double sum_det   = 0.0;
+                double sum_keep  = 0.0;
+                double n_keep    = 0.0;
+                double sx        = 0.0;
+                double sxx       = 0.0;
+                double n_meas    = 0.0;
                 kernels::KadaneState spec_pos;
                 kernels::KadaneState spec_neg;
                 for (SizeType c = 0; c < n; ++c) {
@@ -464,8 +305,13 @@ template <typename C> void RFICleaner::Impl::scan_rows() {
                 m_row_std[t]        = static_cast<float>(
                     std::sqrt(std::max((sxx / dn) - (mx * mx), 0.0)));
                 if (kspec) {
-                    bool whole = accept_span(spec_pos.best, m_kspec_pos[t]);
-                    whole = accept_span(spec_neg.best, m_kspec_neg[t]) || whole;
+                    const auto accept = [&](const kernels::Run& run,
+                                            detail::Span& out) {
+                        return detail::accept_span(run, m_good_prefix.data(),
+                                                   limits, out);
+                    };
+                    bool whole = accept(spec_pos.best, m_kspec_pos[t]);
+                    whole      = accept(spec_neg.best, m_kspec_neg[t]) || whole;
                     m_kspec_whole[t] = static_cast<uint8_t>(whole);
                 }
                 if (!zdot && !kchan) {
@@ -499,12 +345,5 @@ template <typename C> void RFICleaner::Impl::scan_rows() {
         }
     }
 }
-
-#define FROST_RFI_INSTANTIATE(C)                                               \
-    template void RFICleaner::Impl::measure_bandpass<C>();                     \
-    template void RFICleaner::Impl::measure_moments<C>();                      \
-    template void RFICleaner::Impl::scan_rows<C>();
-FROST_RFI_FOR_EACH_CODEC(FROST_RFI_INSTANTIATE)
-#undef FROST_RFI_INSTANTIATE
 
 } // namespace frost::prepare::rfi

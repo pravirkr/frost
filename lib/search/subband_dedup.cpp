@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -47,8 +48,6 @@ SizeType channel_span(const Giant& g) noexcept {
     return (g.chan_end - g.chan_begin) + 1;
 }
 
-SizeType boxcar_width(const Giant& g) noexcept { return giant_boxcar_width(g); }
-
 bool contains_channels(const Giant& outer, const Giant& inner) noexcept {
     return outer.chan_begin <= inner.chan_begin &&
            outer.chan_end >= inner.chan_end;
@@ -72,11 +71,12 @@ bool dm_within_smear(const Giant& a,
                      const ClusterTolerances& tol,
                      double widest,
                      double step) noexcept {
+    if (!is_finite(a.dm) || !is_finite(b.dm)) {
+        return false;
+    }
     const double smear         = tol.dm_smear > 0.0 ? tol.dm_smear : 1.0;
     const double delay_samples = std::max(2.0, widest);
-    const double dm_delta =
-        std::abs(static_cast<double>(a.dm) - static_cast<double>(b.dm));
-    return dm_delta <= (smear * delay_samples * step);
+    return std::abs(a.dm - b.dm) <= (smear * delay_samples * step);
 }
 
 // Wider DM, narrower band's frequency span. Times are compared in
@@ -101,9 +101,9 @@ bool on_same_curve(const Giant& a,
             abs_diff(a.filter_idx, b.filter_idx) > tol.filter_tol) {
             return false;
         }
-        const double step = subband_dm_step(a.f_low, a.f_high, tsamp);
-        const double widest =
-            static_cast<double>(std::max(boxcar_width(a), boxcar_width(b)));
+        const double step   = subband_dm_step(a.f_low, a.f_high, tsamp);
+        const double widest = static_cast<double>(
+            std::max(giant_boxcar_width(a), giant_boxcar_width(b)));
         return is_positive_finite(step) &&
                dm_within_smear(a, b, tol, widest, step) &&
                static_cast<double>(abs_diff(a.samp_idx, b.samp_idx)) <=
@@ -122,10 +122,9 @@ bool on_same_curve(const Giant& a,
     if (!is_positive_finite(step)) {
         return false;
     }
-    if (!dm_within_smear(wide, narrow, tol,
-                         static_cast<double>(std::max(boxcar_width(wide),
-                                                      boxcar_width(narrow))),
-                         step)) {
+    const double widest = static_cast<double>(
+        std::max(giant_boxcar_width(wide), giant_boxcar_width(narrow)));
+    if (!dm_within_smear(wide, narrow, tol, widest, step)) {
         return false;
     }
     const double wide_step = subband_dm_step(wide.f_low, wide.f_high, tsamp);
@@ -149,15 +148,13 @@ bool on_same_curve(const Giant& a,
         subband_time_shift_samples(wide.dm, wide.f_low, narrow.f_low, tsamp);
     const double shift_narrow =
         subband_time_shift_samples(narrow.dm, wide.f_low, narrow.f_low, tsamp);
-    const double narrow_time = static_cast<double>(narrow.samp_idx);
+    const auto narrow_time   = static_cast<double>(narrow.samp_idx);
     const double lo          = narrow_time + std::min(shift_wide, shift_narrow);
     const double hi          = narrow_time + std::max(shift_wide, shift_narrow);
-    const double wide_time   = static_cast<double>(wide.samp_idx);
+    const auto wide_time     = static_cast<double>(wide.samp_idx);
     const double delta       = wide_time < lo
                                    ? lo - wide_time
                                    : (wide_time > hi ? wide_time - hi : 0.0);
-    const double widest =
-        static_cast<double>(std::max(boxcar_width(wide), boxcar_width(narrow)));
     const double time_window = static_cast<double>(tol.time_tol) * widest;
     return delta <= time_window;
 }
@@ -177,12 +174,12 @@ double subband_time_shift_samples(double dm,
                                   float f_wide,
                                   float f_narrow,
                                   float tsamp) noexcept {
-    if (!is_positive_finite(tsamp) || !is_positive_finite(f_wide) ||
-        !is_positive_finite(f_narrow)) {
+    if (!is_finite(dm) || !is_positive_finite(tsamp) ||
+        !is_positive_finite(f_wide) || !is_positive_finite(f_narrow)) {
         return 0.0;
     }
-    const double wide   = static_cast<double>(f_wide);
-    const double narrow = static_cast<double>(f_narrow);
+    const auto wide     = static_cast<double>(f_wide);
+    const auto narrow   = static_cast<double>(f_narrow);
     const double inv_f2 = (1.0 / (wide * wide)) - (1.0 / (narrow * narrow));
     return (dm * static_cast<double>(dmt::kDispConst) * inv_f2) /
            static_cast<double>(tsamp);
@@ -193,8 +190,8 @@ double subband_dm_step(float f_low, float f_high, float tsamp) noexcept {
         !is_finite(f_high) || !(f_high > f_low)) {
         return 0.0;
     }
-    const double lo    = static_cast<double>(f_low);
-    const double hi    = static_cast<double>(f_high);
+    const auto lo      = static_cast<double>(f_low);
+    const auto hi      = static_cast<double>(f_high);
     const double denom = (1.0 / (lo * lo)) - (1.0 / (hi * hi));
     if (!is_positive_finite(denom)) {
         return 0.0;
@@ -222,14 +219,16 @@ SubbandDedupPlan::groups(std::span<const Giant> candidates,
     }
 
     std::vector<SizeType> group_of(n);
-    if (m_mode == SubbandDedupMode::kTransitive) {
+    if (m_mode == ClusterMode::kOff) {
+        std::iota(group_of.begin(), group_of.end(), SizeType{0});
+        return group_of;
+    }
+    if (m_mode == ClusterMode::kChain) {
         // Union-find over every matching pair: a quarter reaches the full
         // band through the half it nests in, and a nested row matching two
         // wide rows joins them (on real data mostly DM wings of one pulse).
         std::vector<SizeType> parent(n);
-        for (SizeType i = 0; i < n; ++i) {
-            parent[i] = i;
-        }
+        std::iota(parent.begin(), parent.end(), SizeType{0});
         for (SizeType i = 0; i < n; ++i) {
             for (SizeType j = i + 1; j < n; ++j) {
                 if (on_same_curve(candidates[i], candidates[j], tol, tsamp)) {
@@ -246,16 +245,9 @@ SubbandDedupPlan::groups(std::span<const Giant> candidates,
         // starts a group. Groups never merge, so a nested row cannot
         // bridge two wide rows that pass 1 kept apart.
         std::vector<SizeType> order(n);
-        for (SizeType i = 0; i < n; ++i) {
-            order[i] = i;
-        }
+        std::iota(order.begin(), order.end(), SizeType{0});
         std::ranges::stable_sort(order, [&](SizeType x, SizeType y) {
-            const SizeType sx = channel_span(candidates[x]);
-            const SizeType sy = channel_span(candidates[y]);
-            if (sx != sy) {
-                return sx > sy;
-            }
-            return candidates[x].snr > candidates[y].snr;
+            return wider_extent(candidates[x], candidates[y]);
         });
         for (SizeType k = 0; k < n; ++k) {
             const SizeType i = order[k];
@@ -296,6 +288,7 @@ std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
         SizeType best_end   = 0;
         CandidateLocation best_location;
         std::set<std::pair<SizeType, SizeType>> extents;
+        SizeType max_extents = 1; // of a member that is itself a merged row
     };
     std::map<SizeType, Group> best;
     for (SizeType i = 0; i < n; ++i) {
@@ -309,6 +302,7 @@ std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
         const SizeType cand_e =
             cand.has_best_extent() ? cand.best_chan_end : cand.chan_end;
         group.extents.emplace(cand.chan_begin, cand.chan_end);
+        group.max_extents = std::max(group.max_extents, cand.n_extents);
         if (inserted) {
             group.winner        = cand;
             group.best_snr      = cand_best;
@@ -334,7 +328,7 @@ std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
     merged.reserve(best.size());
     for (auto& [label, group] : best) {
         Giant out           = group.winner;
-        out.n_extents       = group.extents.size();
+        out.n_extents       = std::max(group.extents.size(), group.max_extents);
         out.snr_best        = group.best_snr;
         out.best_chan_begin = group.best_begin;
         out.best_chan_end   = group.best_end;

@@ -15,7 +15,7 @@ deliberate decision recorded here in the same change.
   Non-power-of-two channel counts split top-down into balanced halves.
 - One user-provided `--detect-thresh` applies to every plane at every depth.
 - Peaks are reduced per excursion per width (`per_width`) by default.
-- Boxcar filters are the default; trapezoids (`--trapezoid`) are opt-in.
+- Boxcar filters are the default; trapezoids (`use_trapezoid`) are opt-in.
 
 ## Noise model and masks
 
@@ -78,7 +78,7 @@ deliberate decision recorded here in the same change.
   and zdot coefficients.
 - Kill files are strict sigproc 0/1 files: one line per channel in stored
   order, `#` comments allowed, any other token or a channel-count mismatch
-  is an error. They merge into `zap_chans` and are mirrored under `--fswap`.
+  is an error. They merge into `zap_chans`.
 - Non-finite input is rejected, never repaired.
 - Search-mode PSRFITS is always decoded to calibrated float32 Stokes I (never
   requantised inside frost), avoiding second-quantisation S/N loss and host
@@ -102,7 +102,9 @@ deliberate decision recorded here in the same change.
 
 ## Candidates
 
-- The optional rate limit applies per plane, after the engine.
+- There is no rate limit: capping detections in arrival order dropped them
+  whatever their S/N. The engine's capacities, which keep the brightest,
+  bound a candidate storm.
 - Within a plane, candidates are clustered friends-of-friends on time, DM
   trial and width, with a physical DM tolerance
   `cand_sep_dm_smear * widest_width * dm_step(band)`, then a seeded pass
@@ -110,8 +112,10 @@ deliberate decision recorded here in the same change.
   channel extent.
 - Every member of an unfinished group is kept across gulps, bounded by
   `max_pending_candidates`; overflow is an error.
-- Sub-band association is transitive by default (`--subband-dedup
-  seeded` is selectable). The written row keeps the widest band's
+- One setting, `cluster_mode`, selects how both passes group: `chain` (the
+  default: friends-of-friends, then transitive sub-band association),
+  `seeded` (both seeded; a transitive association would rejoin the events
+  seeded clustering keeps apart) or `off`. The written row keeps the widest band's
   coordinates and appends the strongest member's.
 - Bright periodic sources do not change the defaults (chain clustering,
   transitive association, `per_width` peaks). `--cluster-mode seeded`
@@ -137,10 +141,10 @@ deliberate decision recorded here in the same change.
   dedup gate accepts. Narrow-band candidates are written up to one
   dispersion delay late; one pulse is never split into rows by a gulp
   boundary.
-- A sub-band search sizes `max_candidates` to the per-trial stores of
-  every DM row each plane searches (from the plan) under `keep_brightest`.
-  Internally, `keep_brightest` uses dmt's `kKeepBrightestByWidth` soft-floor
-  logarithmic width split (`width^2 <= boxcar_max` vs `width^2 > boxcar_max`,
+- A sub-band search sizes `max_candidates` to the per-trial stores of every
+  DM row each plane searches (from the plan). The brightest detections are
+  always kept, with dmt's `kKeepBrightestByWidth` soft-floor logarithmic
+  width split (`width^2 <= boxcar_max` vs `width^2 > boxcar_max`,
   guaranteeing at least `ceil(q / 2)` narrow and `floor(q / 2)` wide slots
   per DM row while lending unused slots across bands) so wide-boxcar red
   noise cannot evict narrow bursts without adding extra CLI flags.
@@ -172,7 +176,7 @@ deliberate decision recorded here in the same change.
   neither has a default.
 - psrio reads the voltages in recorded order into a ring in host memory, the
   same on every backend, using a background double-buffered reader thread by
-  default (`--async-io`, matching the intensity search's prefetch while keeping
+  default (`async_io`, matching the intensity search's prefetch while keeping
   GPU compute at one thread). Each search block takes each subband from its own
   dispersion offset. On a GPU the block is uploaded once, on the pipeline's
   explicit stream (dmt's host-memory `execute` takes no stream). Blocks
@@ -209,9 +213,9 @@ deliberate decision recorded here in the same change.
   from 0.5 to 0.25 and warns if even 0.25 exceeds 90% of available host memory
   (never refusing on host memory alone, matching the intensity search).
   `frost baseband` exposes the view-applicable RFI options on the CLI
-  (`--baseline-length`, `--clean-broad`, `--rfi-tol`, `--rfi-broad-boxcar-max`,
-  `--rfi-dropout`, `--rfi-moments`, `--rfi-iqrm`, `--rfi-mask-grow`,
-  `--rfi-kadane-spectrum`) and turns `moments` and `iqrm` on by default at
+  (`--baseline-length`, `--rfi-broad`, `--rfi-thresh`, `--rfi-broad-boxcar-max`,
+  `--rfi-moments`, `--rfi-iqrm`; dropout, mask growth and Kadane-spectrum in a
+  configuration file) and turns `moments` and `iqrm` on by default at
   their standard thresholds (4.0 and 3.0) unless the CLI or configuration file
   sets them.
 - Candidate caps (`max_cands_per_dm`, `max_candidates`) remain per block and
@@ -248,6 +252,11 @@ deliberate decision recorded here in the same change.
   (`FROST_USE_SYSTEM_DEPS` stays a developer option), and frost is not
   published to a package-manager channel (conda-forge, Spack,
   distributions).
+- `frost --help` gives each option one line with its default; explanations are
+  in the CLI reference. A repeated option takes its last value and lists
+  collect every value. RFI options start with `--rfi-`, as their keys are
+  under `[rfi]`; device and memory keys are in `[device]`, since they apply to
+  the RFI excision as well as the search.
 - frost is for users of the `frost` CLI. `cmake --install` installs the CLI
   alone; libfrost, its headers and the CMake package are opt-in
   (`FROST_INSTALL_LIBRARY`) for the rare advanced user. There are no Python
@@ -286,8 +295,9 @@ deliberate decision recorded here in the same change.
   `nthreads == 1`), beams run sequentially in turn on a single host thread
   so GPU jobs stay on one CPU core; on multi-core CPU runs, `nthreads` is
   split across beams without exceeding it. Each beam's candidates equal
-  those of a run of its own; no state is shared between beams' engines
-  (dmt has no shared plan).
+  those of a run of its own; each beam has its own engine, and no state is
+  shared between them (dmt's `BeamState`, which lets one engine serve several
+  beams, is not used).
 - Device RFI parity with `RFICleaner::execute_normalized` (the CPU
   pipeline's path, which cleans in float): identical channel masks, time
   flags and counts, normalized output within `kFloatFillAbsTol`, and the
