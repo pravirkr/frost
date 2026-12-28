@@ -22,6 +22,16 @@ struct PlaneProfile {
     SizeType dropped_per_dm = 0;
 };
 
+/** The strongest candidate written so far, in the band it was strongest in. */
+struct BestCandidate {
+    float snr         = 0.0F;
+    double dm         = 0.0;
+    double time_s     = 0.0;
+    SizeType width    = 0; // samples
+    double f_low_mhz  = 0.0;
+    double f_high_mhz = 0.0;
+};
+
 /**
  * Wall-clock accounting for one pipeline run. OpenMP regions are timed
  * once, not summed across threads. Stage seconds can add up to more
@@ -58,6 +68,7 @@ struct RunProfile {
     SizeType samples_searched           = 0;
     SizeType dm_trials                  = 0; // full-band trial count
     SizeType candidates                 = 0;
+    BestCandidate best;
     // FDMTBoxcar's searched planes, in its search order (one when the
     // search has no sub-bands).
     std::vector<PlaneProfile> planes;
@@ -65,8 +76,8 @@ struct RunProfile {
     float tsamp = 0.0F;
 };
 
-/** Fixed-column table: seconds, percent of wall, and
- * `(samples read * tsamp) / stage time`. */
+/** Tables of the stage times (percent of their sum, since reading overlaps
+ * the search) and, for a sub-band search, of the planes. */
 std::string format_run_profile(const RunProfile& profile);
 
 } // namespace frost::pipeline

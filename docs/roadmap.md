@@ -245,7 +245,7 @@ user documentation is a Sphinx site for Read the Docs. Still to do:
 
 - **Reproducible pins.** `URL_HASH` on every downloaded dependency archive;
   a more reliable source for PSRDADA than SourceForge git. psrio is pinned
-  to tag `v0.7.5` and dmt to tag `v0.9.5`.
+  to tag `v0.7.6` and dmt to tag `v0.10.0`.
 - **Read the Docs pull-request builds.** Enable them on the `frost` project,
   so documentation changes are checked without CI minutes.
 - **GitHub social preview.** Upload `social-preview.png` from

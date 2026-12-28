@@ -39,7 +39,7 @@ Two settings are required:
   into *n_p* channels by a critically sampled filterbank, so the time
   resolution is *n_p* subband samples and the search has *n_p* channels per
   subband. frost rounds the target to an *n_p* that factors into 2, 3, 5 and
-  7, and logs the result with `-v`. A finer resolution needs more coherent
+  7, and prints the result with `-v`. A finer resolution needs more coherent
   DM trials and more time.
 
 ## How a block is searched
@@ -113,7 +113,7 @@ DM trials, block and stride, and the time of output sample 0).
 The ring holds the largest subband offset plus one block, one stride and
 one RFI analysis block of voltages for every subband, plus one (or two with
 `async_io`) stride-sized read buffers. That grows with `--dm-min`, with the
-bandwidth and with the block length. `-v` logs its size and the engine's
+bandwidth and with the block length. `-vv` logs its size and the engine's
 memory. frost plans the block before allocating it, fitting the search and its own
 buffers into
 90% of the memory pool (device memory on a GPU, host RAM on a CPU, or

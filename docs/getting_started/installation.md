@@ -8,7 +8,7 @@ others) the first time. Releases are `vX.Y.Z` tags on
 ## Requirements
 
 - A C++20 compiler: GCC 11 or newer, or Clang 17 or newer.
-- CMake 3.21 or newer, and git.
+- CMake 3.21 or newer (3.25.2 or newer for CUDA), and git.
 - OpenMP, HDF5 and single-precision FFTW (`libfftw3f`).
 - Optional, for GPU runs: CUDA 12.2 or newer, or ROCm/HIP 6.2 or newer. See
   [GPU runs](../user_guide/gpu.md).

@@ -136,7 +136,7 @@ TEST_CASE("device search survives more giants than the per-DM cap",
     const auto backend = frost::test::require_gpu_backend();
     // A threshold far below the noise floor makes nearly every sample a
     // detection, well beyond the cap per DM trial. The run must complete,
-    // warn, and still write candidates.
+    // count what it drops, and still write candidates.
     frost::testing::FakeFilterbankSpec spec;
     spec.nchans      = 32;
     spec.nsamps      = 16384;
@@ -167,13 +167,11 @@ TEST_CASE("device search survives more giants than the per-DM cap",
     input.files = {fil};
     auto source = frost::pipeline::open_input(input);
     frost::pipeline::Pipeline pipeline(cfg, source);
-    // The cap must actually have fired (and been reported), or this test
+    // The cap must actually have fired (and been counted), or this test
     // proves nothing about truncation.
-    const frost::test::LogCapture capture;
     while (pipeline.execute() != 0) {
     }
-    CHECK(capture.text().find("candidate capacity exceeded") !=
-          std::string::npos);
+    CHECK(pipeline.profile().dropped_per_dm > 0);
     // Two DM trials, each filled to the cap.
     CHECK(read_cand(root / "out" / "candidates.cand").size() ==
           2 * cfg.search.max_cands_per_dm);

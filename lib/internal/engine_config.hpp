@@ -13,11 +13,14 @@
 #include <dmt/common/backend.hpp>
 #include <dmt/common/candidate.hpp>
 #include <dmt/common/plans.hpp>
+#include <fmt/format.h>
 #include <omp.h>
 #include <spdlog/spdlog.h>
 
 #include <frost/common/config.hpp>
 #include <frost/pipeline/dedisp.hpp>
+#include <frost/pipeline/profile.hpp>
+#include <frost/search/candidate.hpp>
 
 #include "lib/internal/rfi_shared.hpp"
 
@@ -78,6 +81,34 @@ inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
 
 inline int effective_threads(const config::DedispConfig& cfg) noexcept {
     return cfg.device == dmt::Backend::kCPU ? std::max(cfg.nthreads, 1) : 1;
+}
+
+/** Keeps the strongest of `written` in the profile. Sample `s` is at
+ * `t0 + s * dt`, as in the `.cand` file. */
+inline void note_best(RunProfile& profile,
+                      std::span<const search::Giant> written,
+                      double dt,
+                      double t0 = 0.0) {
+    for (const auto& giant : written) {
+        if (giant.best_snr() > profile.best.snr) {
+            const auto at = giant.strongest_location();
+            profile.best  = {.snr = giant.best_snr(),
+                             .dm  = at.dm,
+                             .time_s =
+                                 t0 + (static_cast<double>(at.samp_idx) * dt),
+                             .width      = at.filter_width,
+                             .f_low_mhz  = at.f_low,
+                             .f_high_mhz = at.f_high};
+        }
+    }
+}
+
+/** Warns that the per-gulp limit was hit. Reaching max_cands_per_dm is normal
+ * near a bright source and is only counted in the profile. */
+inline void warn_gulp_limit(const config::SearchConfig& cfg) {
+    spdlog::warn("more than search.max_candidates = {} detections in a gulp; "
+                 "only the brightest are kept",
+                 cfg.max_candidates);
 }
 
 inline void set_log_level(int verbosity) {

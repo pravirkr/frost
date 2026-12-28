@@ -10,6 +10,8 @@ the library API.
 
 ### Changed
 
+- frost builds against dmt 0.10.0 (0.9.5 before) and psrio 0.7.6 (0.7.5
+  before). CUDA builds need CMake 3.25.2.
 - Configuration values must have their key's TOML type: a boolean is no
   longer read as a number, nor a number as a boolean, nor a float as an
   integer. A whole number is still a valid float.
@@ -21,7 +23,13 @@ the library API.
 - `--cluster-mode off|chain|seeded` (`search.cluster_mode`) replaces
   `--cluster`, `--cluster-mode` and `--subband-dedup`. `seeded` also selects
   the seeded sub-band merging; `off` replaces `--no-cluster`.
-- `-v` prints the stage profile at the end of the run, as `--profile` did.
+- Every run ends with the number of detections and candidates, the file and
+  the strongest candidate. `-v` logs a short plan and a line per gulp, and
+  prints the stage times (as `--profile` did) without realtime factors; other
+  details move to `-vv`.
+- Only the per-gulp limit `search.max_candidates` warns when it drops
+  detections. Those dropped by `--max-cands-per-dm` are counted in `run.toml`
+  and at `-vv`.
 - `frost --help` groups the options by topic, one line each, with their
   defaults.
 - An option given more than once takes its last value instead of failing.
@@ -51,6 +59,7 @@ the library API.
 
 ### Fixed
 
+- CUDA builds work with CUDA 12.4.
 - `frost baseband` caps `--memory-mib` by the memory that is available, as
   the other searches do.
 - `nsamps_gulp = 262144` in a configuration file is kept as given, not

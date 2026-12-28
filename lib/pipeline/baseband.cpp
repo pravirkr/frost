@@ -654,10 +654,8 @@ private:
             p.dropped_global += view.dropped_global;
             p.dropped_per_dm += view.dropped_per_dm;
         }
-        if (view.overflowed() && !m_overflow_warned) {
-            spdlog::warn("CohFDMTBoxcar candidate capacity exceeded: dropped "
-                         "{} per DM and {} globally",
-                         view.dropped_per_dm, view.dropped_global);
+        if (view.dropped_global > 0 && !m_overflow_warned) {
+            engine::warn_gulp_limit(m_cfg.search);
             m_overflow_warned = true;
         }
         // Rows of DMs another coarse trial owns are dropped; the rest get
@@ -686,6 +684,9 @@ private:
         }
         m_profile.write_s += seconds_since(t);
         m_profile.candidates += processed.candidates.size();
+        const auto& plan = m_engine.get_plan();
+        engine::note_best(m_profile, processed.candidates, plan.get_tsamp(),
+                          plan.get_output_time_offset());
     }
 
     // The shared overflow message names intensity remedies (gulp length);
@@ -719,19 +720,19 @@ private:
             m_prefetch->shutdown();
         }
         const auto& totals = m_rfi->totals();
-        spdlog::info(
+        spdlog::debug(
             "RFI: {} of {} view rows flagged; {} raw samples per subband "
             "replaced with noise ({} lost by the recorder); channel mask on "
             "{} of {} blocks, changed {} times",
             totals.rows_flagged, totals.rows, totals.samples_noise,
             totals.samples_gap, m_masked_blocks, m_profile.gulps + 1,
             m_mask_changes);
-        spdlog::info("Read seconds: disk {:.2f}, extract {:.2f}; RFI seconds: "
-                     "copy {:.2f}, view {:.2f}, clean {:.2f}, noise "
-                     "statistics {:.2f}, noise fill {:.2f}",
-                     m_prefetch ? m_prefetch->read_seconds() : 0.0, m_extract_s,
-                     m_rfi_copy_s, totals.view_s, totals.clean_s,
-                     totals.stats_s, m_rfi_fill_s);
+        spdlog::debug("Read seconds: disk {:.2f}, extract {:.2f}; RFI seconds: "
+                      "copy {:.2f}, view {:.2f}, clean {:.2f}, noise "
+                      "statistics {:.2f}, noise fill {:.2f}",
+                      m_prefetch ? m_prefetch->read_seconds() : 0.0,
+                      m_extract_s, m_rfi_copy_s, totals.view_s, totals.clean_s,
+                      totals.stats_s, m_rfi_fill_s);
         const auto lost = m_source.dropped_samples();
         if (lost > 0) {
             spdlog::warn("{} raw samples were lost by the recorder and read "
@@ -743,19 +744,19 @@ private:
     void log_plan() const {
         const auto& plan = m_engine.get_plan();
         const auto tbin  = plan.get_tbin();
-        spdlog::info(
+        spdlog::debug(
             "Baseband: {} subbands in {} group(s), {:.4f}-{:.4f} MHz, {:.4g} "
             "MHz each, {} sideband, {} bits",
             plan.get_nsub(), m_groups.size(), plan.get_f_min(),
             plan.get_f_max(), plan.get_bw_sub(),
             config::to_string(m_cfg.baseband.sideband), m_source.nbit());
-        spdlog::info("CohFDMT plan: n_p {}, tsamp {:.4g} us, {} channels; DM "
-                     "{}-{}: {} coherent x {} fine trials ({} owned)",
-                     plan.get_n_p(), plan.get_tsamp() * 1.0E6,
-                     plan.get_nchans(), plan.get_dm_min(), plan.get_dm_max(),
-                     plan.get_ndm_coh(), plan.get_ndm_fine(),
-                     m_trial_dms.size());
-        spdlog::info(
+        spdlog::debug("CohFDMT plan: n_p {}, tsamp {:.4g} us, {} channels; DM "
+                      "{}-{}: {} coherent x {} fine trials ({} owned)",
+                      plan.get_n_p(), plan.get_tsamp() * 1.0E6,
+                      plan.get_nchans(), plan.get_dm_min(), plan.get_dm_max(),
+                      plan.get_ndm_coh(), plan.get_ndm_fine(),
+                      m_trial_dms.size());
+        spdlog::debug(
             "Blocks of {} raw samples ({:.3f} s), stride {} ({:.3f} s); "
             "subband offsets up to {} ({:.3f} s); host ring {:.2f} GiB",
             m_block, static_cast<double>(m_block) * tbin, m_stride,
@@ -763,21 +764,21 @@ private:
             static_cast<double>(m_max_offset) * tbin, gib(host_buffer_bytes()));
         const auto& view = m_rfi->view();
         const auto rfi   = m_rfi->memory();
-        spdlog::info("RFI view: {} channels per subband, {:.4g} ms rows, {} "
-                     "rows per analysis ({:.3f} s); one channel mask per "
-                     "block; {:.1f} MiB host, {:.1f} MiB device",
-                     view.n_v,
-                     static_cast<double>(view.tscrunch * view.hop) * tbin *
-                         1.0E3,
-                     view.rows, static_cast<double>(view.stride) * tbin,
-                     mib(rfi.host), mib(rfi.device));
+        spdlog::debug("RFI view: {} channels per subband, {:.4g} ms rows, {} "
+                      "rows per analysis ({:.3f} s); one channel mask per "
+                      "block; {:.1f} MiB host, {:.1f} MiB device",
+                      view.n_v,
+                      static_cast<double>(view.tscrunch * view.hop) * tbin *
+                          1.0E3,
+                      view.rows, static_cast<double>(view.stride) * tbin,
+                      mib(rfi.host), mib(rfi.device));
         const auto usage = m_engine.get_memory_usage();
-        spdlog::info("device {}; nthreads {}; CohFDMTBoxcar {:.1f} MiB of {} "
-                     "memory ({:.1f} MiB more on the host)",
-                     dmt::to_string(m_exec.backend), m_exec.nthreads,
-                     mib(usage.budgeted()),
-                     m_exec.backend == dmt::Backend::kCPU ? "host" : "device",
-                     mib(usage.host));
+        spdlog::debug("device {}; nthreads {}; CohFDMTBoxcar {:.1f} MiB of {} "
+                      "memory ({:.1f} MiB more on the host)",
+                      dmt::to_string(m_exec.backend), m_exec.nthreads,
+                      mib(usage.budgeted()),
+                      m_exec.backend == dmt::Backend::kCPU ? "host" : "device",
+                      mib(usage.host));
     }
 
     static constexpr std::uint32_t kUnowned =

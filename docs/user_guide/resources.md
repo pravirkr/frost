@@ -15,10 +15,10 @@ what is available:
   fit, frost stops with an error before allocating anything.
 - A sub-band search (`--subband-levels` above 0) with the default gulp keeps
   262144 samples only when that takes at most half of the memory. Otherwise it
-  shortens the gulp towards four baseline windows and logs the size.
+  shortens the gulp towards four baseline windows; `-v` shows the size.
 
 The gulp is always kept longer than the largest dispersion delay plus the
-widest filter. `-v` logs the estimate by component (input, RFI, FDMT and
+widest filter. `-vv` logs the estimate by component (input, RFI, FDMT and
 search, post-processing, reserve).
 
 `--memory-mib N` sets the budget in MiB; it is capped by what is available.
@@ -26,7 +26,7 @@ It applies to the backend that runs the search: host RAM on a CPU run,
 device memory on a GPU run. The dedispersion engine gets that budget less
 frost's own buffers in the same memory.
 
-`-v` logs the smallest `--memory-mib` that works at the gulp, and a refused
+`-vv` logs the smallest `--memory-mib` that works at the gulp, and a refused
 limit names it too. A smaller budget makes the search slower, because it works
 in smaller pieces, and can delay when candidates are written by up to the
 dispersion delay.
@@ -43,7 +43,7 @@ A GPU run is also checked against the host memory available to the job
 input, RFI summaries, plan tables and candidate post-processing stay in
 host memory. With the default gulp, frost shortens the gulp until both fit.
 A gulp set with `--nsamps-gulp` is kept, with a warning when its host
-estimate is over the job's memory. `-v` logs both estimates.
+estimate is over the job's memory. `-v` prints both estimates.
 
 ## Speed
 
@@ -104,17 +104,26 @@ sharply near those minima.
 (96 subbands of 64 channels, DM 495-525) takes 37.4 s (1.2× real time), with
 2.7 GiB of device memory for the search and 4.4 GiB of host memory.
 
-## Profiles
+## What a run prints
 
-`-v` prints, at the end of the run, a table of the time spent in
-each stage (read, RFI and its passes, FDMT and matched filtering,
-clustering, sub-band merging, writing) with each stage's speed relative to
-real time. Below it come the samples read and searched, the number of DM
-trials, threads and candidates, memory capacities and any dropped
-detections. For a sub-band search a table follows with each searched
-plane's band and its detections, rows passed on, and detections dropped by
-the per-DM and global capacities. `-vv` also logs, for every gulp, the RFI
-counts and timings and the number of candidates.
+Every run ends with the number of candidates and of the detections they come
+from (peaks above the threshold, over all DM trials, widths and planes), the
+candidate file and the strongest candidate.
+
+`-v` logs the plan (input, search, device, estimated memory and gulp) and a
+line for every gulp. After the search it prints a table of the time spent in
+each stage: reading, RFI, the search (dedispersion and matched filtering),
+clustering, and output (sub-band merging and writing). Percentages are of the
+summed stage times, which can exceed the total wall time because frost reads
+the next gulp during the search. A sub-band search also lists each plane with
+its band and its detections. A multi-beam search logs the longest time a gulp
+took on all beams; while that is below the gulp's own length, the search keeps
+up with real time.
+
+`-vv` is the same log with debug messages: memory by component, the samples
+read and searched, detections dropped by the
+[capacities](search.md#capacities), and the RFI counts, RFI timings and
+candidates of every gulp.
 
 ## Provenance
 

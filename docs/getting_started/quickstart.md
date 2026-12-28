@@ -15,7 +15,7 @@ frost --file obs.fil --dm-max 1000 --output-dir out -v
 | `--file obs.fil` | The input: a sigproc filterbank, search-mode PSRFITS (`.sf`, `.fits`) or Breakthrough Listen HDF5 (`.h5`) file. |
 | `--dm-max 1000` | Search DMs from 0 to 1000 pc cm⁻³. |
 | `--output-dir out` | Write candidates to `out/`, creating it if needed. |
-| `-v` | Log the plan and memory, and print a table of stage times at the end. |
+| `-v` | Log the plan, memory and every gulp, and print a table of stage times at the end. |
 
 frost reads the file in *gulps* of up to 262144 samples. For each gulp it
 excises RFI, calibrates every channel to zero mean and unit noise,

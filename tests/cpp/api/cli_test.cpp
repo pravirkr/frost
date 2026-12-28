@@ -185,13 +185,13 @@ TEST_CASE("frost keeps a TOML verbosity when -v is absent", "[cli][robust]") {
         run_frost("--config " + (dir / "v.toml").string() + " " + kFast +
                   " --output-dir " + (dir / "o1").string());
     CHECK(toml_only.status == 0);
-    CHECK_THAT(toml_only.output, ContainsSubstring("device cpu"));
+    CHECK_THAT(toml_only.output, ContainsSubstring("Device: cpu"));
 
     // Quiet by default.
     const auto quiet = run_frost("--file " + fil + " " + kFast +
                                  " --output-dir " + (dir / "o2").string());
     CHECK(quiet.status == 0);
-    CHECK_THAT(quiet.output, !ContainsSubstring("device cpu"));
+    CHECK_THAT(quiet.output, !ContainsSubstring("Device: cpu"));
 }
 
 TEST_CASE("frost creates a missing --output-dir", "[cli][robust]") {
@@ -232,10 +232,20 @@ TEST_CASE("frost -v prints the stage profile", "[cli]") {
         "--file " + small_filterbank(dir) + " " + kFast + " --output-dir ";
     const auto quiet = run_frost(args + (dir / "o1").string());
     CHECK(quiet.status == 0);
-    CHECK_THAT(quiet.output, !ContainsSubstring("memory capacities"));
+    CHECK_THAT(quiet.output, !ContainsSubstring("total wall"));
+    // Every run says what it found and where it is.
+    CHECK_THAT(quiet.output,
+               ContainsSubstring("written to " +
+                                 (dir / "o1" / "candidates.cand").string()));
     const auto verbose = run_frost(args + (dir / "o2").string() + " -v");
     CHECK(verbose.status == 0);
-    CHECK_THAT(verbose.output, ContainsSubstring("memory capacities"));
+    CHECK_THAT(verbose.output, ContainsSubstring("total wall"));
+    CHECK_THAT(verbose.output, ContainsSubstring("[info] Gulp 1: "));
+    CHECK_THAT(verbose.output, !ContainsSubstring("[debug]"));
+    const auto detailed = run_frost(args + (dir / "o3").string() + " -vv");
+    CHECK(detailed.status == 0);
+    CHECK_THAT(detailed.output, ContainsSubstring("[debug] RFI timing"));
+    CHECK_THAT(detailed.output, ContainsSubstring("Smallest --memory-mib"));
 }
 
 TEST_CASE("frost per-gulp files from an earlier run are overwritten",
@@ -531,15 +541,15 @@ TEST_CASE("frost searches contiguous files listed after --file",
                                                  all.first(half));
     const auto b = frost::testing::write_sigproc((dir / "b.fil").string(),
                                                  second, all.subspan(half));
-    const auto both = run_frost("--file " + a + " " + b + " " + kFast +
+    const auto both = run_frost("-vv --file " + a + " " + b + " " + kFast +
                                 " --output-dir " + (dir / "o").string());
     CHECK(both.status == 0);
-    CHECK_THAT(both.output, ContainsSubstring("read 4096 sample"));
+    CHECK_THAT(both.output, ContainsSubstring("4096 read"));
     const auto repeated =
-        run_frost("--file " + a + " --file " + b + " " + kFast +
+        run_frost("-vv --file " + a + " --file " + b + " " + kFast +
                   " --output-dir " + (dir / "o2").string());
     CHECK(repeated.status == 0);
-    CHECK_THAT(repeated.output, ContainsSubstring("read 4096 sample"));
+    CHECK_THAT(repeated.output, ContainsSubstring("4096 read"));
 }
 
 TEST_CASE("frost searches beams given with --beam-files in one process",
@@ -555,12 +565,12 @@ TEST_CASE("frost searches beams given with --beam-files in one process",
         (dir / "b.fil").string(), spec, {}, 12U);
     const auto out = dir / "o";
     const auto run = run_frost(
-        "--beam-files " + a + " --beam-files " + b + " " + kFast +
+        "-v --beam-files " + a + " --beam-files " + b + " " + kFast +
         " --memory-mib 2048 --provenance --output-dir " + out.string());
     CHECK(run.status == 0);
-    CHECK_THAT(run.output, ContainsSubstring("beam 1: searched"));
-    CHECK_THAT(run.output, ContainsSubstring("beam 2: searched"));
-    CHECK_THAT(run.output, ContainsSubstring("gulp cycles"));
+    CHECK_THAT(run.output, ContainsSubstring("beam 1: 0 candidates from "));
+    CHECK_THAT(run.output, ContainsSubstring("beam 2: 0 candidates from "));
+    CHECK_THAT(run.output, ContainsSubstring("[info] All beams: "));
     for (const char* beam : {"beam1", "beam2"}) {
         CHECK(std::filesystem::exists(out / beam / "candidates.cand"));
         CHECK(std::filesystem::exists(out / beam / "run.toml"));

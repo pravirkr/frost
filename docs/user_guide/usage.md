@@ -16,8 +16,8 @@ frost --file obs.fits --device cuda \
       --provenance -v --output-dir out
 ```
 
-On a CPU, leave out `--device cuda` and set `--nthreads N`. `-v` logs the
-plan and memory, and `--provenance` records every effective setting in
+On a CPU, leave out `--device cuda` and set `--nthreads N`. `-v` prints
+the plan, memory and progress, and `--provenance` records every effective setting in
 `out/run.toml`.
 
 ## What to change
@@ -37,7 +37,7 @@ plan and memory, and `--provenance` records every effective setting in
 
 ## Many files on one GPU
 
-Check the estimated device and host memory that `-v` logs for one file
+Check the estimated device and host memory that `-v` prints for one file
 before running several `frost` processes at once. On a GPU with 40-48 GiB,
 two processes often use the storage better than one. Pair a low-frequency
 band (many DM trials) with a high-frequency one, so that their memory peaks

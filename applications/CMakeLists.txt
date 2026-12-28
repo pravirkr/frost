@@ -1,5 +1,5 @@
 # Frost has one application; new capabilities are modes/flags on this target.
-add_executable(frost_app frost.cpp)
+add_executable(frost_app frost.cpp report.cpp)
 frost_enable_warnings_as_errors(frost_app)
 set_target_properties(frost_app PROPERTIES OUTPUT_NAME frost)
 target_link_libraries(

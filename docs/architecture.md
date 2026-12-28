@@ -180,7 +180,7 @@ Release builds use `-O3 -ffast-math` and, by default, `-march=native`.
   end of input allocates nothing beyond it.
 - `minimum_memory()` (`FDMTBoxcar::estimate_minimum_memory()` plus frost's
   own buffers and headroom) gives the smallest `--memory-mib` that plans at
-  a gulp; a refused budget names it, and `-v` logs it with the planned
+  a gulp; a refused budget names it, and `-vv` logs it with the planned
   FDMT path, chunk and search latency.
 - FDMTBoxcar's share is `FDMTBoxcar::estimate_memory()` with the plan,
   configuration, constructor mask and budget the engine will get, so it is
@@ -192,9 +192,10 @@ Release builds use `-O3 -ffast-math` and, by default, `-march=native`.
 - An explicit gulp that does not fit fails; the default gulp may shrink but
   stays longer than the maximum delay plus the widest boxcar.
 - All candidate storage is bounded. Exceeding pending capacity throws;
-  engine overflow warns once and is counted. Candidates are never silently
-  dropped.
-- Estimates are reported separately from measured capacities (`-v`).
+  exceeding `max_candidates` in a gulp warns once. Trimming each DM trial to
+  its `max_cands_per_dm` brightest detections is normal near a bright source:
+  it is counted in the profile and `run.toml` and logged at `-vv`.
+- Estimates are reported separately from measured capacities (`-vv`).
 
 ## Configuration and provenance
 

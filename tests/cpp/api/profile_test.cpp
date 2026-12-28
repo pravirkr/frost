@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -169,19 +170,18 @@ std::string run_memory(const std::vector<uint8_t>& bytes,
 
 } // namespace
 
-TEST_CASE("format_run_profile prints the realtime factor", "[profile]") {
+TEST_CASE("format_run_profile gives each stage's share of the stage time",
+          "[profile]") {
+    // Reading overlaps the search, so the stages sum to more than the wall
+    // time; their shares still sum to 100%.
     frost::pipeline::RunProfile profile;
-    profile.wall_s       = 2.0;
-    profile.read_s       = 1.0;
-    profile.samples_read = 1000;
-    profile.tsamp        = 0.001F;
-    const auto text      = frost::pipeline::format_run_profile(profile);
-    CHECK(text.find("1.0x") != std::string::npos);
-
-    profile.read_s = 3.0;
-    profile.wall_s = 2.0;
-    CHECK(frost::pipeline::format_run_profile(profile).find(
-              "read overlapped compute") != std::string::npos);
+    profile.wall_s   = 3.0;
+    profile.read_s   = 1.0;
+    profile.dedisp_s = 3.0;
+    const auto text  = frost::pipeline::format_run_profile(profile);
+    CHECK(text.find("read                1.00    25.0\n") != std::string::npos);
+    CHECK(text.find("search              3.00    75.0\n") != std::string::npos);
+    CHECK(text.find("total wall          3.00\n") != std::string::npos);
 }
 
 TEST_CASE("async reads the next gulp before the first execute returns",
@@ -252,5 +252,9 @@ TEST_CASE("async and sync runs write the same candidates", "[profile]") {
     CHECK(profile.read_s > 0.0);
     CHECK(profile.wall_s > 0.0);
     CHECK(profile.candidates >= 1);
+    // The injected pulse is the strongest row: 4 samples at 4.000 s.
+    CHECK(profile.best.snr > 5.0F);
+    CHECK(std::abs(profile.best.time_s - 4.0) < 0.01);
+    CHECK(profile.best.width == 4);
     CHECK(profile.dm_trials >= 1);
 }

@@ -4,7 +4,9 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -15,7 +17,6 @@
 #include <CLI/CLI.hpp>
 #include <dmt/common/backend.hpp>
 #include <fmt/core.h>
-#include <fmt/ranges.h>
 #include <spdlog/spdlog.h>
 #include <toml++/toml.h>
 
@@ -29,6 +30,8 @@
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/pipeline/profile.hpp>
 #include <frost/prepare/rfi.hpp>
+
+#include "report.hpp"
 
 namespace {
 
@@ -47,16 +50,6 @@ void record_failed_provenance(frost::output::RunProvenancePlan& p,
     } catch (const std::exception& metadata_error) {
         spdlog::warn("Failed to update run provenance: {}",
                      metadata_error.what());
-    }
-}
-
-void set_log_level(int verbosity) {
-    if (verbosity <= 0) {
-        spdlog::set_level(spdlog::level::warn);
-    } else if (verbosity == 1) {
-        spdlog::set_level(spdlog::level::info);
-    } else {
-        spdlog::set_level(spdlog::level::debug);
     }
 }
 
@@ -99,11 +92,18 @@ void apply_kill_file(frost::config::PipelineConfig& cfg,
                  nchans);
 }
 
-// What a beam reads, for messages: its files or its PSRDADA key.
-std::string input_label(const frost::config::InputConfig& input) {
-    return input.files.empty()
-               ? fmt::format("PSRDADA key {}", input.dada_key)
-               : fmt::format("{}", fmt::join(input.files, ", "));
+// How long a gulp of every beam took, against the data it holds: a real-time
+// search needs the largest below the gulp.
+void log_cycles(std::span<const double> cycles, double gulp_seconds) {
+    if (cycles.size() < 2) {
+        return;
+    }
+    std::vector<double> rest(cycles.begin() + 1, cycles.end());
+    std::ranges::sort(rest);
+    spdlog::info("All beams: {:.1f} s gulps took {:.2f} s at first, then "
+                 "median {:.2f} s, at most {:.2f} s",
+                 gulp_seconds, cycles.front(), rest[rest.size() / 2],
+                 rest.back());
 }
 
 // Several beams of one observation in one process (--beam-files,
@@ -130,20 +130,20 @@ int run_multibeam(frost::config::PipelineConfig cfg,
     for (std::size_t k = 0; k < plan.configs.size(); ++k) {
         plan.configs[k].input = inputs[k];
     }
-    spdlog::info("{} beams: memory {:.0f} MiB split into {:.0f} MiB per beam; "
-                 "nsamps_gulp {}",
-                 plan.configs.size(), mib(plan.pool_bytes),
-                 mib(plan.share_bytes), plan.configs.front().nsamps_gulp);
+    spdlog::debug("{} beams: memory {:.0f} MiB split into {:.0f} MiB per beam; "
+                  "nsamps_gulp {}",
+                  plan.configs.size(), mib(plan.pool_bytes),
+                  mib(plan.share_bytes), plan.configs.front().nsamps_gulp);
     for (std::size_t k = 0; k < plan.checks.size(); ++k) {
         const auto& check = plan.checks[k];
-        spdlog::info("Beam {}: estimated {} memory {:.1f} MiB{}{}", k + 1,
-                     check.device_memory ? "device" : "host",
-                     mib(check.estimate.total_bytes),
-                     check.search_path.empty()
-                         ? std::string()
-                         : fmt::format(", FDMTBoxcar {} path, chunk {}",
-                                       check.search_path, check.search_chunk),
-                     check.host_exceeded ? " (host memory over 90%)" : "");
+        spdlog::debug("Beam {}: estimated {} memory {:.1f} MiB{}{}", k + 1,
+                      check.device_memory ? "device" : "host",
+                      mib(check.estimate.total_bytes),
+                      check.search_path.empty()
+                          ? std::string()
+                          : fmt::format(", FDMTBoxcar {} path, chunk {}",
+                                        check.search_path, check.search_chunk),
+                      check.host_exceeded ? " (host memory over 90%)" : "");
     }
     std::vector<frost::output::RunProvenancePlan> provenance;
     if (cfg.output.provenance) {
@@ -161,41 +161,48 @@ int run_multibeam(frost::config::PipelineConfig cfg,
     }
     try {
         frost::pipeline::MultiBeamPipeline pipeline(plan.configs, ptrs);
+        frost::app::log_plan(plan, inputs, sources.front(),
+                             pipeline.beam(0).profile());
+        frost::app::Progress progress("Gulp");
         frost::SizeType total_read = 0;
         while (const auto nsamps_read = pipeline.execute()) {
             total_read += nsamps_read;
+            frost::app::Totals sum;
+            for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
+                const auto beam =
+                    frost::app::totals(pipeline.beam(k).profile());
+                sum.data_s = std::max(sum.data_s, beam.data_s);
+                sum.detections += beam.detections;
+                sum.candidates += beam.candidates;
+            }
+            const auto cycles = pipeline.cycle_seconds();
+            sum.wall_s = std::accumulate(cycles.begin(), cycles.end(), 0.0);
+            progress.log(sum);
         }
         if (total_read == 0) {
             throw std::runtime_error("input contained no complete samples");
         }
-        for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
-            fmt::print("frost: beam {}: searched {} samples from {}\n", k + 1,
-                       pipeline.beam(k).nsamps_processed(),
-                       input_label(inputs[k]));
+        for (frost::SizeType k = 0; k < provenance.size(); ++k) {
+            provenance[k].execute("complete", pipeline.beam(k).profile());
         }
-        const auto cycles = pipeline.cycle_seconds();
-        const double gulp_s =
-            static_cast<double>(plan.configs.front().nsamps_gulp) *
-            sources.front().tsamp();
-        if (!cycles.empty()) {
-            const double first = cycles.front();
-            std::vector<double> rest(cycles.begin() + 1, cycles.end());
-            std::ranges::sort(rest);
-            fmt::print("frost: {} gulp cycles of {:.2f} s for {} beams: first "
-                       "{:.3f} s; after it median {:.3f} s, max {:.3f} s\n",
-                       cycles.size(), gulp_s, pipeline.nbeams(), first,
-                       rest.empty() ? 0.0 : rest[rest.size() / 2],
-                       rest.empty() ? 0.0 : rest.back());
-        }
+        log_cycles(pipeline.cycle_seconds(),
+                   static_cast<double>(plan.configs.front().nsamps_gulp) *
+                       sources.front().tsamp());
         for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
-            if (!provenance.empty()) {
-                provenance[k].execute("complete", pipeline.beam(k).profile());
-            }
-            if (cfg.verbosity > 0) {
-                fmt::print("beam {}:\n{}", k + 1,
+            frost::app::log_usage(pipeline.beam(k).profile());
+        }
+        if (cfg.verbosity > 0) {
+            for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
+                fmt::print("\nBeam {}\n{}", k + 1,
                            frost::pipeline::format_run_profile(
                                pipeline.beam(k).profile()));
             }
+            fmt::print("\n");
+        }
+        for (frost::SizeType k = 0; k < pipeline.nbeams(); ++k) {
+            frost::app::print_result(pipeline.beam(k).profile(),
+                                     plan.configs[k].output,
+                                     fmt::format("beam {}: ", k + 1));
         }
     } catch (const std::exception& e) {
         for (auto& p : provenance) {
@@ -206,12 +213,26 @@ int run_multibeam(frost::config::PipelineConfig cfg,
     return 0;
 }
 
+// The end of a single-beam run: provenance, stage times and the result.
+void finish_run(const frost::pipeline::RunProfile& profile,
+                const frost::config::PipelineConfig& cfg,
+                std::optional<frost::output::RunProvenancePlan>& provenance) {
+    if (provenance) {
+        provenance->execute("complete", profile);
+    }
+    frost::app::log_usage(profile);
+    if (cfg.verbosity > 0) {
+        fmt::print("\n{}\n", frost::pipeline::format_run_profile(profile));
+    }
+    frost::app::print_result(profile, cfg.output);
+}
+
 // `frost baseband`: one coherent search of one baseband stream.
 int run_baseband(const frost::config::PipelineConfig& cfg,
                  const std::vector<std::string>& command_line) {
     cfg.validate_baseband();
     auto source = frost::pipeline::open_baseband_input(cfg.input, cfg.baseband);
-    const auto label = input_label(cfg.input);
+    const auto label = frost::app::input_label(cfg.input);
     std::optional<frost::output::RunProvenancePlan> provenance;
     try {
         frost::pipeline::BasebandPipeline pipeline(cfg, source);
@@ -221,25 +242,19 @@ int run_baseband(const frost::config::PipelineConfig& cfg,
                                cfg, source, pipeline.plan(), command_line);
             provenance->execute("started", {});
         }
+        frost::app::log_plan(cfg, source, pipeline);
+        frost::app::Progress progress("Block");
+        const auto& profile        = pipeline.profile();
         frost::SizeType total_read = 0;
         while (!pipeline.finished()) {
             total_read += pipeline.execute();
+            progress.log(frost::app::totals(profile));
         }
         if (total_read == 0) {
             throw std::runtime_error(
                 fmt::format("input contained no samples: {}", label));
         }
-        fmt::print("frost: read {} raw sample(s) per subband in {} block(s) "
-                   "and searched {} output sample(s) from {}\n",
-                   total_read, pipeline.profile().gulps,
-                   pipeline.nsamps_processed(), label);
-        if (provenance) {
-            provenance->execute("complete", pipeline.profile());
-        }
-        if (cfg.verbosity > 0) {
-            fmt::print("{}",
-                       frost::pipeline::format_run_profile(pipeline.profile()));
-        }
+        finish_run(profile, cfg, provenance);
     } catch (const std::exception& e) {
         if (provenance) {
             record_failed_provenance(*provenance, e.what());
@@ -569,7 +584,8 @@ void add_general_options(CLI::App& target,
     target.add_flag_function(
         "-v,--verbose",
         [&cfg](std::int64_t count) { cfg.verbosity = static_cast<int>(count); },
-        fmt::format("Log the plan and the stage times; -vv for every {}",
+        fmt::format("Log the plan, every {} and the stage times; -vv for "
+                    "details",
                     unit));
 }
 
@@ -764,7 +780,7 @@ int run_cli(int argc, char const* const* argv) {
         command_line.emplace_back(argv[i]);
     }
     try {
-        set_log_level(cfg.verbosity);
+        frost::app::setup_logging(cfg.verbosity);
         if (cfg.dedisp.device != dmt::Backend::kCPU &&
             cfg.dedisp.nthreads > 1) {
             spdlog::warn("Backend {} ignores nthreads ({}); using 1 host "
@@ -810,7 +826,7 @@ int run_cli(int argc, char const* const* argv) {
             const auto capacity =
                 frost::pipeline::resolve_search_capacity(cfg, source);
             if (capacity != requested) {
-                spdlog::info(
+                spdlog::debug(
                     "Sub-band search: global candidate capacity {} (the DM "
                     "rows of {} planes x {} per DM), so no plane's brightest "
                     "detections are dropped globally",
@@ -827,13 +843,6 @@ int run_cli(int argc, char const* const* argv) {
             // clearly, instead of being OOM-killed with no message.
             memory =
                 frost::pipeline::check_memory(cfg, source, gulp_is_default);
-            if (memory.subband_floor) {
-                spdlog::info("Sub-band search: nsamps_gulp {} instead of {} "
-                             "(the default is heavy for this memory pool; at "
-                             "least the dispersion delay and four calibration "
-                             "windows); set --nsamps-gulp to override",
-                             cfg.nsamps_gulp, memory.gulp_requested);
-            }
             if (memory.lowered) {
                 spdlog::warn(
                     "Default nsamps_gulp {} does not fit; using {} ({} memory "
@@ -860,18 +869,18 @@ int run_cli(int argc, char const* const* argv) {
                     gib(memory.host_estimate.input_bytes),
                     gib(memory.host_estimate.rfi_bytes));
             }
-            spdlog::info(
+            spdlog::debug(
                 "Memory components (MiB): input {:.1f}, RFI {:.1f}, "
                 "FDMT/search {:.1f}, postprocess {:.1f}, reserve {:.1f}",
                 mib(memory.estimate.input_bytes),
                 mib(memory.estimate.rfi_bytes), mib(memory.estimate.fdmt_bytes),
                 mib(memory.estimate.postprocess_bytes),
                 mib(memory.estimate.reserve_bytes));
-            spdlog::info("Estimated {} memory {:.2f} GiB (nsamps_gulp {})",
-                         memory.device_memory ? "device" : "host",
-                         gib(memory.estimate.total_bytes), cfg.nsamps_gulp);
+            spdlog::debug("Estimated {} memory {:.2f} GiB (nsamps_gulp {})",
+                          memory.device_memory ? "device" : "host",
+                          gib(memory.estimate.total_bytes), cfg.nsamps_gulp);
             if (memory.device_memory) {
-                spdlog::info(
+                spdlog::debug(
                     "Estimated host memory {:.2f} GiB of {:.2f} GiB available "
                     "(input {:.1f}, host RFI {:.1f}, plan and candidates "
                     "{:.1f}, postprocess {:.1f} MiB)",
@@ -884,30 +893,30 @@ int run_cli(int argc, char const* const* argv) {
             }
         }
         if (!memory.search_path.empty()) {
-            spdlog::info(
+            spdlog::debug(
                 "FDMTBoxcar plan: {} path, chunk {} samples, "
                 "search latency {} samples ({:.2f} s)",
                 memory.search_path, memory.search_chunk, memory.search_latency,
                 static_cast<double>(memory.search_latency) * source.tsamp());
         }
-        if (cfg.verbosity >= 1) {
-            // A few seconds on wide bands: only when asked for (-v).
+        if (cfg.verbosity >= 2) {
+            // A few seconds on wide bands: only when asked for (-vv).
             try {
                 const auto minimum =
                     frost::pipeline::minimum_memory(cfg, source);
-                spdlog::info(
+                spdlog::debug(
                     "Smallest --memory-mib for nsamps_gulp {}: {} (frost "
                     "{:.1f} MiB, FDMTBoxcar {:.1f} MiB, {} path, chunk {})",
                     cfg.nsamps_gulp, minimum.memory_mib,
                     mib(minimum.owned_bytes), mib(minimum.engine_bytes),
                     minimum.search_path, minimum.search_chunk);
             } catch (const std::exception& e) {
-                spdlog::info("Smallest --memory-mib not available: {}",
-                             e.what());
+                spdlog::debug("Smallest --memory-mib not available: {}",
+                              e.what());
             }
         }
         // A component budget is computed without constructing an FDMT engine.
-        const auto label = input_label(cfg.input);
+        const auto label = frost::app::input_label(cfg.input);
         if (cfg.output.provenance) {
             provenance.emplace(std::filesystem::path(cfg.output.output_dir) /
                                    "run.toml",
@@ -916,28 +925,19 @@ int run_cli(int argc, char const* const* argv) {
         }
         frost::pipeline::Pipeline pipeline(cfg, source);
 
-        frost::SizeType total_read = 0;
-        frost::SizeType gulp_count = 0;
-        while (const auto nsamps_read = pipeline.execute()) {
-            total_read += nsamps_read;
-            ++gulp_count;
+        const auto& profile = pipeline.profile();
+        frost::app::log_plan(cfg, source, memory, profile);
+        frost::app::Progress progress("Gulp");
+        while (pipeline.execute() != 0) {
+            progress.log(frost::app::totals(profile));
         }
-        if (total_read == 0) {
+        if (profile.samples_read == 0) {
             // A header with no complete sample row (truncated file) or a
             // ring that closed at once is a failed run, not an empty search.
             throw std::runtime_error(
                 fmt::format("input contained no complete samples: {}", label));
         }
-        fmt::print("frost: read {} sample(s) in {} gulp(s) and searched {} "
-                   "from {}\n",
-                   total_read, gulp_count, pipeline.nsamps_processed(), label);
-        if (provenance) {
-            provenance->execute("complete", pipeline.profile());
-        }
-        if (cfg.verbosity > 0) {
-            fmt::print("{}",
-                       frost::pipeline::format_run_profile(pipeline.profile()));
-        }
+        finish_run(profile, cfg, provenance);
     } catch (const std::exception& e) {
         if (provenance) {
             record_failed_provenance(*provenance, e.what());

@@ -196,22 +196,15 @@ dmt::algorithms::FDMTBoxcar make_search(const config::PipelineConfig& cfg,
 }
 
 void log_dm_grid(const config::DedispConfig& cfg,
-                 const psrio::BlockSource& source,
                  const dmt::plans::FDMTPlan& plan) {
     const auto& dms      = plan.get_dm_grid_final();
     const double chan_dm = plan.get_chan_dm();
-    const auto refdm     = source.refdm();
-    spdlog::info(
+    spdlog::debug(
         "{} DM trials from {:.3f} to {:.3f} (S/N loss {:g}); coherent DM "
         "{:g}{}",
         dms.size(), dms.empty() ? 0.0F : dms.front(),
         dms.empty() ? 0.0F : dms.back(), cfg.dm_max_snr_loss, chan_dm,
         cfg.coherent_dm ? "" : " (auto)");
-    if (cfg.coherent_dm && *cfg.coherent_dm == 0.0F && refdm && *refdm != 0.0) {
-        spdlog::info("The input was coherently dedispersed to DM {:g}; "
-                     "--coherent-dm auto models it",
-                     *refdm);
-    }
 }
 
 // Warn when a wide zero-DM broad-band boxcar spans a large fraction of the
@@ -315,16 +308,16 @@ public:
             m_prefetch.emplace(source, m_block, m_stride, m_cfg.async_io,
                                io_threads);
         }
-        spdlog::info("device {}; nthreads {}; FDMTBoxcar search; rfi={}{}",
-                     dmt::to_string(m_exec.backend), m_exec.nthreads,
+        spdlog::debug("device {}; nthreads {}; FDMTBoxcar search; rfi={}{}",
+                      dmt::to_string(m_exec.backend), m_exec.nthreads,
 #ifdef FROST_ENABLE_GPU
-                     m_device_rfi ? "device" : "host",
-                     m_raw_prefetch ? "; psrfits=gpu-raw" : ""
+                      m_device_rfi ? "device" : "host",
+                      m_raw_prefetch ? "; psrfits=gpu-raw" : ""
 #else
-                     "host", ""
+                      "host", ""
 #endif
         );
-        log_dm_grid(m_cfg.dedisp, source, m_engine.get_plan());
+        log_dm_grid(m_cfg.dedisp, m_engine.get_plan());
         warn_wide_broad_boxcar(m_cfg, source, m_static_mask);
         m_active_fdmt_mask = m_static_mask;
         if (m_df < 0.0) {
@@ -347,14 +340,14 @@ public:
         }
         const auto engine_memory        = m_engine.get_memory_usage();
         m_profile.engine_reported_bytes = engine_memory.total();
-        spdlog::info("FDMTBoxcar allocated {:.1f} MiB of {} memory ({:.1f} "
-                     "MiB more on the host), chunk {} samples, search "
-                     "latency {} samples",
-                     static_cast<double>(engine_memory.budgeted()) / 1048576.0,
-                     m_exec.backend == dmt::Backend::kCPU ? "host" : "device",
-                     static_cast<double>(engine_memory.host) / 1048576.0,
-                     m_engine.get_chunk_nsamps(),
-                     m_engine.get_search_latency());
+        spdlog::debug("FDMTBoxcar allocated {:.1f} MiB of {} memory ({:.1f} "
+                      "MiB more on the host), chunk {} samples, search "
+                      "latency {} samples",
+                      static_cast<double>(engine_memory.budgeted()) / 1048576.0,
+                      m_exec.backend == dmt::Backend::kCPU ? "host" : "device",
+                      static_cast<double>(engine_memory.host) / 1048576.0,
+                      m_engine.get_chunk_nsamps(),
+                      m_engine.get_search_latency());
         for (const auto& plane : m_engine.get_search_plans()) {
             m_profile.planes.push_back({.subband_level = plane.subband_level,
                                         .subband_idx   = plane.subband_idx,
@@ -419,12 +412,8 @@ private:
                 p.dropped_per_dm += c.dropped_per_dm;
             }
         }
-        if (result.overflowed() && !m_overflow_warned) {
-            spdlog::warn(
-                "FDMTBoxcar candidate capacity exceeded: dropped {} per DM "
-                "and {} globally (the brightest of the narrow and of the wide "
-                "widths were kept)",
-                result.dropped_per_dm, result.dropped_global);
+        if (result.dropped_global > 0 && !m_overflow_warned) {
+            engine::warn_gulp_limit(m_cfg.search);
             m_overflow_warned = true;
         }
         // Host results are synchronous; device results were copied back
@@ -449,25 +438,7 @@ private:
         write_candidates(all);
         m_profile.write_s += seconds_since(t);
         m_profile.candidates += all.size();
-    }
-
-    // Planes that lost detections to the capacity, so a starved sub-band
-    // plane shows in -v output.
-    void log_plane_drops() const {
-        if (m_profile.planes.size() < 2) {
-            return;
-        }
-        for (const auto& p : m_profile.planes) {
-            if (p.dropped_global == 0 && p.dropped_per_dm == 0) {
-                continue;
-            }
-            spdlog::info("Plane {}.{}{} ({:.2f}-{:.2f} MHz): {} of {} "
-                         "detections dropped ({} per DM, {} globally)",
-                         p.subband_level, p.subband_idx,
-                         p.staggered ? " staggered" : "", p.f_low_mhz,
-                         p.f_high_mhz, p.dropped_global + p.dropped_per_dm,
-                         p.detected, p.dropped_per_dm, p.dropped_global);
-        }
+        engine::note_best(m_profile, all, m_dt);
     }
 
     void flush() {
@@ -483,7 +454,6 @@ private:
         m_profile.dedisp_s += seconds_since(t);
         publish(result, true);
         m_flushed = true;
-        log_plane_drops();
         if (m_profile.samples_read > 0 && m_profile.samples_searched == 0 &&
             m_profile.candidates == 0) {
             spdlog::warn("Cold prefix of {} samples left nothing to search: "

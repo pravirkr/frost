@@ -815,9 +815,9 @@ TEST_CASE("fused search warns once on candidate truncation", "[pipeline]") {
     const LogCapture capture;
     const auto path     = run_to_dir(cfg, fil, dir / "out");
     const auto warnings = capture.text();
-    const auto first    = warnings.find("candidate capacity exceeded");
+    const auto first    = warnings.find("only the brightest are kept");
     REQUIRE(first != std::string::npos);
-    CHECK(warnings.find("candidate capacity exceeded", first + 1) ==
+    CHECK(warnings.find("only the brightest are kept", first + 1) ==
           std::string::npos);
     const auto rows = read_cand(path);
     REQUIRE_FALSE(rows.empty());
@@ -872,7 +872,7 @@ TEST_CASE("the profile counts candidates per searched plane",
     CHECK(std::ranges::count_if(
               profile.planes, [](const auto& p) { return p.staggered; }) == 1);
     const auto text = frost::pipeline::format_run_profile(profile);
-    CHECK(text.find("drop/global") != std::string::npos);
+    CHECK(text.find("Detections") != std::string::npos);
 }
 
 TEST_CASE("the CPU's 8-bit waterfall counts as input memory", "[pipeline]") {

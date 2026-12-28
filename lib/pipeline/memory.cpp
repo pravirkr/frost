@@ -547,7 +547,7 @@ public:
             const SizeType host_side =
                 exec.backend == dmt::Backend::kCPU ? 0 : est.usage.host;
             out.fits           = true;
-            out.search_path    = path_name(est.search_path);
+            out.search_path    = est.selected_path;
             out.search_chunk   = est.chunk_nsamps;
             out.search_latency = static_cast<SizeType>(est.search_latency);
             finish(out, gulp, own, selected,
@@ -578,7 +578,7 @@ public:
             dmt::algorithms::kFDMTAutoFuse, 0, m_kill_mask);
         out.owned_bytes     = owned(gulp);
         out.engine_bytes    = est.max_memory_bytes;
-        out.search_path     = path_name(est.search_path);
+        out.search_path     = est.selected_path;
         out.search_chunk    = est.chunk_nsamps;
         const SizeType need = saturating_add(out.owned_bytes, out.engine_bytes);
         // Smallest pool with pool - pool / 10 >= need.
@@ -601,10 +601,6 @@ private:
             exec.backend = dmt::Backend::kCPU;
         }
         return exec;
-    }
-
-    static std::string path_name(const std::string& path) {
-        return path.empty() ? std::string("tree") : path;
     }
 
     // frost's own components in the selected pool (no FDMTBoxcar).

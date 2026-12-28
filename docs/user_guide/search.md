@@ -31,7 +31,7 @@ be finer to keep it:
 
 - `--coherent-dm DM` tells frost the DM the channels were dedispersed to,
   and `--coherent-dm auto` reads it from the input. The default is 0,
-  which treats the data as ordinary filterbank data. With `-v`, frost logs the
+  which treats the data as ordinary filterbank data. With `-v`, frost prints the
   input's value when it records one and the option is 0. Some recorders leave
   the header field empty: check `coherent_dm` in `run.toml` or the log, and
   give the DM yourself if so.
@@ -123,8 +123,10 @@ Two limits bound the memory used for detections:
   all planes. A sub-band search raises it, so that it never drops what the
   first limit kept.
 
-When a gulp produces more, the brightest detections are kept and frost warns
-once with the counts. Half of the slots of each DM trial are reserved for
+When a gulp produces more, the brightest detections are kept. A bright burst
+or RFI fills the first limit in most searches, so what it drops is only
+counted, in `run.toml` and at `-vv`; frost warns once when the second one drops
+detections. Half of the slots of each DM trial are reserved for
 narrow widths (`width^2 <= boxcar_max`) and half for wide ones, and unused
 slots are lent across, so wide RFI cannot crowd out narrow bursts.
 

@@ -27,7 +27,7 @@ The coherent search of raw voltages is a subcommand with its own options: see
 | `-h`, `--help` | | | Print the options and exit. |
 | `--version` | | | Print the version, source revisions and build settings, and exit. |
 | `--config FILE` | | | Load settings from a TOML file. Command-line options override it. |
-| `-v`, `--verbose` | warnings only | `verbosity` | `-v` logs the plan and memory, and prints the stage profile at the end; `-vv` also logs the RFI counts, RFI timings and candidates of every gulp. |
+| `-v`, `--verbose` | warnings only | `verbosity` | `-v` logs the plan and a line per gulp, and prints the stage times; `-vv` also logs memory details, and the RFI counts, RFI timings and candidates of every gulp. |
 | `--benchmark` | | | Run the fixed synthetic benchmark and print its profile. |
 
 ## Input

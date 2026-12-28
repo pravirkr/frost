@@ -16,7 +16,7 @@
 #      psrdada target, so PSRIO_WITH_HDF5 and PSRIO_WITH_PSRDADA stay off
 #      (the latter looks up a system libpsrdada, not this build's target).
 #   5. dmt (FDMT) is a CPM-pinned C++ library. Its own build-only fmt fetch
-#      reuses the package above when the versions match; dmt 0.9 has no
+#      reuses the package above when the versions match; dmt has no
 #      spdlog dependency and installs no fmt.
 #=============================================================================
 
@@ -63,7 +63,7 @@ if(NOT TARGET spdlog::spdlog_header_only)
   message(FATAL_ERROR "spdlog::spdlog_header_only target not available after CPM setup.")
 endif()
 
-# dmt (FDMT and analytical boxcar search), pinned to v0.9.5: device-only GPU
+# dmt (FDMT and analytical boxcar search), pinned to v0.10.0: device-only GPU
 # memory budget with unified MemoryBudgetError, kill masks without a staging
 # copy, chan_dm plans, generate_dm_grid(), FDMTBoxcar::estimate_memory() and
 # estimate_minimum_memory(), OverflowPolicy::kKeepBrightestByWidth,
@@ -79,8 +79,8 @@ endif()
 unset(DMT_CUDA CACHE)
 # Development checkouts are opt-in: -DCPM_dmt_SOURCE=/path/to/dmt.
 # An adjacent checkout must not silently replace the pinned dependency.
-set(FROST_DMT_REVISION v0.9.5)
-set(FROST_DMT_VERSION 0.9.5)
+set(FROST_DMT_REVISION v0.10.0)
+set(FROST_DMT_VERSION 0.10.0)
 CPMAddPackage(
   NAME dmt
   VERSION ${FROST_DMT_VERSION}
@@ -152,11 +152,11 @@ endif()
 # 3. Header-only CPM dependencies (build-time only)
 # -----------------------------------------------------------------------
 
-# psrio shares fmt and the GCC 11 baseline with dmt. Pinned to v0.7.5
+# psrio shares fmt and the GCC 11 baseline with dmt. Pinned to v0.7.6
 # (GUPPI RAW baseband streaming, multi-bank stitching, channel selection,
 # raw PSRFITS read_raw()/RawCalibration streaming and ReadAhead meta_cell).
-set(FROST_PSRIO_REVISION v0.7.5)
-set(FROST_PSRIO_VERSION 0.7.5)
+set(FROST_PSRIO_REVISION v0.7.6)
+set(FROST_PSRIO_VERSION 0.7.6)
 CPMAddPackage(
   NAME psrio
   VERSION ${FROST_PSRIO_VERSION}

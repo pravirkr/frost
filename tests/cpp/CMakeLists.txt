@@ -65,8 +65,10 @@ function(frost_add_test_suite target suite)
   target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(
     ${target}
-    PRIVATE frost::frost
+    PRIVATE # First: the include directory of an environment that provides HDF5 or
+            # FFTW may hold another Catch2, which must not shadow this one.
             Catch2::Catch2WithMain
+            frost::frost
             ${FROST_COMPILE_OPTIONS}
             tomlplusplus
             OpenMP::OpenMP_CXX
