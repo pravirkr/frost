@@ -338,7 +338,8 @@ public:
         } else
 #endif
         {
-            m_input_bytes = m_block * m_stride * (m_cfg.async_io ? 2 : 1);
+            m_input_bytes = (m_block * m_stride * (m_cfg.async_io ? 2 : 1)) +
+                            detail::host_read_scratch_bytes(source, m_block);
             m_profile.input_reserved_bytes = m_input_bytes;
         }
         const auto engine_memory        = m_engine.get_memory_usage();
@@ -715,7 +716,7 @@ private:
     std::vector<uint8_t> m_static_mask, m_fdmt_mask, m_active_fdmt_mask;
     // Host 8-bit codes of the waterfall (--waterfall-nbits 8 on the CPU).
     std::vector<uint8_t> m_codes;
-    SizeType m_input_bytes = 0; // gulp buffers, without m_codes
+    SizeType m_input_bytes = 0; // gulp and read buffers, without m_codes
     dmt::algorithms::FDMTBoxcar m_engine;
     search::CandidatePostprocessPlan m_postprocess;
 #ifdef FROST_ENABLE_GPU

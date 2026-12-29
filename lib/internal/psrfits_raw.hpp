@@ -30,6 +30,28 @@ inline bool is_psrfits_source(const psrio::BlockSource& source) noexcept {
     return source.target<SearchStream>() != nullptr;
 }
 
+// Samples to ask of read_block() at a time for a block of `block`. psrio
+// decodes a PSRFITS request into a float buffer of the same length before it
+// copies it out, so long blocks are read in pieces.
+inline SizeType host_read_samples(const psrio::BlockSource& source,
+                                  SizeType block) {
+    const auto stride = static_cast<SizeType>(source.bytes_per_sample());
+    if (!is_psrfits_source(source) || stride == 0) {
+        return block;
+    }
+    return std::min(block,
+                    std::max<SizeType>(kPsrfitsRawChunkBytes / stride, 1));
+}
+
+// Bytes of that buffer, which psrio holds next to the caller's.
+inline SizeType host_read_scratch_bytes(const psrio::BlockSource& source,
+                                        SizeType block) {
+    return is_psrfits_source(source)
+               ? host_read_samples(source, block) *
+                     static_cast<SizeType>(source.bytes_per_sample())
+               : 0;
+}
+
 inline std::optional<psrio::formats::psrfits::RawLayout>
 psrfits_raw_layout(const psrio::BlockSource& source) {
     using psrio::formats::psrfits::SearchStream;

@@ -22,6 +22,10 @@ the library API.
 
 ### Fixed
 
+- PSRFITS samples that are read on the host (all but 8- and 16-bit on a GPU,
+  and every CPU run) took a third gulp of host memory, which the memory check
+  did not count, so that a run of several beams could exceed the memory of
+  its job. They are now read 64 MiB at a time, and that is counted.
 - A sub-band search held the candidates of a narrow top band for a DM range
   far beyond `--dm-max`, up to minutes on ultra-wide bands. They are now
   written as soon as no other band can still report the same event.

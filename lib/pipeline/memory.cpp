@@ -195,16 +195,19 @@ std::string gib(SizeType bytes) {
 
 // frost's own buffers in host memory for a CPU run at cfg.nsamps_gulp, without
 // FDMTBoxcar: input, RFI and post-processing with the cutouts. GulpPrefetch
-// uses two buffers with prefetch, one synchronously.
+// uses two buffers with prefetch, one synchronously, next to the reader's own
+// (`read_scratch_bytes`).
 MemoryEstimate host_owned(const config::PipelineConfig& cfg,
                           SizeType nchans,
                           SizeType bytes_per_sample,
+                          SizeType read_scratch_bytes,
                           SizeType rfi_scratch_bytes,
                           SizeType cutout_bytes) {
     MemoryEstimate out;
-    out.input_bytes =
+    out.input_bytes = saturating_add(
         saturating_mul(saturating_mul(cfg.async_io ? 2 : 1, bytes_per_sample),
-                       cfg.nsamps_gulp);
+                       cfg.nsamps_gulp),
+        read_scratch_bytes);
     // --waterfall-nbits 8: the codes FDMTBoxcar reads, next to the float.
     if (cfg.search.waterfall_nbits == 8) {
         out.input_bytes = saturating_add(
@@ -350,7 +353,12 @@ MemoryEstimate gpu_host_estimate(const config::PipelineConfig& cfg,
     } else {
         const SizeType raw_per_sample =
             saturating_mul(cfg.async_io ? 2 : 1, source.bytes_per_sample());
-        est.input_bytes = saturating_mul(raw_per_sample, gulp);
+        const SizeType scratch = detail::host_read_scratch_bytes(source, gulp);
+        est.input_bytes =
+            saturating_add(saturating_mul(raw_per_sample, gulp), scratch);
+        if (detail::host_read_scratch_bytes(source, gulp + 1) == scratch) {
+            fixed_input = scratch;
+        }
     }
     // RFI runs on the device; the host keeps only the downloaded reductions
     // (per-sample series and flags, chunk tables, and per window and channel
@@ -626,7 +634,8 @@ private:
             m_threads);
         return host_owned(trial, m_nchans,
                           static_cast<SizeType>(m_source.bytes_per_sample()),
-                          rfi, output::estimate_cutout_memory(trial, m_source));
+                          detail::host_read_scratch_bytes(m_source, gulp), rfi,
+                          output::estimate_cutout_memory(trial, m_source));
     }
 
     // Totals: frost's components with 10% headroom plus FDMTBoxcar's exact

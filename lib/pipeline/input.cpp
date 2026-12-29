@@ -30,9 +30,7 @@
 
 #include "lib/internal/hdf5_lock.hpp"
 #include "lib/internal/prefetch.hpp"
-#ifdef FROST_ENABLE_GPU
 #include "lib/internal/psrfits_raw.hpp"
-#endif
 
 namespace frost::pipeline {
 
@@ -416,6 +414,8 @@ public:
          std::vector<SizeType> starts)
         : m_source(&source),
           m_block(block),
+          m_stride(stride),
+          m_piece(detail::host_read_samples(source, block)),
           m_schedule(std::move(starts)),
           m_hdf5(detail::is_hdf5_source(source)),
           m_bufs{std::vector<uint8_t>(block * stride),
@@ -446,12 +446,24 @@ private:
         if (!m_schedule.advance(*m_source)) {
             return 0;
         }
-        return static_cast<SizeType>(m_source->read_block(
-            m_block, std::as_writable_bytes(std::span(m_bufs[slot]))));
+        const auto out = std::as_writable_bytes(std::span(m_bufs[slot]));
+        SizeType done  = 0;
+        while (done < m_block) {
+            const SizeType want = std::min(m_piece, m_block - done);
+            const auto got      = static_cast<SizeType>(m_source->read_block(
+                want, out.subspan(done * m_stride, want * m_stride)));
+            done += got;
+            if (got < want) {
+                break; // the end of the data
+            }
+        }
+        return done;
     }
 
     psrio::BlockSource* m_source = nullptr;
     SizeType m_block             = 0;
+    SizeType m_stride            = 0;
+    SizeType m_piece             = 0; // samples per read_block()
     GulpSchedule m_schedule;
     bool m_hdf5 = false;
     std::array<std::vector<uint8_t>, 2> m_bufs;

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <span>
@@ -15,6 +16,8 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <psrio/block_source.hpp>
 #include <psrio/formats/memory.hpp>
+
+#include <frost/pipeline/input.hpp>
 
 #include "lib/internal/prefetch.hpp"
 #include "lib/internal/psrfits_raw.hpp"
@@ -120,6 +123,38 @@ TEST_CASE("a read error reaches the caller of the prefetcher", "[input]") {
         frost::pipeline::GulpPrefetch reader(source, 16, 4, async, 1);
         CHECK(reader.next().nread == 16);
         CHECK_THROWS_WITH(reader.next(), "disk gone");
+    }
+}
+
+TEST_CASE("a long PSRFITS gulp read in pieces is the same block",
+          "[input][psrfits]") {
+    const auto dir = frost::test::unique_temp_dir("prefetch_pieces");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans        = 4096;
+    spec.nsamps        = 6000;
+    const auto samples = frost::testing::fake_samples(spec, {});
+    frost::config::InputConfig input;
+    input.files = {frost::testing::write_fake_psrfits((dir / "obs.sf").string(),
+                                                      spec, samples, 250, 0.0)};
+    auto whole  = frost::pipeline::open_input(input);
+    const SizeType stride     = whole.bytes_per_sample();
+    constexpr SizeType kBlock = 5000;
+    const SizeType piece =
+        frost::pipeline::detail::host_read_samples(whole, kBlock);
+    REQUIRE(piece == 4096); // 64 MiB of 4096 float32 channels
+    std::vector<std::byte> want(spec.nsamps * stride);
+    REQUIRE(whole.read_block(spec.nsamps, want) == spec.nsamps);
+
+    for (const bool async : {false, true}) {
+        INFO("async " << async);
+        auto source = frost::pipeline::open_input(input);
+        frost::pipeline::GulpPrefetch reader(source, kBlock, stride, async, 1);
+        for (const SizeType first : {SizeType{0}, kBlock}) {
+            const auto gulp = reader.next();
+            REQUIRE(gulp.nread == std::min(kBlock, spec.nsamps - first));
+            CHECK(std::memcmp(gulp.data, want.data() + (first * stride),
+                              gulp.nread * stride) == 0);
+        }
     }
 }
 
