@@ -168,3 +168,81 @@ sub-band; `mjd_top` is at the top of the full band. `dm_opt` and `snr_opt` are
 -1, as in files that `your` has not optimised. This layout suits up to about a
 thousand candidates; many small files are slow to write and a burden on shared
 file systems.
+
+## Plots
+
+The [Python tools](../getting_started/installation.md#python-tools) read all
+of these files. Each command takes a manifest, `.h5` files of either layout, a
+directory of them (`--recursive` for its subdirectories) or a CSV catalogue: a
+table whose rows name a file (`h5_path`) or a row of one (`shard` and
+`shard_idx`), such as those that `frost-fetch` and `frost-view` write.
+
+```bash
+frost-plot show out/candidates_cutouts.manifest --index 0 --save first.png
+frost-plot batch out/candidates_cutouts.manifest --out-dir plots \
+           --snr-min 8 --top 200 --html-gallery
+```
+
+A plot shows the planes with
+
+- the pulse profile, and the window the spectrum is taken from;
+- the spectrum in and outside the pulse. A line that is there all the time
+  stands out in the second;
+- the masked channels. Pixels without data are grey;
+- the S/N against DM, measured along the bow-tie, and what a dispersed pulse
+  of the same width and band would give (dashed; Cordes & McLaughlin 2003).
+  Broad-band RFI is much flatter than that;
+- the full band, with a bar on its right edge along the band of the other
+  panels.
+
+When the DM-time plane has a longer time bin, its time axis is longer too, and
+says so. `batch` chooses by S/N, DM, beam and sub-band, by FETCH score
+(`--fetch-csv` with `--prob-min` or `--min-votes`), by label (`--labels-db`
+with `--labels real,ambiguous`) and by a repeater's DM (`--repeat-dm 411.1`,
+within 5%). `--html-gallery` adds `gallery.html`, a page of thumbnails to sort.
+`--workers` sets the number of processes. `frost-plot batch --help` lists
+everything.
+
+## Sorting candidates
+
+```bash
+frost-view out/candidates_cutouts.manifest
+```
+
+opens the candidates in a browser at `http://localhost:8765`, to be sorted into
+real, RFI and ambiguous with the keys `1`, `2` and `3`. `?` lists the other
+keys. On a remote machine, run the `ssh -N -L` command it prints on your own
+computer first; it only accepts connections from its own machine.
+
+Labels and notes are stored at once in `frost_labels.sqlite` beside the input
+(`--labels-db` for another place), by candidate name, so a later session goes
+on where the last one stopped. The CSV link exports them, for
+`frost-plot batch --labels-csv` and `frost-fetch unpack --labels-csv`.
+
+`S` saves the plot of a candidate, in the colour map on screen, to
+`frost_plots` beside the input, or to `--png-out-dir`.
+
+Files that other programs made may not record the edges of the whole band. A
+CSV catalogue can give them, in MHz, as `full_f_low` and `full_f_high`.
+
+`--fetch-csv` adds FETCH scores to filter and sort by. `--png-dir DIR` sorts a
+directory of PNG plots of any program instead.
+
+## FETCH
+
+`frost-fetch` runs [FETCH](https://github.com/devanshkv/fetch) on whole cutout
+files, without a file per candidate, in a Python environment that has it:
+
+```bash
+frost-fetch predict out/candidates_cutouts.manifest --models a b c \
+            --out-dir fetch --export-accepted
+```
+
+It writes `results_a.csv` and so on as FETCH does, and `fetch_summary.csv` with
+all probabilities and the number of models that accept each candidate
+(`votes`). `--export-accepted` also writes candidates with at least
+`--min-votes` votes to files of their own. Make the cutouts with
+`--cutout-dmt-span fetch`, the DM axis FETCH was trained on.
+
+`frost-fetch unpack` writes chosen candidates to per-candidate files for other
+tools (`--top`, `--snr-min`, `--labels-csv`).

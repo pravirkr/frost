@@ -50,6 +50,7 @@ docs/
   index.md, getting_started/,   user documentation of the frost CLI
   user_guide/, reference/
   logo-src/make_logo.py         logo generator; writes _static/logo/
+python/                         frost-tools: plots, viewer and FETCH for cutout files
 environment.yml                 conda environment with the system dependencies
 CHANGELOG.md                    release notes (Keep a Changelog)
 CITATION.cff                    software citation
@@ -105,7 +106,8 @@ lookup tables). Do not hand-optimise code that is not hot.
   search. No
   Python bindings or Python dependency; building, testing and running
   frost never need Python. The documentation build and the logo generator
-  (`docs/logo-src/make_logo.py`) are the only exceptions.
+  (`docs/logo-src/make_logo.py`) are the only exceptions. `python/` is a
+  separate package that only reads cutout files (see "Python tools").
 - A new stage has its public header in `include/frost/<domain>/`, backend-
   neutral code in `lib/<domain>/`, and `lib/cpu/<name>_cpu.cpp` /
   `lib/cuda/<name>_cuda.cu` when needed.
@@ -270,6 +272,26 @@ cmake --preset cpu && cmake --build --preset cpu && ctest --preset cpu
   (clang-format 23.1.1). clang-tidy 23 runs from the `ci-tidy` preset
   (`scripts/ci_static_analysis.sh`); every suppression names a check and
   gives a reason.
+
+## Python tools
+
+`python/` holds `frost-tools`, a pure-Python package with its own version,
+installed on its own (`pip install ./python`). CMake and CTest do not know of
+it.
+
+- It works on frost's files and never calls frost or its library. A change to
+  the cutout files (`lib/output/cutout_hdf5.cpp`) updates
+  `python/src/frost_tools/schema.py` and the files its tests write
+  (`python/tests/conftest.py`).
+- Only `schema.py` knows how files are laid out. `analytics.py` computes every
+  curve, for `frost-plot` and `frost-view` alike.
+- It needs numpy, h5py, matplotlib and scipy, nothing else. pygedm is optional.
+  tensorflow and FETCH are imported only by `frost-fetch predict`.
+- `frost-view` is the standard library's HTTP server and one HTML file
+  without a build step, and listens on the loopback address only.
+- Test it with `pytest python/tests`. CI runs those marked `core`, on the oldest
+  supported Python and only when `python/` changes
+  (`.github/workflows/python.yml`).
 
 ## Documentation
 

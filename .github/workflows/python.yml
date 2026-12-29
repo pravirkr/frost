@@ -1,0 +1,38 @@
+name: Python tools
+
+on:
+  push:
+    branches: [main]
+    paths: ["python/**", ".github/workflows/python.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["python/**", ".github/workflows/python.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10" # the oldest supported
+          cache: pip
+          cache-dependency-path: python/pyproject.toml
+      - name: Install
+        run: pip install "./python[test]"
+      # The short set; run all of them with `pytest python/tests`. A new
+      # warning of a dependency does not fail it.
+      - name: Test
+        run: pytest -m core -W default python/tests

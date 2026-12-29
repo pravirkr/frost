@@ -19,6 +19,10 @@ the library API.
   `--cutout-layout per-candidate` writes one file per candidate. See the
   Cutouts page of the user guide.
 - `run.toml` records the cutouts of a run as `cutout_*`.
+- Python tools for the cutout files, in `python/` (`pip install ./python`):
+  `frost-plot` draws diagnostic plots, `frost-view` sorts candidates into
+  real, RFI and ambiguous in a browser, and `frost-fetch` runs FETCH on whole
+  cutout files.
 
 ### Fixed
 

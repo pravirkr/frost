@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>frost-view</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: dark;
+  --surface: #191919; --raised: #232323; --line: #3a3a3a;
+  --ink: #efefef; --muted: #9c9c9c; --accent: #338ced;
+  --real: #0aac23; --rfi: #eb6263; --ambiguous: #d28e05;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --surface: #ffffff; --raised: #f4f4f4; --line: #d9d9d9;
+  --ink: #191919; --muted: #666666; --accent: #257de0;
+  --real: #008a17; --rfi: #ec4647; --ambiguous: #f2a600;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; height: 100vh; display: grid; overflow: hidden;
+  grid: auto 1fr / 300px 1fr 330px;
+  background: var(--surface); color: var(--ink);
+  font: 13px/1.4 system-ui, sans-serif;
+}
+header {
+  grid-column: 1 / -1; display: flex; gap: 14px; align-items: center;
+  padding: 6px 12px; border-bottom: 1px solid var(--line);
+}
+header .grow { flex: 1; }
+#about, #counts { white-space: pre; }
+#progress { width: 160px; height: 6px; background: var(--line); border-radius: 3px; }
+#progress div { height: 100%; width: 0; background: var(--accent); border-radius: 3px; }
+button, select, input, textarea {
+  font: inherit; color: inherit; background: var(--raised);
+  border: 1px solid var(--line); border-radius: 4px; padding: 3px 6px;
+}
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+kbd {
+  font: 11px ui-monospace, monospace; border: 1px solid var(--line);
+  border-radius: 3px; padding: 0 4px; color: var(--muted);
+}
+aside { display: flex; flex-direction: column; min-height: 0; }
+#left { border-right: 1px solid var(--line); }
+#right { border-left: 1px solid var(--line); padding: 10px; gap: 10px; overflow: auto; }
+#filters {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 10px;
+  border-bottom: 1px solid var(--line);
+}
+label { display: flex; flex-direction: column; font-size: 11px; color: var(--muted); }
+label > * { color: var(--ink); font-size: 13px; width: 100%; }
+#shown { padding: 4px 10px; color: var(--muted); font-size: 12px; }
+#list { flex: 1; overflow-y: auto; position: relative; outline-offset: -2px; }
+#rows { position: absolute; left: 0; right: 0; top: 0; }
+.row {
+  height: 24px; padding: 0 10px; display: grid; align-items: center;
+  grid-template-columns: 12px 52px 66px 58px 1fr; gap: 4px;
+  font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap;
+}
+.row:hover { background: var(--raised); }
+.row.current { background: var(--accent); color: #fff; }
+.row span { text-align: right; }
+.dot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--muted); }
+.dot.real { background: var(--real); border-color: var(--real); }
+.dot.rfi { background: var(--rfi); border-color: var(--rfi); border-radius: 1px; }
+.dot.ambiguous { background: var(--ambiguous); border-color: var(--ambiguous); transform: rotate(45deg); border-radius: 0; }
+main { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 8px; }
+#name { font-weight: 600; overflow-wrap: anywhere; }
+#stage { flex: 1; min-height: 0; position: relative; }
+#stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#stage img { width: 100%; height: 100%; object-fit: contain; }
+#readout { height: 20px; color: var(--muted); font: 12px ui-monospace, monospace; }
+#badges { display: inline-flex; gap: 6px; margin-left: 8px; font-weight: 400; }
+#badges span { border: 1px solid var(--ambiguous); border-radius: 4px; padding: 0 5px; font-size: 12px; }
+#verdict { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+#verdict button { padding: 8px 0; white-space: nowrap; border-width: 2px; }
+#verdict button[aria-pressed="true"][data-label="real"] { border-color: var(--real); }
+#verdict button[aria-pressed="true"][data-label="rfi"] { border-color: var(--rfi); }
+#verdict button[aria-pressed="true"][data-label="ambiguous"] { border-color: var(--ambiguous); }
+#note { width: 100%; resize: vertical; }
+#facts { display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; margin: 0; font-size: 12px; }
+#facts dt { color: var(--muted); }
+#facts dd { margin: 0; overflow-wrap: anywhere; font-family: ui-monospace, monospace; }
+fieldset { border: 1px solid var(--line); border-radius: 4px; display: grid; gap: 6px; margin: 0; padding: 8px; }
+.check { flex-direction: row; gap: 6px; align-items: center; color: var(--ink); font-size: 13px; }
+.check input { width: auto; }
+#saveDir { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+#toast {
+  position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+  background: var(--raised); border: 1px solid var(--accent); padding: 6px 12px;
+  border-radius: 4px; max-width: 80vw; overflow-wrap: anywhere;
+}
+#toast.error { border-color: var(--rfi); }
+[hidden] { display: none !important; }
+dialog { background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; }
+dialog td { padding: 2px 10px 2px 0; }
+</style>
+</head>
+<body>
+<header>
+  <strong>frost-view</strong><span id="about"></span><span class="grow"></span>
+  <span id="counts" aria-live="polite"></span>
+  <div id="progress" title="labelled"><div></div></div>
+  <a id="export" href="/api/export.csv" style="color:inherit">CSV</a>
+  <button id="theme" type="button">Light</button>
+  <button id="helpButton" type="button">Keys <kbd>?</kbd></button>
+</header>
+<aside id="left">
+  <form id="filters">
+    <label>S/N from<input name="snr_min" type="number" step="any"></label>
+    <label>Beam<select name="beam"><option value="">all</option></select></label>
+    <label>DM from<input name="dm_min" type="number" step="any"></label>
+    <label>DM to<input name="dm_max" type="number" step="any"></label>
+    <label class="fetch">FETCH p from<input name="fetch_min" type="number" min="0" max="1" step="any"></label>
+    <label class="fetch">Votes from<input name="votes_min" type="number" min="0" step="1"></label>
+    <label>Label<select name="label">
+      <option value="">all</option><option value="unlabeled">unlabeled</option>
+      <option value="real">real</option><option value="rfi">RFI</option>
+      <option value="ambiguous">ambiguous</option></select></label>
+    <label>Sort by<select name="sort">
+      <option value="snr_best">S/N</option><option value="dm_best">DM</option>
+      <option value="width_ms">width</option><option value="mjd_top">time</option>
+      <option value="fetch_prob" class="fetch">FETCH p</option>
+      <option value="votes" class="fetch">votes</option>
+      <option value="index">file order</option></select></label>
+    <label>Order<select name="order"><option value="desc">descending</option>
+      <option value="asc">ascending</option></select></label>
+    <label>&nbsp;<button type="reset">Reset</button></label>
+  </form>
+  <div id="shown"></div>
+  <div id="list" tabindex="0" aria-label="Candidates"><div id="rows"></div></div>
+</aside>
+<main>
+  <div><span id="name"></span><span id="badges"></span></div>
+  <div id="stage"><canvas id="plot" role="img" aria-label="Diagnostic plots of the candidate"></canvas><img id="picture" alt="Plot of the candidate" hidden></div>
+  <div id="readout"></div>
+</main>
+<aside id="right">
+  <div id="verdict">
+    <button type="button" data-label="real">Real <kbd>1</kbd></button>
+    <button type="button" data-label="rfi">RFI <kbd>2</kbd></button>
+    <button type="button" data-label="ambiguous">Ambiguous <kbd>3</kbd></button>
+  </div>
+  <textarea id="note" rows="2" placeholder="Note (N)" aria-label="Note"></textarea>
+  <fieldset id="look"><legend>Display</legend>
+    <label>Contrast (C)<select id="clip"></select></label>
+    <label><span>Low <output id="lowText"></output></span><input id="low" type="range" min="-5" max="5" step="0.1" value="-2"></label>
+    <label><span>High <output id="highText"></output></span><input id="high" type="range" min="0.5" max="25" step="0.1" value="5"></label>
+    <label>Colours (M)<select id="cmap"></select></label>
+    <label class="check"><input id="theory" type="checkbox" checked>Dispersed-pulse curve (T)</label>
+    <label class="check" id="zeroRow"><input id="zero" type="checkbox" checked>DM 0 profile (Z)</label>
+    <button id="save" type="button">Save plot <kbd>S</kbd></button>
+    <div id="saveDir"></div>
+  </fieldset>
+  <dl id="facts"></dl>
+</aside>
+<div id="toast" role="status" hidden></div>
+<dialog id="help"><table>
+  <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd><td>Real, RFI, ambiguous; go to the next
+  <tr><td><kbd>0</kbd> <kbd>Backspace</kbd><td>Clear the label
+  <tr><td><kbd>→</kbd> <kbd>J</kbd> <kbd>Space</kbd><td>Next
+  <tr><td><kbd>←</kbd> <kbd>K</kbd><td>Previous
+  <tr><td><kbd>Shift</kbd>+<kbd>Space</kbd><td>Next without a label
+  <tr><td><kbd>C</kbd> <kbd>M</kbd><td>Contrast, colours
+  <tr><td><kbd>T</kbd> <kbd>Z</kbd><td>Dispersed-pulse curve, DM 0 profile
+  <tr><td><kbd>S</kbd><td>Save the frost-plot figure
+  <tr><td><kbd>N</kbd><td>Write a note (<kbd>Enter</kbd> saves, <kbd>Esc</kbd> leaves)
+  <tr><td><kbd>?</kbd><td>This list
+</table><form method="dialog"><button>Close</button></form></dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const LUT_HEX = {
+  inferno: "00000300000400000601000701010901010b02010e02021003021204031404031605041806041b07051d08061f0906210a07230b07260d08280e082a0f092d10092f120a32130a34140b36160b39170b3b190b3e1a0b401c0c431d0c451f0c47200c4a220b4c240b4e260b50270b52290b542b0a562d0a582e0a5a300a5c32095d34095f3509603709613909623b09643c09653e0966400966410967430a68450a69460a69480b6a4a0b6a4b0c6b4d0c6b4f0d6c500d6c520e6c530e6d550f6d570f6d58106d5a116d5b116e5d126e5f126e60136e62146e63146e65156e66156e68166e6a176e6b176e6d186e6e186e70196e72196d731a6d751b6d761b6d781c6d7a1c6d7b1d6c7d1d6c7e1e6c801f6b811f6b83206b85206a86216a88216a8922698b22698d23698e24689024689125679325679526669626669827659928649b28649c29639e2963a02a62a12b61a32b61a42c60a62c5fa72d5fa92e5eab2e5dac2f5cae305baf315bb1315ab23259b43358b53357b73456b83556ba3655bb3754bd3753be3852bf3951c13a50c23b4fc43c4ec53d4dc73e4cc83e4bc93f4acb4049cc4148cd4247cf4446d04544d14643d24742d44841d54940d64a3fd74b3ed94d3dda4e3bdb4f3adc5039dd5238de5337df5436e05634e25733e35832e45a31e55b30e65c2ee65e2de75f2ce8612be9622aea6428eb6527ec6726ed6825ed6a23ee6c22ef6d21f06f1ff0701ef1721df2741cf2751af37719f37918f47a16f57c15f57e14f68012f68111f78310f7850ef8870df8880cf88a0bf98c09f98e08f99008fa9107fa9306fa9506fa9706fb9906fb9b06fb9d06fb9e07fba007fba208fba40afba60bfba80dfbaa0efbac10fbae12fbb014fbb116fbb318fbb51afbb71cfbb91efabb21fabd23fabf25fac128f9c32af9c52cf9c72ff8c931f8cb34f8cd37f7cf3af7d13cf6d33ff6d542f5d745f5d948f4db4bf4dc4ff3de52f3e056f3e259f2e45df2e660f1e864f1e968f1eb6cf1ed70f1ee74f1f079f1f27df2f381f2f485f3f689f4f78df5f891f6fa95f7fb99f9fc9dfafda0fcfea4",
+  magma: "00000300000400000601000701010901010b02020d02020f03031104031304041505041706051907051b08061d09071f0a07220b08240c09260d0a280e0a2a0f0b2c100c2f110c31120d33140d35150e38160e3a170f3c180f3f1a10411b10441c10461e10491f114b20114d2211502311522511552611572811592a115c2b115e2d10602f1062301065321067341068350f6a370f6c390f6e3b0f6f3c0f713e0f72400f73420f74430f75450f76470f774810784a10794b10794d117a4f117b50127b52127c53137c55137d57147d58157e5a157e5b167e5d177e5e177f60187f61187f63197f651a80661a80681b80691c806b1c806c1d806e1e816f1e81711f81731f817420817621817721817922817a22817c23817e24817f24818125818225818426818526818727818928818a28818c29808d29808f2a80912a80922b80942b80952c80972c7f992d7f9a2d7f9c2e7f9e2e7e9f2f7ea12f7ea3307ea4307da6317da7317da9327cab337cac337bae347bb0347bb1357ab3357ab53679b63679b83778b93778bb3877bd3977be3976c03a75c23a75c33b74c53c74c63c73c83d72ca3e72cb3e71cd3f70ce4070d0416fd1426ed3426dd4436dd6446cd7456bd9466ada4769dc4869dd4968de4a67e04b66e14c66e24d65e44e64e55063e65162e75262e85461ea5560eb5660ec585fed595fee5b5eee5d5def5e5df0605df1615cf2635cf3655cf3675bf4685bf56a5bf56c5bf66e5bf6705bf7715bf7735cf8755cf8775cf9795cf97b5df97d5dfa7f5efa805efa825ffb8460fb8660fb8861fb8a62fc8c63fc8e63fc9064fc9265fc9366fd9567fd9768fd9969fd9b6afd9d6bfd9f6cfda16efda26ffda470fea671fea873feaa74feac75feae76feaf78feb179feb37bfeb57cfeb77dfeb97ffebb80febc82febe83fec085fec286fec488fec689fec78bfec98dfecb8efdcd90fdcf92fdd193fdd295fdd497fdd698fdd89afdda9cfddc9dfddd9ffddfa1fde1a3fce3a5fce5a6fce6a8fce8aafceaacfcecaefceeb0fcf0b1fcf1b3fcf3b5fcf5b7fbf7b9fbf9bbfbfabdfbfcbf",
+  viridis: "44015444025544035745055845065a45085b46095c460b5e460c5f460e61470f6247116347126547146647156747166947186a48196b481a6c481c6e481d6f481e70482071482172482273482374472575472676472777472878472a79472b7a472c7b462d7c462f7c46307d46317e45327f45347f453580453681443781443982433a83433b83433c84423d84423e854240854141864142864043874044873f45873f47883e48883e49893d4a893d4b893d4c893c4d8a3c4e8a3b508a3b518a3a528b3a538b39548b39558b38568b38578c37588c37598c365a8c365b8c355c8c355d8c345e8d345f8d33608d33618d32628d32638d31648d31658d31668d30678d30688d2f698d2f6a8d2e6b8e2e6c8e2e6d8e2d6e8e2d6f8e2c708e2c718e2c728e2b738e2b748e2a758e2a768e2a778e29788e29798e287a8e287a8e287b8e277c8e277d8e277e8e267f8e26808e26818e25828e25838d24848d24858d24868d23878d23888d23898d22898d228a8d228b8d218c8d218d8c218e8c208f8c20908c20918c1f928c1f938b1f948b1f958b1f968b1e978a1e988a1e998a1e998a1e9a891e9b891e9c891e9d881e9e881e9f881ea0871fa1871fa2861fa38620a48520a58521a68521a78422a78423a88323a98224aa8225ab8126ac8127ad8028ae7f29af7f2ab07e2bb17d2cb17d2eb27c2fb37b30b47a32b57a33b67935b77836b87738b97639b9763bba753dbb743ebc7340bd7242be7144be7045bf6f47c06e49c16d4bc26c4dc26b4fc36951c46853c56755c66657c66559c7645bc8625ec96160c96062ca5f64cb5d67cc5c69cc5b6bcd596dce5870ce5672cf5574d05477d05279d1517cd24f7ed24e81d34c83d34b86d44988d5478bd5468dd64490d64392d74195d73f97d83e9ad83c9dd93a9fd938a2da37a5da35a7db33aadb32addc30afdc2eb2dd2cb5dd2bb7dd29bade27bdde26bfdf24c2df22c5df21c7e01fcae01ecde01dcfe11cd2e11bd4e11ad7e219dae218dce218dfe318e1e318e4e318e7e419e9e419ece41aeee51bf1e51cf3e51ef6e61ff8e621fae622fde724",
+};
+const NO_DATA = -32768, AHEAD = 5, KEEP = 24, ROW = 24;
+const CLIPS = [
+  ["1 to 99.5 %", s => [s.at(0.01), s.at(0.995)]],
+  ["-2 to +5 sigma", s => [s.mid - 2 * s.sigma, s.mid + 5 * s.sigma]],
+  ["-1 to +3 sigma", s => [s.mid - s.sigma, s.mid + 3 * s.sigma]],
+  ["all", s => [s.at(0), s.at(1)]],
+  ["sliders", s => [s.mid + low.value * s.sigma, s.mid + high.value * s.sigma]],
+];
+const CMAPS = ["inferno", "inferno_r", "magma", "magma_r", "viridis", "gray_r"];
+const LABEL_NAMES = {real: "real", rfi: "RFI", ambiguous: "ambiguous", unlabeled: "to do"};
+const low = $("low"), high = $("high");
+const state = {summary: null, list: [], at: -1, shown: null, panels: [], cache: new Map()};
+
+// --- colour maps -----------------------------------------------------------
+const luts = {};
+for (const name of CMAPS) {
+  const lut = new Uint32Array(256);  // little-endian RGBA
+  for (let i = 0; i < 256; i++) {
+    const at = name.endsWith("_r") ? 255 - i : i;
+    const rgb = name === "gray_r" ? at * 0x010101
+      : parseInt(LUT_HEX[name.replace("_r", "")].substr(6 * at, 6), 16);
+    lut[i] = (0xff << 24 | (rgb & 0xff) << 16 | (rgb & 0xff00) | rgb >> 16) >>> 0;
+  }
+  luts[name] = lut;
+}
+const THEMES = {
+  dark: {surface: "#191919", ink: "#efefef", muted: "#9c9c9c", faint: "#444444",
+    pulse: "#338ced", dm: "#eb6263", mask: "#eb6263"},
+  light: {surface: "#ffffff", ink: "#191919", muted: "#666666", faint: "#d9d9d9",
+    pulse: "#257de0", dm: "#ec4647", mask: "#ec4647"},
+};
+let theme = THEMES.dark;
+
+// --- server ----------------------------------------------------------------
+async function api(path, body) {
+  const options = body === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)};
+  let answer;
+  try { answer = await fetch(path, options); }
+  catch { throw new Error("The server does not answer. Is frost-view still running?"); }
+  const values = await answer.json();
+  if (!answer.ok) throw new Error(values.error || answer.statusText);
+  return values;
+}
+let toastTimer;
+function toast(text, error = false) {
+  $("toast").textContent = text;
+  $("toast").className = error ? "error" : "";
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $("toast").hidden = true; }, error ? 8000 : 2500);
+}
+const fail = error => toast(error.message, true);
+
+// --- decoding --------------------------------------------------------------
+function bytes(text) {
+  const raw = atob(text), out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out.buffer;
+}
+function decodePlane(p) {
+  const codes = new Int16Array(bytes(p.data));
+  const sorted = codes.filter(c => c !== NO_DATA).sort();
+  const value = c => p.offset + p.scale * c;
+  const n = sorted.length;
+  const at = q => n ? value(sorted[Math.round(q * (n - 1))]) : 0;
+  const mid = at(0.5);
+  const away = Float32Array.from(sorted, c => Math.abs(value(c) - mid)).sort();
+  const sigma = n ? 1.4826 * away[n >> 1] || 1 : 1;
+  return {rows: p.shape[0], cols: p.shape[1], codes, value, scale: p.scale,
+    offset: p.offset, stats: {at, mid, sigma}, canvas: null, key: ""};
+}
+function decode(c) {
+  if (c.png) return c;
+  for (const k in c.planes) c.planes[k] = decodePlane(c.planes[k]);
+  for (const k in c.curves)
+    if (c.curves[k] !== null) c.curves[k] = new Float32Array(bytes(c.curves[k]));
+  return c;
+}
+function load(idx) {
+  let entry = state.cache.get(idx);
+  if (entry) state.cache.delete(idx);  // to the end: used last
+  else {
+    entry = api(`/api/candidate/${idx}`).then(decode);
+    entry.catch(() => state.cache.delete(idx));
+  }
+  state.cache.set(idx, entry);
+  while (state.cache.size > KEEP) state.cache.delete(state.cache.keys().next().value);
+  return entry;
+}
+
+// --- drawing ---------------------------------------------------------------
+function planeImage(p) {
+  const [lo, hi] = CLIPS[$("clip").selectedIndex][1](p.stats);
+  const key = `${lo} ${hi} ${$("cmap").value}`;
+  if (p.key === key) return p.canvas;
+  p.canvas ||= Object.assign(document.createElement("canvas"), {width: p.cols, height: p.rows});
+  const g = p.canvas.getContext("2d"), image = g.createImageData(p.cols, p.rows);
+  const out = new Uint32Array(image.data.buffer), lut = luts[$("cmap").value];
+  const k = 255 / (hi - lo || 1), slope = p.scale * k, base = (p.offset - lo) * k;
+  for (let i = 0; i < out.length; i++) {
+    const c = p.codes[i];
+    const v = base + slope * c;
+    out[i] = c === NO_DATA ? 0xff5a5a5a : lut[v < 0 ? 0 : v > 255 ? 255 : v | 0];
+  }
+  g.putImageData(image, 0, 0);
+  p.key = key;
+  return p.canvas;
+}
+function niceTicks(a, b, n) {
+  const lo = Math.min(a, b), hi = Math.max(a, b), raw = (hi - lo) / n || 1;
+  const p = 10 ** Math.floor(Math.log10(raw));
+  const step = p * [1, 2, 5, 10].find(m => m * p >= raw);
+  const digits = Math.max(0, -Math.floor(Math.log10(step) + 1e-9)), out = [];
+  for (let i = Math.ceil(lo / step - 1e-9); i * step <= hi + 1e-9 * step; i++)
+    out.push([i * step, (i * step).toFixed(digits)]);
+  return out;
+}
+function limits(...series) {
+  let lo = Infinity, hi = -Infinity;
+  for (const s of series) for (const v of s)
+    if (Number.isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  if (lo > hi) return [-1, 1];
+  const pad = 0.08 * (hi - lo) || 1;
+  return [lo - pad, hi + pad];
+}
+// A panel: a rectangle in pixels and the values at its left, right, bottom, top.
+class Panel {
+  constructor(g, box, x, y) { Object.assign(this, {g, box, x, y}); state.panels.push(this); }
+  px(v) { return this.box[0] + (v - this.x[0]) / (this.x[1] - this.x[0]) * this.box[2]; }
+  py(v) { return this.box[1] + (this.y[1] - v) / (this.y[1] - this.y[0]) * this.box[3]; }
+  image(plane, flip) {
+    const [l, t, w, h] = this.box, g = this.g, picture = planeImage(plane);
+    this.plane = plane; this.flip = flip;
+    g.save(); g.imageSmoothingEnabled = false;
+    if (flip) { g.translate(0, 2 * t + h); g.scale(1, -1); }
+    g.drawImage(picture, l, t, w, h);
+    g.restore();
+  }
+  line(xs, ys, colour, width = 1.2, dash = []) {
+    const g = this.g; g.save(); this.clip();
+    g.strokeStyle = colour; g.lineWidth = width; g.setLineDash(dash); g.beginPath();
+    let pen = false;
+    for (let i = 0; i < xs.length; i++) {
+      if (!Number.isFinite(xs[i]) || !Number.isFinite(ys[i])) { pen = false; continue; }
+      g[pen ? "lineTo" : "moveTo"](this.px(xs[i]), this.py(ys[i])); pen = true;
+    }
+    g.stroke(); g.restore();
+  }
+  clip() { this.g.beginPath(); this.g.rect(...this.box); this.g.clip(); }
+  axes({xlabel, ylabel, xticks = true, yticks = true, title, nx = 5, ny = 6}) {
+    const g = this.g, [l, t, w, h] = this.box;
+    g.strokeStyle = theme.muted; g.lineWidth = 1; g.strokeRect(l, t, w, h);
+    g.fillStyle = theme.ink; g.font = "11px system-ui, sans-serif";
+    if (xticks) { g.textAlign = "center"; g.textBaseline = "top";
+      for (const [v, s] of niceTicks(...this.x, nx)) { const x = this.px(v);
+        g.beginPath(); g.moveTo(x, t + h); g.lineTo(x, t + h + 4); g.stroke(); g.fillText(s, x, t + h + 6); } }
+    if (yticks) { g.textAlign = "right"; g.textBaseline = "middle";
+      for (const [v, s] of niceTicks(...this.y, ny)) { const y = this.py(v);
+        g.beginPath(); g.moveTo(l - 4, y); g.lineTo(l, y); g.stroke(); g.fillText(s, l - 6, y); } }
+    if (xlabel) { g.textAlign = "center"; g.textBaseline = "top"; g.fillText(xlabel, l + w / 2, t + h + 20); }
+    if (ylabel) { g.save(); g.translate(l - 48, t + h / 2); g.rotate(-Math.PI / 2);
+      g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(ylabel, 0, 0); g.restore(); }
+    if (title) { g.textAlign = "left"; g.textBaseline = "bottom"; g.fillText(title, l, t - 4); }
+  }
+  legend(entries) {
+    const g = this.g; let x = this.box[0]; const y = this.box[1] - 9;
+    g.font = "11px system-ui, sans-serif"; g.textAlign = "left"; g.textBaseline = "middle";
+    for (const [name, colour, dash] of entries) {
+      g.strokeStyle = colour; g.lineWidth = 2; g.setLineDash(dash || []);
+      g.beginPath(); g.moveTo(x, y); g.lineTo(x + 14, y); g.stroke(); g.setLineDash([]);
+      g.fillStyle = theme.ink; g.fillText(name, x + 18, y);
+      x += 26 + g.measureText(name).width;
+    }
+  }
+}
+function maskStrip(g, box, mask) {
+  const [l, t, w, h] = box, n = mask.length;
+  g.fillStyle = theme.mask;
+  for (let i = 0; i < n; i++) if (mask[i] > 0) {
+    g.globalAlpha = mask[i]; g.fillRect(l, t + i * h / n, w, h / n + 0.5); }
+  g.globalAlpha = 1; g.strokeStyle = theme.muted; g.lineWidth = 1; g.strokeRect(l, t, w, h);
+}
+function draw() {
+  const c = state.shown, canvas = $("plot");
+  if (!c || c.png) return;
+  const ratio = window.devicePixelRatio || 1, W = canvas.clientWidth, H = canvas.clientHeight;
+  if (W < 200 || H < 200) return;
+  canvas.width = Math.round(W * ratio); canvas.height = Math.round(H * ratio);
+  const g = canvas.getContext("2d");
+  g.scale(ratio, ratio); g.fillStyle = theme.surface; g.fillRect(0, 0, W, H);
+  state.panels = [];
+  const a = c.axes, v = c.curves, P = c.planes, nt = P.ft.cols;
+  const timeAt = (edge, dt) => (edge - a.time_bin - 0.5) * dt;
+  const span = (dt, first = 0, last = nt) => [timeAt(first, dt), timeAt(last, dt)];
+
+  const lw = W * 0.25, lx = 58, mx = lx + lw + 92, sw = Math.max(110, W * 0.14);
+  const mw = W - mx - sw - 16, sx = mx + mw + 8;
+  const top = 22, ph = H * 0.13, fy = top + ph + 8, gap = 60, fh = (H - fy - gap - 40) / 2;
+  const dy = fy + fh + gap, dh = H - dy - 40;
+
+  // Whole band. Without a plane of its own it is that of the candidate.
+  const box = [lx, top, lw, H - top - 40];
+  const strip = [lx + lw + 12, top, 9, box[3]];
+  const [whole, edges, masked] = P.full ? [P.full, a.full_band, v.mask_full] : [P.ft, a.band, v.mask];
+  const known = edges !== null;
+  const band = new Panel(g, box, span(a.tsamp_ft_ms), known ? edges : [whole.rows, 0]);
+  band.yname = known ? "MHz" : "row"; band.image(whole, false);
+  band.axes({xlabel: "Time from pulse (ms)", ylabel: known ? "Frequency (MHz)" : "Row (file has no band edges)", title: known ? "Full band (bar: shown right)" : "Full band", nx: 4, ny: 10});
+  if (known) {
+    const x = lx + lw, y0 = band.py(a.band[1]), y1 = band.py(a.band[0]);
+    g.fillStyle = "#ff6f52"; g.fillRect(x + 2, y0, 7, y1 - y0);
+    a.wide_band.forEach((f, i) => { if (f !== null && Math.abs(f - a.band[i]) > 1e-3 * (edges[1] - edges[0]))
+      band.line(band.x, [f, f], "#ff6f52", 1.2, [2, 3]); });
+  }
+  if (masked) maskStrip(g, strip, masked);
+
+  // Profile.
+  const x = span(a.tsamp_ft_ms), times = Array.from({length: nt}, (_, i) => (i - a.time_bin) * a.tsamp_ft_ms);
+  const zero = v.zerodm && $("zero").checked;
+  const prof = new Panel(g, [mx, top, mw, ph], x, limits(v.profile, zero ? v.zerodm : []));
+  prof.yname = "S/N"; prof.curves = [[v.profile, "S/N"]];
+  const half = (a.half_bins + 0.5) * a.tsamp_ft_ms;
+  g.globalAlpha = 0.18; g.fillStyle = theme.pulse;
+  g.fillRect(prof.px(-half), top, prof.px(half) - prof.px(-half), ph); g.globalAlpha = 1;
+  if (zero) prof.line(times, v.zerodm, theme.muted, 1);
+  prof.line(times, v.profile, theme.pulse, 1.5);
+  prof.axes({xticks: false, ylabel: "S/N per bin", ny: 3});
+  if (zero) prof.legend([["dedispersed", theme.pulse], ["DM 0", theme.muted]]);
+
+  // Frequency-time and its spectra.
+  const ft = new Panel(g, [mx, fy, mw, fh], x, a.band);
+  ft.yname = "MHz"; ft.image(P.ft, false);
+  ft.axes({xticks: a.coarse_dmt, xlabel: a.coarse_dmt ? "Time from pulse (ms)" : "", ylabel: "Frequency (MHz)"});
+  const nf = v.spectrum_on.length, df = (a.band[1] - a.band[0]) / nf;
+  const freqs = Array.from({length: nf}, (_, i) => a.band[1] - (i + 0.5) * df);
+  const under = v.spectrum_off.map((m, i) => m - v.spectrum_sigma[i]), over = v.spectrum_off.map((m, i) => m + v.spectrum_sigma[i]);
+  const spec = new Panel(g, [sx, fy, sw, fh], limits(v.spectrum_on, under, over), a.band);
+  spec.yname = "MHz"; g.fillStyle = theme.faint;
+  for (let i = 0; i < nf; i++) if (Number.isFinite(under[i]))
+    g.fillRect(spec.px(under[i]), fy + i * fh / nf, spec.px(over[i]) - spec.px(under[i]), fh / nf + 0.5);
+  spec.line(v.spectrum_on, freqs, theme.pulse);
+  if (v.mask) { g.fillStyle = theme.mask;
+    v.mask.forEach((m, i) => { if (m > 0.5) g.fillRect(sx + sw - 7, fy + i * fh / nf, 6, Math.max(1, fh / nf)); }); }
+  spec.axes({yticks: false, xlabel: "S/N", nx: 3});
+  spec.legend([["on", theme.pulse], ["off", theme.faint], ...(v.mask ? [["masked", theme.mask]] : [])]);
+
+  // DM-time and the DM curve.
+  const nd = P.dmt.rows, step = (a.dm_axis[1] - a.dm_axis[0]) / (nd - 1) || 1 / nd;
+  const y = [a.dm_axis[0] - step / 2, a.dm_axis[1] + step / 2];
+  const dmt = new Panel(g, [mx, dy, mw, dh], span(a.tsamp_dmt_ms), y);
+  dmt.yname = "pc/cc"; dmt.image(P.dmt, true);
+  const tick = $("cmap").value.endsWith("_r") ? "#191919" : "#ffffff";
+  g.strokeStyle = tick; g.lineWidth = 1.5; g.beginPath();
+  const cx = dmt.px(0), cy = dmt.py(a.dm);
+  g.moveTo(cx, dy); g.lineTo(cx, dy + 0.05 * dh); g.moveTo(cx, dy + dh); g.lineTo(cx, dy + 0.95 * dh);
+  g.moveTo(mx, cy); g.lineTo(mx + 0.05 * mw, cy); g.moveTo(mx + mw, cy); g.lineTo(mx + 0.95 * mw, cy); g.stroke();
+  if (a.dm_axis[0] < 0 && y[1] > 0) dmt.line(dmt.x, [0, 0], tick, 1, [5, 4]);
+  dmt.axes({xlabel: "Time from pulse (ms)" + (a.coarse_dmt ? ` (coarse dt: ${a.tsamp_dmt_ms.toFixed(3)} ms)` : ""), ylabel: "DM (pc/cc)"});
+  const dms = Array.from({length: nd}, (_, i) => a.dm_axis[0] + i * (a.dm_axis[1] - a.dm_axis[0]) / (nd - 1));
+  const theory = $("theory").checked;
+  const dmc = new Panel(g, [sx, dy, sw, dh], limits(v.dm_curve, theory ? v.dm_theory : []), y);
+  dmc.yname = "pc/cc";
+  dmc.line(v.dm_curve, dms, theme.dm, 1.5);
+  if (theory) dmc.line(v.dm_theory, dms, theme.ink, 1.2, [5, 4]);
+  dmc.axes({yticks: false, xlabel: "S/N", nx: 3});
+  dmc.legend([["measured", theme.dm], ...(theory ? [["dispersed", theme.ink, [4, 3]]] : [])]);
+}
+$("plot").onmousemove = event => {
+  const panel = state.panels.find(({box: [l, t, w, h]}) =>
+    event.offsetX >= l && event.offsetX < l + w && event.offsetY >= t && event.offsetY < t + h);
+  if (!panel) { $("readout").textContent = ""; return; }
+  const [l, t, w, h] = panel.box, fx = (event.offsetX - l) / w, fy = (event.offsetY - t) / h;
+  const xv = panel.x[0] + fx * (panel.x[1] - panel.x[0]), yv = panel.y[1] - fy * (panel.y[1] - panel.y[0]);
+  const p = panel.plane;
+  let text = `${p || panel.curves ? "t " + xv.toFixed(2) + " ms" : "S/N " + xv.toFixed(2)}   ${yv.toFixed(2)} ${panel.yname}`;
+  if (panel.curves) {
+    const s = panel.curves[0][0]; text = `t ${xv.toFixed(2)} ms   S/N ${s[Math.floor(fx * s.length)].toFixed(2)}`;
+  }
+  if (p) {
+    const row = Math.floor((panel.flip ? 1 - fy : fy) * p.rows), code = p.codes[Math.min(row, p.rows - 1) * p.cols + Math.floor(fx * p.cols)];
+    text += code === NO_DATA ? "   no data" : `   ${((p.value(code) - p.stats.mid) / p.stats.sigma).toFixed(2)} sigma`;
+  }
+  $("readout").textContent = text;
+};
+$("plot").onmouseleave = () => { $("readout").textContent = ""; };
+
+// --- the list --------------------------------------------------------------
+const show = (value, digits) => value === null ? "-" : value.toFixed(digits);
+function drawList() {
+  const list = $("list"), n = state.list.length;
+  $("rows").style.height = `${n * ROW}px`;
+  const first = Math.max(0, Math.floor(list.scrollTop / ROW) - 5);
+  const last = Math.min(n, first + Math.ceil(list.clientHeight / ROW) + 10), rows = [];
+  for (let i = first; i < last; i++) {
+    const c = state.list[i], row = document.createElement("div");
+    row.className = i === state.at ? "row current" : "row";
+    row.style.cssText = `position:absolute;left:0;right:0;top:${i * ROW}px`;
+    row.title = `${c.cand_id}${c.label ? " - " + LABEL_NAMES[c.label] : ""}`;
+    const dot = document.createElement("i"); dot.className = `dot ${c.label}`; row.append(dot);
+    const score = c.fetch_prob === null ? "" : `${c.fetch_prob.toFixed(2)} (${c.votes})`;
+    for (const text of [show(c.snr_best, 1), show(c.dm_best, 1), c.width_ms === null ? "" : c.width_ms.toFixed(1) + " ms", score]) {
+      const cell = document.createElement("span"); cell.textContent = text; row.append(cell); }
+    row.onclick = () => go(i);
+    rows.push(row);
+  }
+  $("rows").replaceChildren(...rows);
+}
+$("list").onscroll = drawList;
+let listTurn = 0;
+async function reload() {
+  const query = new URLSearchParams();
+  for (const [k, v] of new FormData($("filters"))) if (v !== "") query.set(k, v);
+  const turn = ++listTurn;
+  await queue;  // the list is chosen by labels too
+  if (turn !== listTurn) return;
+  const before = state.list[state.at];
+  const answer = await api(`/api/list?${query}`);
+  if (turn !== listTurn) return;
+  state.list = answer.candidates;
+  $("shown").textContent = `${state.list.length} of ${answer.total} candidates`;
+  const same = before ? state.list.findIndex(c => c.idx === before.idx) : -1;
+  state.at = -1;
+  if (state.list.length) await go(Math.max(0, same));
+  else { drawList(); blank(); }
+}
+function blank() {
+  state.shown = null; state.panels = [];
+  $("name").textContent = "No candidate meets these conditions";
+  $("badges").replaceChildren(); $("facts").replaceChildren(); $("note").value = "";
+  $("picture").hidden = true; $("plot").hidden = true;
+}
+
+// --- one candidate ---------------------------------------------------------
+async function go(i) {
+  if (i < 0 || i >= state.list.length) return;
+  if (document.activeElement === $("note")) $("note").blur();
+  state.at = i;
+  const list = $("list"), y = i * ROW;
+  if (y < list.scrollTop || y + ROW > list.scrollTop + list.clientHeight)
+    list.scrollTop = y - list.clientHeight / 2;
+  drawList();
+  const entry = state.list[i];
+  let c;
+  try { c = await load(entry.idx); }
+  catch (error) { if (state.list[state.at] === entry) fail(error); return; }
+  if (state.list[state.at] !== entry) return;  // already elsewhere
+  state.shown = c;
+  $("name").textContent = c.cand_id;
+  $("badges").replaceChildren(...(c.warnings || []).map(text =>
+    Object.assign(document.createElement("span"), {textContent: text})));
+  const facts = [...(c.facts || [])];
+  for (const m of Object.keys(c.probs).sort()) facts.push([`FETCH ${m}`, c.probs[m].toFixed(4)]);
+  if (c.votes !== null) facts.push(["Votes", `${c.votes} of ${Object.keys(c.probs).length}`]);
+  $("facts").replaceChildren(...facts.flatMap(([k, v]) => [
+    Object.assign(document.createElement("dt"), {textContent: k}),
+    Object.assign(document.createElement("dd"), {textContent: v})]));
+  $("note").value = c.note;
+  $("picture").hidden = !c.png; $("plot").hidden = !!c.png;
+  if (c.png) $("picture").src = c.png;
+  $("zeroRow").hidden = !!c.png || c.curves.zerodm === null;
+  marks(); draw();
+  for (let k = 1; k <= AHEAD; k++) {
+    const next = state.list[i + k];
+    if (next) load(next.idx).then(d => {
+      if (d.png && !d.image) { d.image = new Image(); d.image.src = d.png; }
+    }, () => {});
+  }
+}
+function marks() {
+  const label = state.list[state.at]?.label;
+  for (const button of $("verdict").children)
+    button.setAttribute("aria-pressed", String(button.dataset.label === label));
+}
+function drawCounts(counts) {
+  state.summary.counts = counts;
+  $("counts").textContent = Object.entries(LABEL_NAMES).map(([k, name]) => `${counts[k]} ${name}`).join("   ");
+  const total = state.summary.total;
+  $("progress").firstElementChild.style.width = `${total ? 100 * (1 - counts.unlabeled / total) : 0}%`;
+}
+let queue = Promise.resolve();  // labels reach the server in order
+function store(entry, label, note) {
+  const before = entry.label;
+  // The same candidate from another file has the same label.
+  const set = value => {
+    for (const c of state.list) if (c.cand_id === entry.cand_id) c.label = value;
+    marks(); drawList();
+  };
+  set(label);
+  queue = queue.then(async () => {
+    try {
+      const answer = await api("/api/label", {idx: entry.idx, label, ...(note === undefined ? {} : {note})});
+      const same = state.list.filter(c => c.cand_id === entry.cand_id).map(c => c.idx);
+      for (const idx of new Set([entry.idx, ...same]))
+        state.cache.get(idx)?.then(c => { c.note = answer.note; }, () => {});
+      drawCounts(answer.counts);
+    } catch (error) {
+      if (entry.label === label) set(before);
+      toast(`Not saved: ${error.message}`, true);
+    }
+  });
+}
+function classify(label) {
+  const entry = state.list[state.at];
+  if (!entry) return;
+  store(entry, label);
+  if (label) go(state.at + 1);
+}
+$("note").onchange = () => {
+  const entry = state.list[state.at];
+  if (entry) store(entry, entry.label, $("note").value.trim());
+};
+function nextUnlabelled() {
+  const i = state.list.findIndex((c, k) => k > state.at && !c.label);
+  if (i < 0) toast("No candidate without a label further down"); else go(i);
+}
+async function savePlot() {
+  const c = state.shown;
+  if (!c || !state.summary.can_save_png) return;
+  toast("Saving...");
+  try { toast(`Saved ${(await api(`/api/save_png/${c.idx}`, {cmap: $("cmap").value})).path}`); } catch (error) { fail(error); }
+}
+
+// --- controls --------------------------------------------------------------
+CLIPS.forEach(([name]) => $("clip").add(new Option(name)));
+CMAPS.forEach(name => $("cmap").add(new Option(name)));
+const cycle = (select, n) => { select.selectedIndex = (select.selectedIndex + 1) % n; draw(); };
+for (const id of ["clip", "cmap", "theory", "zero"]) $(id).onchange = draw;
+function sliders() {
+  $("lowText").textContent = `${Number(low.value).toFixed(1)} sigma`;
+  $("highText").textContent = `${Number(high.value).toFixed(1)} sigma`;
+}
+low.oninput = high.oninput = event => {
+  // The limits must not cross.
+  if (Number(high.value) - Number(low.value) < 0.5) {
+    if (event.target === low) high.value = Number(low.value) + 0.5; else low.value = Number(high.value) - 0.5; }
+  sliders(); $("clip").selectedIndex = CLIPS.length - 1; draw();
+};
+sliders();
+function setTheme(name) {
+  document.documentElement.dataset.theme = name; theme = THEMES[name];
+  $("theme").textContent = name === "dark" ? "Light" : "Dark";
+  try { localStorage.setItem("frost-view-theme", name); } catch { /* private window */ }
+  draw();
+}
+$("theme").onclick = () => setTheme(theme === THEMES.dark ? "light" : "dark");
+try { if (localStorage.getItem("frost-view-theme") === "light") setTheme("light"); } catch { /* same */ }
+$("helpButton").onclick = () => $("help").showModal();
+$("save").onclick = savePlot;
+for (const button of $("verdict").children) button.onclick = () => { button.blur(); classify(button.dataset.label); };
+let typing;
+$("filters").oninput = () => { clearTimeout(typing); typing = setTimeout(() => reload().catch(fail), 250); };
+$("filters").onsubmit = event => { event.preventDefault(); reload().catch(fail); };
+$("filters").onreset = () => setTimeout(() => reload().catch(fail));
+new ResizeObserver(() => { draw(); drawList(); }).observe($("stage"));
+
+const KEYS = {
+  1: () => classify("real"), 2: () => classify("rfi"), 3: () => classify("ambiguous"),
+  0: () => classify(""), Backspace: () => classify(""),
+  ArrowRight: () => go(state.at + 1), j: () => go(state.at + 1),
+  ArrowLeft: () => go(state.at - 1), k: () => go(state.at - 1),
+  c: () => cycle($("clip"), CLIPS.length - 1), m: () => cycle($("cmap"), CMAPS.length),
+  t: () => { $("theory").checked = !$("theory").checked; draw(); },
+  z: () => { $("zero").checked = !$("zero").checked; draw(); },
+  s: savePlot, n: () => $("note").focus(), "?": () => $("help").showModal(),
+};
+document.onkeydown = event => {
+  if (event.ctrlKey || event.metaKey || event.altKey || $("help").open) return;
+  const target = event.target;
+  if (target === $("note")) {
+    if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); target.blur(); }
+    if (event.key === "Escape") { target.value = state.shown?.note ?? ""; target.blur(); }
+    return;
+  }
+  if (target.matches("input:not([type=checkbox]):not([type=range]), select, textarea")) {
+    if (event.key === "Escape") target.blur();
+    return;
+  }
+  if (event.key === " ") {
+    if (target.matches("button, a, input") && !event.shiftKey) return;
+    event.preventDefault();
+    if (event.shiftKey) nextUnlabelled(); else go(state.at + 1);
+    return;
+  }
+  if (target.matches("input[type=range]") && event.key.startsWith("Arrow")) return;
+  const act = KEYS[event.key.length === 1 ? event.key.toLowerCase() : event.key];
+  if (act) { event.preventDefault(); act(); }
+};
+
+(async () => {
+  const s = state.summary = await api("/api/summary");
+  $("about").textContent = [s.source, s.telescope, s.start_utc === "-" ? null : s.start_utc.slice(0, 19),
+    `${s.files} file${s.files === 1 ? "" : "s"}`].filter(Boolean).join("   ");
+  for (const beam of s.beams) $("filters").elements.beam.add(new Option(beam, beam));
+  if (!s.models.length) document.querySelectorAll(".fetch").forEach(e => { e.hidden = true; });
+  $("look").hidden = s.kind === "png";
+  $("save").hidden = $("saveDir").hidden = !s.can_save_png;
+  $("saveDir").textContent = `to ${s.png_dir}`;
+  drawCounts(s.counts);
+  await reload();
+})().catch(fail);
+</script>
+</body>
+</html>

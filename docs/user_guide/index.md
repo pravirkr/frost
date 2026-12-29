@@ -39,7 +39,7 @@ The pages in this guide:
 - [The search](search.md): DM trials, widths, thresholds and sub-bands.
 - [Candidates](candidates.md): clustering and the `.cand` format.
 - [Cutouts](cutouts.md): dedispersed images of the candidates in HDF5
-  (`--cutouts`, `frost cutout`).
+  (`--cutouts`, `frost cutout`), and the tools to plot, sort and classify them.
 - [Recipes and tuning](usage.md): a starting point, and what to change for
   your band and RFI.
 - [GPU runs](gpu.md): building and running on CUDA or HIP.

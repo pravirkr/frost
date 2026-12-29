@@ -331,6 +331,9 @@ estimate.
   it.
 - Compare classifier scores of the `zoomed` and `fetch` DM axes on real
   bursts and RFI.
+- `data_zerodm_time`: the DM 0 time series from before the zero-DM filter, 256
+  values per candidate, to show broad-band RFI that the filter took out of the
+  planes. The Python tools draw it already where a file has it.
 
 ### Richer candidate output
 

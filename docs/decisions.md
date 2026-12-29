@@ -216,6 +216,19 @@ deliberate decision recorded here in the same change.
   while waiting for a buffer.
 - A live input never waits for the disk: when every buffer is in use, cutouts
   are dropped and counted. File input waits.
+- Plots, vetting and FETCH are a separate Python package, `python/`
+  (`frost-tools`). frost itself stays free of Python, and the package installs
+  on a laptop without a compiler. Loose scripts beside the binary would share
+  no code and fail on missing imports at run time.
+- `frost-view` serves a page to a browser instead of opening windows: it
+  works through an SSH tunnel and needs neither X11 nor Qt. It reads the
+  planes from the cutout files, so no plots have to be made first.
+- The measured DM curve of a plot follows the pulse along the lean of the
+  `fetch` axis, in a window as wide as the pulse. The expected curve is that
+  of Cordes & McLaughlin (2003) with their constant for a Gaussian pulse,
+  which is within 0.07 of a top-hat's too.
+- `frost-fetch` prepares its input exactly as FETCH does, so its
+  probabilities are those of FETCH on per-candidate files.
 
 ## Baseband search
 

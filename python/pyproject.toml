@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frost-tools"
+version = "0.1.0"
+description = "Plot, vet and classify the candidate cutouts of frost"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Pravir Kumar" }]
+dependencies = ["numpy", "h5py>=3.5", "matplotlib>=3.5", "scipy"]
+
+[project.optional-dependencies]
+dm = ["pygedm"]
+test = ["pytest"]
+
+[project.scripts]
+frost-plot = "frost_tools.cli_plot:main"
+frost-view = "frost_tools.cli_view:main"
+frost-fetch = "frost_tools.fetch_adapter:main"
+
+[project.urls]
+Repository = "https://github.com/pravirkr/frost"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+frost_tools = ["static/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]
+markers = ["core: the short set that CI runs"]
+
+[tool.ruff]
+line-length = 79
