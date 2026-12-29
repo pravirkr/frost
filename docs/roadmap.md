@@ -213,9 +213,6 @@ processing and output stay on the host.
   RFI tests).
 - Share CPU/GPU behaviour fixtures so parity tests exercise the same
   contracts on both backends.
-- Move toward a shared RFI execution core for host and device: the
-  decisions are shared, but each strategy's per-sample work is still
-  written twice (lib/cpu and lib/cuda).
 
 ## Performance
 
@@ -352,10 +349,6 @@ Open: optional DM range or per-candidate RFI score columns if needed.
   lag, long-pulse attenuation and covariance with matched blank and
   injection controls.
 - Per-sub-block channel masks instead of per-gulp masks.
-
-### Input and workflow
-
-- A downsampling workflow.
 
 ## Longer term
 

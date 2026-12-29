@@ -185,6 +185,9 @@ deliberate decision recorded here in the same change.
   cross-beam dispersion-delay shifts, leaving same-beam rows unmerged unless
   bridged by another beam, and flags events seen in more than `--max-beams`
   beams as RFI.
+- Time/frequency downsampling is deliberately left upstream (e.g. `digifil` in
+  offline and real-time pipelines) rather than adding a downsampling stage to
+  frost.
 
 ## Cutouts
 

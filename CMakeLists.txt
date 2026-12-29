@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21...3.30)
 
 project(
   frost
-  VERSION 0.3.0
+  VERSION 0.4.0
   LANGUAGES CXX
   DESCRIPTION "FDMT-accelerated Optimal Search for Radio Transients"
 )

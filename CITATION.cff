@@ -9,8 +9,8 @@ authors:
     given-names: Pravir
 repository-code: "https://github.com/pravirkr/frost"
 license: MIT
-version: 0.3.0
-date-released: "2026-12-28"
+version: 0.4.0
+date-released: "2026-12-30"
 keywords:
   - radio astronomy
   - fast radio bursts

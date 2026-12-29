@@ -103,7 +103,7 @@ def _common(span, mode):
         "barycentric": 0,
         "pulsarcentric": 0,
         "nbeams": 2,
-        "frost_version": "0.3.0",
+        "frost_version": "0.4.0",
         "frost_revision": "test",
         "schema_version": "frost-cutouts-1.0",
     }

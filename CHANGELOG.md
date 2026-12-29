@@ -8,164 +8,98 @@ the library API.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
 ### Added
 
-- `--cutouts` writes a dedispersed frequency-time and DM-time plane of every
-  candidate up to 30 ms wide (`--cutout-width-max`, `0` for no limit;
-  `--cutout-members-min` also filters by cluster size) to HDF5 during the
-  search, along with `data_zerodm_time` (the pre-zero-DM band-mean time
-  series) and the full band as a third plane for sub-band searches.
-  `frost cutout` does the same afterwards from a `.cand` file. Online 8-bit
-  cutout codes quantised from float32 waterfalls (`--waterfall-nbits 32`, the
-  default) use zero-mean RPDF dithering (bit-identical on CPU and GPU) to
-  eliminate coherent rounding bias on coarsely quantised inputs;
-  `--waterfall-nbits 8` reuses the search's undithered 8-bit codes. The files
-  can be read by FETCH; `--cutout-dtype fp16` halves their size and
-  `--cutout-layout per-candidate` writes one file per candidate. See the
-  Cutouts page of the user guide.
-- Static channel zaps (`--zap-chans`, `--zap-freqs`, `--kill-file`) now feed
-  into dmt's DM-grid generator as its `kill_mask`, avoiding unnecessary DM
-  trials when band edges are masked.
-- `--cand-format extended` (`output.cand_format = "extended"`) writes a `#`
-  header and four derived columns (`mjd_top`, `width_s`, `bw_best_mhz`,
-  `subband_level`) to `.cand` files while keeping the 23-column `standard`
-  layout as the default. `frost cutout` and `frost coincide` accept both.
-- `frost coincide` (and `frost::search::coincide_beams`) performs offline
-  multi-beam coincidencing across `.cand` files, flagging events seen in more
-  than `--max-beams` beams as RFI and optionally writing filtered per-beam
-  `.cand` files for `frost cutout`.
-- Python tools for the cutout files, in `python/` (`pip install ./python`):
-  `frost-plot` draws diagnostic plots, `frost-view` sorts candidates into
-  real, RFI and ambiguous in a browser, and `frost-fetch` runs FETCH on whole
-  cutout files.
+- `--cutouts` and `frost cutout`: dedispersed frequency-time and DM-time
+  planes of each candidate in HDF5 files that FETCH can read, during the
+  search or afterwards from a `.cand` file.
+- `frost coincide`: matches candidates across the `.cand` files of several
+  beams and flags events seen in many beams as RFI.
+- `--cand-format extended`: a header line and four more `.cand` columns
+  (`mjd_top`, `width_s`, `bw_best_mhz`, `subband_level`). The 23-column
+  format stays the default.
+- Python tools for cutout files, in `python/`: `frost-plot`, `frost-view`
+  and `frost-fetch`.
 
 ### Changed
 
-- frost builds against psrio 0.7.7 (0.7.6 before) and dmt 0.10.0.
-- `search.cand_sep_filter` now defaults to `6` (was `3`) to collapse off-DM
-  width wings of bright pulses, paired with narrow-excess rescue in both
-  within-plane clustering and sub-band merging (and an upward sub-band width
-  guard) so narrow bursts near broad RFI are preserved.
-- `run.toml` records the cutouts of a run as `cutout_*`.
-- Multi-beam runs (`--beam-files`, repeated `-k`) now share one `FDMTBoxcar`
-  search engine across beams through dmt's `BeamState`, cutting device and
-  host search-engine memory while keeping identical per-beam candidates.
-- Time-major 1-, 2-, and 4-bit search-mode PSRFITS now streams through the GPU
-  pinned chunk ring and decodes on the device alongside 8- and 16-bit data,
-  cutting host memory on multi-beam packed PSRFITS runs.
+- psrio 0.7.7 (was 0.7.6).
+- Several beams share one search engine, which takes less memory.
+- 1-, 2- and 4-bit PSRFITS are decoded on the GPU, as 8- and 16-bit data
+  are.
+- `search.cand_sep_filter` defaults to `6` (was `3`), so the off-DM wings
+  of a bright pulse stay in its cluster. A narrow burst inside broad RFI
+  keeps a row of its own.
+- Channels zapped with `--zap-chans`, `--zap-freqs` or `--kill-file` no
+  longer count when the DM trials are spaced.
 
 ### Fixed
 
-- PSRFITS samples that are read on the host (non-time-major layouts on a GPU,
-  and every CPU run) took a third gulp of host memory, which the memory check
-  did not count, so that a run of several beams could exceed the memory of
-  its job. They are now read 64 MiB at a time, and that is counted.
-- A sub-band search held the candidates of a narrow top band for a DM range
-  far beyond `--dm-max`, up to minutes on ultra-wide bands. They are now
-  written as soon as no other band can still report the same event.
-- `run.toml` gives the start MJD of a PSRDADA input, from its `UTC_START`.
-- `frost_tools.analytics.ridge_bins` now uses the median active channel
-  frequency rather than the $1/f^2$ midpoint, tracking the DM-time peak
-  accurately on ultra-wide bands such as Parkes UWL (704–4032 MHz).
+- PSRFITS data decoded on the host use less memory, and the memory check
+  counts all of it.
+- Sub-band searches of ultra-wide bands no longer hold back candidates of a
+  narrow top band for minutes.
+- `run.toml` gives the start MJD of a PSRDADA input.
 
 ## [0.3.0] - 2026-12-28
 
 ### Changed
 
-- frost builds against dmt 0.10.0 (0.9.5 before) and psrio 0.7.6 (0.7.5
-  before). CUDA builds need CMake 3.25.2.
-- Configuration values must have their key's TOML type: a boolean is no
-  longer read as a number, nor a number as a boolean, nor a float as an
-  integer. A whole number is still a valid float.
-- `frost baseband` refuses `output.beam` and the RFI settings it never used
-  (`rfi.fill`, `rfi.zero_dm`, `rfi.zero_dm_degree`,
-  `rfi.kadane_channel`).
-- `--benchmark` takes only the device, threads, async I/O and verbosity from
-  the command line and configuration file; no other option alters it.
-- `--cluster-mode off|chain|seeded` (`search.cluster_mode`) replaces
-  `--cluster`, `--cluster-mode` and `--subband-dedup`. `seeded` also selects
-  the seeded sub-band merging; `off` replaces `--no-cluster`.
-- Every run ends with the number of detections and candidates, the file and
-  the strongest candidate. `-v` logs a short plan and a line per gulp, and
-  prints the stage times (as `--profile` did) without realtime factors; other
-  details move to `-vv`.
-- Only the per-gulp limit `search.max_candidates` warns when it drops
-  detections. Those dropped by `--max-cands-per-dm` are counted in `run.toml`
-  and at `-vv`.
-- `frost --help` groups the options by topic, one line each, with their
-  defaults.
-- An option given more than once takes its last value instead of failing.
-- `--rfi-narrow` and `--rfi-broad` replace `--clean-narrow` and
-  `--clean-broad`, `--rfi-thresh` replaces `--rfi-tol`, and
-  `--no-per-gulp-files` replaces `--single-file`.
-- Configuration files: `device`, `device_id`, `nthreads` (from `[dedisp]`) and
-  `memory_limit_mib` are in a new `[device]` table, and `baseline_length` is in
-  `[rfi]`.
-- `--benchmark` searches the DM trials of `--dm-max-snr-loss 0.1` and keeps
-  the brightest 16 detections per DM trial, as a search does, so its timings
-  do not compare with those of 0.2.0 and its candidates are repeatable.
-- Repeating `-k`/`--dada-key` searches several beams, as `--beam-dada-keys`
-  did.
-- These settings keep their configuration key but have no option any more:
-  `--cand-sep-time`, `--cand-sep-filter`, `--cand-sep-dm`,
-  `--cand-sep-dm-smear`, `--max-candidates`, `--max-pending-candidates`,
-  `--rfi-fill`, `--rfi-seed`, `--rfi-dropout`, `--rfi-mask-grow`,
-  `--rfi-kadane-channel`, `--rfi-kadane-spectrum`, `--dm-pulse-width`,
-  `--subband-max-snr-loss`, `--trapezoid`, `--async-io` and `--beam`.
-
-- Library: `<frost/config/config.hpp>` is `<frost/common/config.hpp>`, and
-  `<frost/dedisp/dedisp.hpp>` is `<frost/pipeline/dedisp.hpp>`, in namespace
-  `frost::pipeline`. `run_benchmark()` is in `<frost/pipeline/pipeline.hpp>`.
-- Library: `RFICleaner::execute()` cleans float32 data in place; it no longer
-  takes packed integers. `execute_normalized()` still reads every depth.
+- dmt 0.10.0 (was 0.9.5) and psrio 0.7.6 (was 0.7.5). CUDA builds need
+  CMake 3.25.2.
+- `--cluster-mode off|chain|seeded` replaces `--cluster`, `--no-cluster` and
+  `--subband-dedup`.
+- `--rfi-narrow`, `--rfi-broad` and `--rfi-thresh` replace `--clean-narrow`,
+  `--clean-broad` and `--rfi-tol`; `--no-per-gulp-files` replaces
+  `--single-file`; repeated `-k` replaces `--beam-dada-keys`.
+- Configuration file only, no longer options: `--cand-sep-*`,
+  `--max-candidates`, `--max-pending-candidates`, `--rfi-fill`,
+  `--rfi-seed`, `--rfi-dropout`, `--rfi-mask-grow`, `--rfi-kadane-*`,
+  `--dm-pulse-width`, `--subband-max-snr-loss`, `--trapezoid`, `--async-io`
+  and `--beam`.
+- Configuration files: `device`, `device_id`, `nthreads` and
+  `memory_limit_mib` move to `[device]`, and `baseline_length` to `[rfi]`.
+  Values must have their key's TOML type.
+- `frost baseband` refuses `output.beam` and the RFI settings that it never
+  used.
+- Every run ends with a summary of its candidates. `-v` logs a line per gulp
+  and the stage times; other details move to `-vv`.
+- `frost --help` groups the options by topic. An option given twice takes its
+  last value.
+- `--benchmark` ignores all search options; its timings do not compare with
+  those of 0.2.0.
+- Library: `<frost/config/config.hpp>` is now `<frost/common/config.hpp>`,
+  `<frost/dedisp/dedisp.hpp>` is `<frost/pipeline/dedisp.hpp>`, and
+  `RFICleaner::execute()` cleans float32 data in place.
 
 ### Fixed
 
 - CUDA builds work with CUDA 12.4.
-- A multi-beam search warns when it shortens the default gulp or may run out
-  of host memory, as a single-beam search does.
-- `frost baseband` caps `--memory-mib` by the memory that is available, as
-  the other searches do.
-- `nsamps_gulp = 262144` in a configuration file is kept as given, not
-  shortened like the default.
-- `--config` both before and after `baseband` is an error; both files used
-  to be ignored.
-- `frost baseband` applies `-v` to library messages and warns when a GPU run
-  ignores `--nthreads`.
+- Multi-beam and baseband searches check and report memory as single-beam
+  searches do.
+- An explicit `nsamps_gulp = 262144` is kept, and a refused `--nsamps-gulp`
+  is told one that fits.
+- `--config` given both before and after `baseband` is an error; both files
+  used to be ignored.
 - Sub-band rows with a non-finite DM are never merged.
-- A GPU run takes any `--baseline-length` the CPU does, and channels with an
-  extreme float32 scale no longer give NaN.
-- A refused `--nsamps-gulp` is told one that fits, and a GPU run of raw
-  PSRFITS keeps a longer default gulp when host memory is tight.
+- GPU runs take any `--baseline-length` the CPU does, and extreme float32
+  channel scales no longer give NaN.
 
 ### Removed
 
-- `--fswap` (`input.fswap`): it reversed the channels together with their
-  frequencies, so it only renumbered channels. frost reads either order.
-- `--profile`: `-v` prints the stage times.
-- `--rfi-equalize` (`rfi.equalize`): the search calibrates every channel
-  afterwards, so it changed nothing that was searched.
-- `--max-giant-rate` (`search.max_giant_rate`): it dropped detections in
-  arrival order, whatever their S/N.
-- `--overflow-policy` (`search.overflow_policy`): the brightest detections
-  are always kept.
-- The 0.1 names `--dedisp-backend` (use `--device`) and `[input].sigproc_file`
-  (use `files`).
-- The switches of the single channel moments (`rfi.moments.mean`, `std`,
-  `skewness`, `kurtosis`, `autocorr`) and `rfi.iqrm.radius`: all five are
-  always used, and IQRM compares channels up to a tenth of the band apart.
-- Legacy `--dm-tol` (`dedisp.dm_tol`) and `--dm-nbits` (`dedisp.dm_nbits` /
-  `DedispConfig::dm_dtype` / `dm_dtype_from_nbits()`): DM trial spacing now
-  always uses `--dm-max-snr-loss` in `(0, 1)`, and FDMT always writes float32.
-
-- Library: the headers `search/merge.hpp`, `search/rate_limiter.hpp`,
-  `prepare/spectra.hpp` and `utils/stats.hpp`; `estimate_host_memory()`,
-  `check_host_memory()` (use `check_memory()`) and `max_gulp_within()`;
-  `RFICleaner::config()` and its copying `execute(in, out)`;
-  `data_frequency_axis()`; `RunProfile::dedisp_steps`;
-  `SearchConfig::overflow_policy`; the unused types, `from_nbits()`, `to_nbits()`
-  and `to_sample_type()` of `common/policies.hpp`; and helpers that only frost
-  itself used.
+- `--fswap`, `--rfi-equalize`, `--max-giant-rate` and `--overflow-policy`,
+  with their configuration keys, and `--profile` (use `-v`).
+- `--dm-tol` and `--dm-nbits`: DM trials always follow `--dm-max-snr-loss`,
+  and FDMT always writes float32.
+- `--dedisp-backend` (use `--device`) and `[input].sigproc_file` (use
+  `files`).
+- `rfi.iqrm.radius` and the switches of single channel moments
+  (`rfi.moments.mean`, `std`, `skewness`, `kurtosis`, `autocorr`).
+- Library: `search/merge.hpp`, `search/rate_limiter.hpp`,
+  `prepare/spectra.hpp`, `utils/stats.hpp`, `check_host_memory()` (use
+  `check_memory()`) and other unused helpers.
 
 ## [0.2.0] - 2026-12-10
 
@@ -224,7 +158,8 @@ The first release, 0.1.0.
 - The frost logo (a snowflake of FDMT merge trees), tagline lockup and
   favicon, generated reproducibly by `docs/logo-src/make_logo.py`.
 
-[Unreleased]: https://github.com/pravirkr/frost/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/pravirkr/frost/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/pravirkr/frost/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/pravirkr/frost/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/pravirkr/frost/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/pravirkr/frost/releases/tag/v0.1.0
