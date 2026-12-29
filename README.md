@@ -60,9 +60,18 @@ frost -k dada --dm-max 2000 --subband-levels 2 --per-gulp-files --output-dir out
 frost --file obs.fil --rfi-moments --rfi-iqrm --kill-file bad.kill --provenance
 ```
 
+```bash
+# Save an image of every candidate, then sort them in a browser
+pip install ./python
+frost --file obs.fil --cutouts --output-dir out
+frost-view out/candidates_cutouts.manifest
+```
+
 Each row of the `.cand` file is one candidate: S/N, sample, time, width,
 DM and the band it was found in. See
-[Candidates](https://frost.readthedocs.io/en/latest/user_guide/candidates.html).
+[Candidates](https://frost.readthedocs.io/en/latest/user_guide/candidates.html),
+and [From a search to sorted candidates](https://frost.readthedocs.io/en/latest/getting_started/sorting.html)
+for plots, FETCH scores and sorting.
 
 ## Installation
 

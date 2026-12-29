@@ -1,5 +1,8 @@
 # Cutouts
 
+[From a search to sorted candidates](../getting_started/sorting.md) is a short
+tutorial. This page has the details.
+
 A cutout is the data around one candidate, dedispersed at its DM and ready to
 look at or to classify. frost writes two planes of 256 by 256 pixels per
 candidate to HDF5:

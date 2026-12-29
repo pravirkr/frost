@@ -12,5 +12,5 @@ pip install ./python
 ```
 
 They read files only and need numpy, h5py, matplotlib and scipy; frost itself
-needs no Python. The Cutouts page of the frost user guide
-(`docs/user_guide/cutouts.md`) describes them.
+needs no Python. `docs/getting_started/sorting.md` is a tutorial, and the
+Cutouts page of the user guide (`docs/user_guide/cutouts.md`) has the details.

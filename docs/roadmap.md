@@ -226,7 +226,7 @@ bottleneck on the fused engine.
   GPU runs on 1 host core); device clustering remains an option if depth-5
   UWL or extreme candidate storms still bottleneck host clustering.
 - `SubbandDedupPlan` compares all pairs per gulp (measured < 0.35 s per
-  30-min scan on Effelsberg UBB depth 3); windowing on aligned time would
+  30-min scan of a wide band, depth 3); windowing on aligned time would
   bound worst-case storms.
 - GPU runs use pageable host copies and do not overlap the next gulp's
   FDMT/RFI with the current search, except 8- and 16-bit search-mode

@@ -72,6 +72,7 @@ awk -F '\t' '$1 >= 8 && $6 >= 3' out/candidates.cand
 
 ## Next steps
 
+- [Look at the candidates](sorting.md) and sort the real ones out.
 - Use a [configuration file](../user_guide/configuration.md) to keep the
   settings of a survey in one place.
 - Turn on more [RFI strategies](../user_guide/rfi.md) for dirty data.
