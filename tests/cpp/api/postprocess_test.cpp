@@ -366,6 +366,50 @@ TEST_CASE("sub-band dedup releases a narrow row no wider row can join",
     CHECK_THROWS(frost::search::CandidatePostprocessPlan(cfg, {8, 0.001, 1.0}));
 }
 
+TEST_CASE("sub-band dedup holds a narrow top band no longer than the search's "
+          "own DM range needs",
+          "[postprocess][streaming][subband][cutout]") {
+    // Parkes UWL at sub-band depth 4: the top band is 208 MHz wide at
+    // 3.8 GHz, where one boxcar of smearing spans tens of thousands of DM
+    // units. No row lies above the search's dm_max, so none can arrive later
+    // than the delay there.
+    constexpr double kTsamp  = 64.0e-6;
+    constexpr double kBottom = 704.0;
+    constexpr double kDmMax  = 1100.0;
+    constexpr float kLow     = 3824.0F;
+    frost::config::SearchConfig cfg;
+    cfg.boxcar_max       = 128;
+    cfg.subband_levels   = 4;
+    auto narrow          = peak();
+    narrow.dm            = 1000.0F;
+    narrow.chan_begin    = 6240;
+    narrow.chan_end      = 6656;
+    narrow.f_low_mhz     = kLow;
+    narrow.f_high_mhz    = 4032.0F;
+    narrow.subband_level = 4;
+    narrow.subband_idx   = 15;
+    // The delay at dm_max from the cold-plasma law, and the time window.
+    const double delay = 4149.377593 * kDmMax *
+                         ((1.0 / (kBottom * kBottom)) -
+                          (1.0 / (static_cast<double>(kLow) * kLow))) /
+                         kTsamp;
+    const auto needed  = static_cast<frost::SizeType>(
+        100.0 + delay + static_cast<double>(cfg.cand_sep_time * 128));
+    const auto released_at = [&](double dm_max, frost::SizeType frontier) {
+        frost::search::CandidatePostprocessLayout layout{6656, kTsamp, 0.5,
+                                                         kBottom};
+        layout.dm_max = dm_max;
+        frost::search::CandidatePostprocessPlan plan(cfg, layout);
+        return plan.execute(view({narrow}), frontier, false, frontier)
+            .candidates.size();
+    };
+    CHECK(released_at(kDmMax, needed - 64) == 0); // a wide row may still come
+    CHECK(released_at(kDmMax, needed + 64) == 1);
+    // Without the bound the row waits for a DM no trial has.
+    CHECK(released_at(0.0, needed + 64) == 0);
+    CHECK_THROWS(released_at(-1.0, needed));
+}
+
 TEST_CASE("the post-processing estimate covers what the plan reserves",
           "[postprocess][memory]") {
     frost::config::SearchConfig cfg;

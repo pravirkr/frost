@@ -498,6 +498,30 @@ TEST_CASE("GPU raw PSRFITS host estimate budgets pinned chunk ring not whole "
           source.bytes_per_sample() * cfg.nsamps_gulp);
 }
 
+TEST_CASE("PSRFITS read on the host budgets the reader's own buffer",
+          "[memory][psrfits]") {
+    const auto dir = frost::test::unique_temp_dir("memory_psrfits_host");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans        = 512;
+    spec.nsamps        = 1024;
+    const auto samples = frost::testing::fake_samples(spec, {});
+    PipelineConfig cfg;
+    cfg.input.files       = {frost::testing::write_fake_psrfits(
+        (dir / "obs.sf").string(), spec, samples, 256, 0.0)};
+    cfg.dedisp.dm_max     = 20.0F;
+    cfg.search.boxcar_max = 64;
+    auto source           = frost::pipeline::open_input(cfg.input);
+    const auto input      = [&](SizeType gulp) {
+        cfg.nsamps_gulp = gulp;
+        return check_memory(cfg, source, false, 1024 * kGiB)
+            .estimate.input_bytes;
+    };
+    // Two float32 gulps and the reader's buffer, of at most 64 MiB.
+    const SizeType stride = 512 * sizeof(float);
+    CHECK(input(16384) == 3 * 16384 * stride);
+    CHECK(input(262144) == (2 * 262144 * stride) + (64 * kMiB));
+}
+
 TEST_CASE("a refused gulp is told a smaller one that fits",
           "[memory][robust]") {
     const auto dir = frost::test::unique_temp_dir("refused_gulp");

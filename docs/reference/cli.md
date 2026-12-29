@@ -17,8 +17,9 @@ command can be changed by adding to its end. Options that take a list
 (`--file`, `--beam-files`, `--dada-key`, `--zap-chans`, `--zap-freqs`) collect
 every value.
 
-The coherent search of raw voltages is a subcommand with its own options: see
-[Baseband search](#baseband-search).
+Two subcommands have their own options: `frost cutout`, for
+[cutouts of an earlier search](#cutouts-of-an-earlier-search), and
+`frost baseband`, the coherent [search of raw voltages](#baseband-search).
 
 ## General
 
@@ -117,6 +118,62 @@ See [The search](../user_guide/search.md).
 
 The tolerances are the `search.cand_sep_*` keys. See
 [Candidates](../user_guide/candidates.md).
+
+## Cutouts
+
+| Option | Default | Key | Description |
+|---|---|---|---|
+| `--cutouts` | off | `cutout.enabled` | Write a cutout of every candidate to HDF5. |
+| `--cutout-dir DIR` | `--output-dir` | `cutout.output_dir` | Directory of the cutout files; created if needed. |
+| `--cutout-layout NAME` | `consolidated` | `cutout.layout` | `consolidated` (up to 24576 candidates per file) or `per-candidate`. |
+| `--cutout-dtype NAME` | `fp32` | `cutout.dtype` | Pixel type: `fp32`, or `fp16` for half the size. |
+| `--cutout-dmt-span NAME` | `zoomed` | `cutout.dmt_span` | DM axis of the DM-time plane: `zoomed` around the candidate, or `fetch` (0 to twice its DM). |
+| `--cutout-snr-min SNR` | `0` | `cutout.snr_min` | Lowest S/N cut out (`snr_best`). |
+| `--cutout-dm-min DM` | `0` | `cutout.dm_min` | Lowest DM cut out. |
+| `--cutout-dm-max DM` | no limit | `cutout.dm_max` | Highest DM cut out. |
+| `--cutout-width-max MS` | `30` | `cutout.width_max` | Widest pulse cut out, in ms (`0`: no limit). |
+| `--cutout-members-min N` | `0` | `cutout.members_min` | Lowest cluster member count cut out (`0`: no limit). |
+| `--cutout-max-per-gulp N` | no limit | `cutout.max_per_gulp` | Cut out only the brightest `N` candidates of each gulp. |
+| `--cutout-ring-mib N` | automatic | `cutout.ring_mib` | Host memory for the recent data of each beam, MiB. |
+
+See [Cutouts](../user_guide/cutouts.md).
+
+## Cutouts of an earlier search
+
+```text
+frost cutout --file PATH... --cand PATH... [OPTIONS]
+```
+
+`frost cutout` cuts the candidates of a finished search out of its input.
+`frost cutout --help` prints its options.
+
+| Option | Default | Key | Description |
+|---|---|---|---|
+| `--file PATH...` | required | `input.files` | The files that were searched, in time order. |
+| `--cand PATH...` | required |  | `.cand` files of the search. |
+| `--provenance-file FILE` |  |  | `run.toml` of the search. Its RFI excision, gulp, baseline length and search range replace those of a `--config` file; options override them. |
+| `--output-dir DIR` | `.` | `cutout.output_dir` | Directory of the cutout files; created if needed. |
+| `--cutout-layout NAME` | `consolidated` | `cutout.layout` | `consolidated` (up to 24576 candidates per file) or `per-candidate`. |
+| `--cutout-dtype NAME` | `fp32` | `cutout.dtype` | Pixel type: `fp32`, or `fp16` for half the size. |
+| `--cutout-dmt-span NAME` | `zoomed` | `cutout.dmt_span` | DM axis of the DM-time plane: `zoomed` around the candidate, or `fetch` (0 to twice its DM). |
+| `--cutout-dmt-exact` | off | `cutout.dmt_exact` | Sum every channel at every DM instead of sub-bands, at full time resolution. Slow, and only with `--cutout-dmt-span fetch`. |
+| `--cutout-subbands NAME` | `best-full` | `cutout.subband_mode` | Bands cut out for a sub-band candidate: `best-full` (its own, and the full band), `best` or `full`. |
+| `--cutout-snr-min SNR` | `0` | `cutout.snr_min` | Lowest S/N cut out (`snr_best`). |
+| `--cutout-dm-min DM` | `0` | `cutout.dm_min` | Lowest DM cut out. |
+| `--cutout-dm-max DM` | no limit | `cutout.dm_max` | Highest DM cut out. |
+| `--cutout-width-max MS` | `30` | `cutout.width_max` | Widest pulse cut out, in ms (`0`: no limit). |
+| `--cutout-members-min N` | `0` | `cutout.members_min` | Lowest cluster member count cut out (`0`: no limit). |
+| `--rfi-off` | off |  | Excise nothing: only calibrate, and leave out the zapped channels. |
+
+Shared with the search:
+
+- **General:** `--config`, `-v`/`--verbose`
+- **Input:** `--input-beam`
+- **Device and memory:** `--device`, `--nthreads`, `--device-id`,
+  `--memory-mib`, `--nsamps-gulp`
+- **RFI excision:** every option of the search
+
+See [Cutouts](../user_guide/cutouts.md).
 
 ## Baseband search
 

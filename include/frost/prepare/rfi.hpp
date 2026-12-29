@@ -268,6 +268,11 @@ public:
     std::span<const float> execute_normalized(std::span<const uint8_t> block,
                                               SizeType nsamps = 0);
 
+    /** Counts `count` blocks as cleaned, for a caller that jumps over part of
+     * a recording: the random values that fill excised samples depend on a
+     * block's number. */
+    void skip_blocks(uint64_t count) noexcept;
+
     /** Per channel, 1 = good, 0 = masked in the last block (static zaps
      * only before the first). Masked channels are filled with their fill
      * value and should also be excluded from dedispersion. */

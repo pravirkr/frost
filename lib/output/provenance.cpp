@@ -20,6 +20,7 @@
 #include <frost/common/policies.hpp>
 #include <frost/common/version.hpp>
 #include <frost/output/provenance.hpp>
+#include <frost/pipeline/input.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/pipeline/profile.hpp>
@@ -43,7 +44,7 @@ toml::table intensity_input(const config::PipelineConfig& cfg,
         {"tsamp_seconds", source.tsamp()},
         {"channel0_mhz", source.fch1()},
         {"channel_step_mhz", source.foff()},
-        {"start_mjd", source.tstart()},
+        {"start_mjd", pipeline::start_mjd(source)},
         {"utc_start_unix", static_cast<int64_t>(source.utc_start())},
         {"refdm", source.refdm().value_or(0.0)},
         {"coherent_dm", pipeline::resolve_coherent_dm(cfg.dedisp, source)},
@@ -134,6 +135,7 @@ public:
             }
         }
         m_record.insert("config_effective", toml::parse(cfg.to_toml_string()));
+        m_cutouts = cfg.cutout.enabled;
         toml::array command;
         for (const auto& arg : argv) {
             command.push_back(arg);
@@ -174,6 +176,9 @@ public:
                            {"candidates", toml_int(p.candidates)},
                            {"wall_seconds", p.wall_s},
                        });
+            if (m_cutouts) {
+                insert_cutouts(*m_record["run"].as_table(), p);
+            }
             m_record.insert_or_assign(
                 "memory",
                 toml::table{
@@ -213,8 +218,27 @@ public:
     }
 
 private:
+    static void insert_cutouts(toml::table& run,
+                               const pipeline::RunProfile& p) {
+        const auto& c = p.cutouts;
+        run.insert("cutout_written", toml_int(c.written));
+        run.insert("cutout_files", toml_int(c.files));
+        run.insert("cutout_skipped_filter", toml_int(c.skipped_filter));
+        run.insert("cutout_skipped_limit", toml_int(c.skipped_limit));
+        run.insert("cutout_dropped_evicted", toml_int(c.dropped_evicted));
+        run.insert("cutout_dropped_queue", toml_int(c.dropped_queue));
+        run.insert("cutout_ring_bytes", toml_int(c.ring_bytes));
+        run.insert("cutout_device_bytes", toml_int(c.device_bytes));
+        run.insert("cutout_seconds", p.cutout_s);
+        run.insert("cutout_stage1_seconds", c.stage1_s);
+        run.insert("cutout_stage2_seconds", c.stage2_s);
+        run.insert("cutout_norm_seconds", c.norm_s);
+        run.insert("cutout_write_seconds", c.write_s);
+    }
+
     std::filesystem::path m_path;
     toml::table m_record;
+    bool m_cutouts = false;
 };
 RunProvenancePlan::RunProvenancePlan(std::filesystem::path path,
                                      const config::PipelineConfig& cfg,

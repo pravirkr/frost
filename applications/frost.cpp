@@ -22,6 +22,7 @@
 
 #include <frost/common/config.hpp>
 #include <frost/common/version.hpp>
+#include <frost/output/cutout.hpp>
 #include <frost/output/provenance.hpp>
 #include <frost/pipeline/baseband.hpp>
 #include <frost/pipeline/input.hpp>
@@ -322,39 +323,11 @@ std::optional<float> parse_coherent_dm(const std::string& text) {
     return dm;
 }
 
-// The search options of `frost` and, with `baseband`, of `frost baseband`,
-// which takes a subset. A callback runs only when its option is given, so a
-// configuration file's value is otherwise kept.
-void add_search_options(CLI::App& target,
+void add_device_options(CLI::App& target,
                         frost::config::PipelineConfig& cfg,
-                        std::string& kill_file,
                         bool baseband) {
     const frost::config::PipelineConfig defaults;
-    const char* unit = baseband ? "block" : "gulp";
-    const auto group = [&target](const char* name) {
-        target.option_defaults()->group(name);
-    };
-
-    group("Output");
-    target
-        .add_option("--output-dir", cfg.output.output_dir,
-                    with_default("Directory for the candidate files",
-                                 defaults.output.output_dir))
-        ->option_text("DIR");
-    target.add_flag("--provenance,!--no-provenance", cfg.output.provenance,
-                    with_default("Also write the settings and run details to "
-                                 "run.toml",
-                                 defaults.output.provenance));
-
-    if (!baseband) {
-        target.add_flag("--per-gulp-files,!--no-per-gulp-files",
-                        cfg.output.per_gulp_files,
-                        with_default("One candidate file per gulp, for live "
-                                     "searches",
-                                     defaults.output.per_gulp_files));
-    }
-
-    group("Device and memory");
+    target.option_defaults()->group("Device and memory");
     target
         .add_option_function<std::string>(
             "--device",
@@ -380,104 +353,20 @@ void add_search_options(CLI::App& target,
     if (!baseband) {
         target
             .add_option("--nsamps-gulp", cfg.nsamps_gulp,
-                        with_default("Samples searched at a time; the default "
+                        with_default("Samples processed at a time; the default "
                                      "adapts to memory",
                                      defaults.nsamps_gulp))
             ->option_text("N");
     }
+}
 
-    group("Dedispersion");
-    target
-        .add_option("--dm-min", cfg.dedisp.dm_min,
-                    with_default("Lowest DM, pc cm^-3", defaults.dedisp.dm_min))
-        ->option_text("DM");
-    target
-        .add_option(
-            "--dm-max", cfg.dedisp.dm_max,
-            with_default("Highest DM, pc cm^-3", defaults.dedisp.dm_max))
-        ->option_text("DM");
-    if (!baseband) {
-        target
-            .add_option("--dm-max-snr-loss", cfg.dedisp.dm_max_snr_loss,
-                        with_default("Largest S/N fraction lost between DM "
-                                     "trials",
-                                     defaults.dedisp.dm_max_snr_loss))
-            ->option_text("F");
-        target
-            .add_option_function<std::string>(
-                "--coherent-dm",
-                [&cfg](const std::string& text) {
-                    cfg.dedisp.coherent_dm = parse_coherent_dm(text);
-                },
-                "DM the channels were coherently dedispersed to, or auto [0]")
-            ->option_text("DM");
-    }
-
-    group("Search");
-    target
-        .add_option("--detect-thresh", cfg.search.detect_thresh,
-                    with_default("Detection threshold, S/N",
-                                 defaults.search.detect_thresh))
-        ->option_text("SNR");
-    target
-        .add_option("--boxcar-max", cfg.search.boxcar_max,
-                    with_default("Widest pulse searched, samples (at most "
-                                 "4096)",
-                                 baseband ? frost::config::kBasebandBoxcarMax
-                                          : defaults.search.boxcar_max))
-        ->option_text("N");
-    target
-        .add_option("--wtsp", cfg.search.wtsp,
-                    with_default("Width spacing: 2 doubles, 1 tries every "
-                                 "width",
-                                 defaults.search.wtsp))
-        ->option_text("F");
-    if (!baseband) {
-        target
-            .add_option("--subband-levels", cfg.search.subband_levels,
-                        with_default("Also search sub-bands: 1 halves, 2 "
-                                     "quarters, ...",
-                                     defaults.search.subband_levels))
-            ->option_text("N");
-        target
-            .add_option(
-                "--waterfall-nbits", cfg.search.waterfall_nbits,
-                with_default(
-                    "Waterfall bits: 32, or 8 for a quarter of the memory",
-                    defaults.search.waterfall_nbits))
-            ->option_text("N");
-    }
-    target
-        .add_option(
-            "--max-cands-per-dm", cfg.search.max_cands_per_dm,
-            with_default(
-                fmt::format("Detections kept per DM trial and {}", unit),
-                defaults.search.max_cands_per_dm))
-        ->option_text("N");
-    target
-        .add_option_function<std::string>(
-            "--peak-mode",
-            [&cfg](const std::string& mode) {
-                cfg.search.peak_mode =
-                    frost::config::peak_mode_from_string(mode);
-            },
-            with_default("Peaks kept: per_width, across_widths or all",
-                         frost::config::to_string(defaults.search.peak_mode)))
-        ->option_text("MODE");
-    target
-        .add_option_function<std::string>(
-            "--cluster-mode",
-            [&cfg](const std::string& mode) {
-                cfg.search.cluster_mode =
-                    frost::config::cluster_mode_from_string(mode);
-            },
-            with_default(
-                "Clustering: chain, seeded (for bright pulsars) or off",
-                frost::config::to_string(defaults.search.cluster_mode)))
-        ->option_text("MODE");
-
+void add_rfi_options(CLI::App& target,
+                     frost::config::PipelineConfig& cfg,
+                     std::string& kill_file,
+                     bool baseband) {
+    const frost::config::PipelineConfig defaults;
     auto& rfi = cfg.rfi;
-    group("RFI excision");
+    target.option_defaults()->group("RFI excision");
     if (!baseband) {
         using ChannelPairs =
             std::vector<std::pair<frost::SizeType, frost::SizeType>>;
@@ -573,6 +462,232 @@ void add_search_options(CLI::App& target,
         ->option_text("S");
 }
 
+// The cutout options of `frost` or, with `offline`, of `frost cutout`.
+void add_cutout_options(CLI::App& target,
+                        frost::config::CutoutConfig& cut,
+                        bool offline) {
+    using frost::config::to_string;
+    const frost::config::CutoutConfig defaults;
+    target.option_defaults()->group("Cutouts");
+    if (!offline) {
+        target.add_flag("--cutouts,!--no-cutouts", cut.enabled,
+                        with_default("Also write a cutout of every candidate "
+                                     "to HDF5",
+                                     defaults.enabled));
+        target
+            .add_option("--cutout-dir", cut.output_dir,
+                        "Directory for the cutouts [the output directory]")
+            ->option_text("DIR");
+    }
+    target
+        .add_option_function<std::string>(
+            "--cutout-layout",
+            [&cut](const std::string& name) {
+                cut.layout = frost::config::cutout_layout_from_string(name);
+            },
+            with_default("Files: consolidated (many candidates each) or "
+                         "per-candidate",
+                         to_string(defaults.layout)))
+        ->option_text("NAME");
+    target
+        .add_option_function<std::string>(
+            "--cutout-dtype",
+            [&cut](const std::string& name) {
+                cut.dtype = frost::config::cutout_dtype_from_string(name);
+            },
+            with_default("Pixels: fp32, or fp16 for half the space",
+                         to_string(defaults.dtype)))
+        ->option_text("NAME");
+    target
+        .add_option_function<std::string>(
+            "--cutout-dmt-span",
+            [&cut](const std::string& name) {
+                cut.dmt_span = frost::config::dmt_span_from_string(name);
+            },
+            with_default("DM axis: zoomed around the candidate, or fetch (0 "
+                         "to twice its DM)",
+                         to_string(defaults.dmt_span)))
+        ->option_text("NAME");
+    if (offline) {
+        target.add_flag("--cutout-dmt-exact,!--no-cutout-dmt-exact",
+                        cut.dmt_exact,
+                        with_default("Sum every channel at every DM, without "
+                                     "sub-bands (slow; fetch DM span only)",
+                                     defaults.dmt_exact));
+        target
+            .add_option_function<std::string>(
+                "--cutout-subbands",
+                [&cut](const std::string& name) {
+                    cut.subband_mode =
+                        frost::config::cutout_subband_mode_from_string(name);
+                },
+                with_default("Bands of a sub-band candidate: best-full, best "
+                             "or full",
+                             to_string(defaults.subband_mode)))
+            ->option_text("NAME");
+    }
+    target
+        .add_option("--cutout-snr-min", cut.snr_min,
+                    with_default("Lowest S/N cut out", defaults.snr_min))
+        ->option_text("SNR");
+    target
+        .add_option("--cutout-dm-min", cut.dm_min,
+                    with_default("Lowest DM cut out", defaults.dm_min))
+        ->option_text("DM");
+    target
+        .add_option("--cutout-dm-max", cut.dm_max,
+                    "Highest DM cut out [no limit]")
+        ->option_text("DM");
+    target
+        .add_option("--cutout-width-max", cut.width_max,
+                    with_default("Widest pulse cut out, ms (0: no limit)",
+                                 defaults.width_max))
+        ->option_text("MS");
+    target
+        .add_option("--cutout-members-min", cut.members_min,
+                    with_default("Lowest cluster member count cut out",
+                                 defaults.members_min))
+        ->option_text("N");
+    if (!offline) {
+        target
+            .add_option("--cutout-max-per-gulp", cut.max_per_gulp,
+                        "Cutouts per gulp, brightest first [no limit]")
+            ->option_text("N");
+        target
+            .add_option("--cutout-ring-mib", cut.ring_mib,
+                        "Host memory for the recent data of each beam, MiB "
+                        "[automatic]")
+            ->option_text("N");
+    }
+}
+
+// The search options of `frost` and, with `baseband`, of `frost baseband`,
+// which takes a subset. A callback runs only when its option is given, so a
+// configuration file's value is otherwise kept.
+void add_search_options(CLI::App& target,
+                        frost::config::PipelineConfig& cfg,
+                        std::string& kill_file,
+                        bool baseband) {
+    const frost::config::PipelineConfig defaults;
+    const char* unit = baseband ? "block" : "gulp";
+    const auto group = [&target](const char* name) {
+        target.option_defaults()->group(name);
+    };
+
+    group("Output");
+    target
+        .add_option("--output-dir", cfg.output.output_dir,
+                    with_default("Directory for the candidate files",
+                                 defaults.output.output_dir))
+        ->option_text("DIR");
+    target.add_flag("--provenance,!--no-provenance", cfg.output.provenance,
+                    with_default("Also write the settings and run details to "
+                                 "run.toml",
+                                 defaults.output.provenance));
+
+    if (!baseband) {
+        target.add_flag("--per-gulp-files,!--no-per-gulp-files",
+                        cfg.output.per_gulp_files,
+                        with_default("One candidate file per gulp, for live "
+                                     "searches",
+                                     defaults.output.per_gulp_files));
+    }
+
+    add_device_options(target, cfg, baseband);
+
+    group("Dedispersion");
+    target
+        .add_option("--dm-min", cfg.dedisp.dm_min,
+                    with_default("Lowest DM, pc cm^-3", defaults.dedisp.dm_min))
+        ->option_text("DM");
+    target
+        .add_option(
+            "--dm-max", cfg.dedisp.dm_max,
+            with_default("Highest DM, pc cm^-3", defaults.dedisp.dm_max))
+        ->option_text("DM");
+    if (!baseband) {
+        target
+            .add_option("--dm-max-snr-loss", cfg.dedisp.dm_max_snr_loss,
+                        with_default("Largest S/N fraction lost between DM "
+                                     "trials",
+                                     defaults.dedisp.dm_max_snr_loss))
+            ->option_text("F");
+        target
+            .add_option_function<std::string>(
+                "--coherent-dm",
+                [&cfg](const std::string& text) {
+                    cfg.dedisp.coherent_dm = parse_coherent_dm(text);
+                },
+                "DM the channels were coherently dedispersed to, or auto [0]")
+            ->option_text("DM");
+    }
+
+    group("Search");
+    target
+        .add_option("--detect-thresh", cfg.search.detect_thresh,
+                    with_default("Detection threshold, S/N",
+                                 defaults.search.detect_thresh))
+        ->option_text("SNR");
+    target
+        .add_option("--boxcar-max", cfg.search.boxcar_max,
+                    with_default("Widest pulse searched, samples (at most "
+                                 "4096)",
+                                 baseband ? frost::config::kBasebandBoxcarMax
+                                          : defaults.search.boxcar_max))
+        ->option_text("N");
+    target
+        .add_option("--wtsp", cfg.search.wtsp,
+                    with_default("Width spacing: 2 doubles, 1 tries every "
+                                 "width",
+                                 defaults.search.wtsp))
+        ->option_text("F");
+    if (!baseband) {
+        target
+            .add_option("--subband-levels", cfg.search.subband_levels,
+                        with_default("Also search sub-bands: 1 halves, 2 "
+                                     "quarters, ...",
+                                     defaults.search.subband_levels))
+            ->option_text("N");
+        target
+            .add_option(
+                "--waterfall-nbits", cfg.search.waterfall_nbits,
+                with_default(
+                    "Waterfall bits: 32, or 8 for a quarter of the memory",
+                    defaults.search.waterfall_nbits))
+            ->option_text("N");
+    }
+    target
+        .add_option(
+            "--max-cands-per-dm", cfg.search.max_cands_per_dm,
+            with_default(
+                fmt::format("Detections kept per DM trial and {}", unit),
+                defaults.search.max_cands_per_dm))
+        ->option_text("N");
+    target
+        .add_option_function<std::string>(
+            "--peak-mode",
+            [&cfg](const std::string& mode) {
+                cfg.search.peak_mode =
+                    frost::config::peak_mode_from_string(mode);
+            },
+            with_default("Peaks kept: per_width, across_widths or all",
+                         frost::config::to_string(defaults.search.peak_mode)))
+        ->option_text("MODE");
+    target
+        .add_option_function<std::string>(
+            "--cluster-mode",
+            [&cfg](const std::string& mode) {
+                cfg.search.cluster_mode =
+                    frost::config::cluster_mode_from_string(mode);
+            },
+            with_default(
+                "Clustering: chain, seeded (for bright pulsars) or off",
+                frost::config::to_string(defaults.search.cluster_mode)))
+        ->option_text("MODE");
+
+    add_rfi_options(target, cfg, kill_file, baseband);
+}
+
 // The options every search starts with.
 void add_general_options(CLI::App& target,
                          frost::config::PipelineConfig& cfg,
@@ -595,6 +710,70 @@ void add_general_options(CLI::App& target,
                     unit));
 }
 
+// What only `frost cutout` takes.
+struct CutoutRun {
+    std::vector<std::string> candidates;
+    std::string output_dir;
+    bool rfi_off         = false;
+    bool gulp_is_default = true;
+};
+
+// `frost cutout`: cuts the candidates of an earlier search out of its input.
+int run_cutout(frost::config::PipelineConfig cfg,
+               const CutoutRun& run,
+               const std::string& kill_file) {
+    if (cfg.input.files.empty() || run.candidates.empty()) {
+        throw std::invalid_argument("frost cutout needs --file and --cand");
+    }
+    cfg.input.dada_key.clear();
+    if (!run.output_dir.empty()) {
+        cfg.cutout.output_dir = run.output_dir;
+    }
+    if (run.rfi_off) {
+        // The zapped channels stay out: they are part of the data's
+        // description.
+        const auto rfi         = std::exchange(cfg.rfi, {});
+        cfg.rfi.zap_chans      = rfi.zap_chans;
+        cfg.rfi.zap_freqs      = rfi.zap_freqs;
+        cfg.rfi.fill           = rfi.fill;
+        cfg.rfi.seed           = rfi.seed;
+        cfg.rfi.narrow.enabled = false;
+        cfg.rfi.broad.enabled  = false;
+    }
+    cfg.search.boxcar_max = 1; // nothing is searched: any gulp will do
+    cfg.validate();
+    const auto candidates = frost::output::read_candidates(run.candidates);
+    auto source           = frost::pipeline::open_input(cfg.input);
+    apply_kill_file(cfg, kill_file,
+                    static_cast<frost::SizeType>(source.nchans()));
+    const auto stats = frost::output::run_offline_cutouts(
+        cfg, source, candidates, run.gulp_is_default);
+    if (cfg.verbosity > 0) {
+        fmt::print("{}", frost::output::format_cutout_stats(stats));
+    }
+    fmt::print("{} of {} candidates cut out to {} in {:.1f} s\n", stats.written,
+               candidates.size(),
+               cfg.cutout.output_dir.empty() ? cfg.output.output_dir
+                                             : cfg.cutout.output_dir,
+               stats.wall_s);
+    return 0;
+}
+
+// Options before a subcommand belong to the intensity search; only --config
+// may stand there.
+void refuse_search_options(const CLI::App& app, const CLI::App& command) {
+    if (app.count("--config") > 0 && command.count("--config") > 0) {
+        throw std::invalid_argument("--config may be given once");
+    }
+    for (const auto* opt : app.get_options()) {
+        if (opt->count() > 0 && opt->get_name() != "--config") {
+            throw std::invalid_argument(fmt::format(
+                "{} is not a `frost {}` option (options go after `{}`)",
+                opt->get_name(), command.get_name(), command.get_name()));
+        }
+    }
+}
+
 int run_cli(int argc, char const* const* argv) {
     // Pass 1: pick up --config alone (if given), so its values become
     // the defaults that pass 2's CLI flags can then override.
@@ -603,15 +782,26 @@ int run_cli(int argc, char const* const* argv) {
     std::string config_path;
     config_pass.add_option("--config", config_path)
         ->multi_option_policy(CLI::MultiOptionPolicy::TakeLast);
+    std::string provenance_path;
+    config_pass.add_option("--provenance-file", provenance_path)
+        ->multi_option_policy(CLI::MultiOptionPolicy::TakeLast);
+    config_pass.set_version_flag("--version", std::string());
+    bool print_only = false; // --help or --version: no file is read
     try {
         config_pass.parse(argc, argv);
+    } catch (const CLI::Success&) {
+        print_only = true;
     } catch (const CLI::ParseError&) { // NOLINT(bugprone-empty-catch)
         // Ignore: pass 2 below will report real parse errors properly.
     }
+    // Only `frost cutout` takes --provenance-file, and only --config may
+    // stand before a subcommand; pass 2 refuses it anywhere else.
+    const auto others      = config_pass.remaining();
+    const bool cutout_pass = !others.empty() && others.front() == "cutout";
 
     frost::config::PipelineConfig cfg;
     std::optional<toml::table> config_doc;
-    if (!config_path.empty()) {
+    if (!config_path.empty() && !print_only) {
         try {
             // Read once: the path may be a pipe.
             std::ifstream in(config_path);
@@ -626,6 +816,19 @@ int run_cli(int argc, char const* const* argv) {
                 fmt::format("--config {}: {}", config_path, err.what()));
         }
     }
+    if (!provenance_path.empty() && cutout_pass && !print_only) {
+        // The search's own settings; how and where to run stays the user's.
+        const auto run = frost::output::read_provenance_config(provenance_path);
+        const auto here      = cfg.dedisp;
+        cfg.rfi              = run.rfi;
+        cfg.search           = run.search;
+        cfg.nsamps_gulp      = run.nsamps_gulp;
+        cfg.baseline_length  = run.baseline_length;
+        cfg.dedisp           = run.dedisp;
+        cfg.dedisp.device    = here.device;
+        cfg.dedisp.device_id = here.device_id;
+        cfg.dedisp.nthreads  = here.nthreads;
+    }
     // Whether the configuration file gives `key` (dotted), whatever its value.
     const auto config_sets = [&](std::string_view key) {
         return config_doc && config_doc->at_path(key).node() != nullptr;
@@ -634,12 +837,14 @@ int run_cli(int argc, char const* const* argv) {
     // Pass 2: full option set, seeded from `cfg` (struct defaults, or
     // pass 1's TOML-loaded values) so that any flag the user does not
     // pass on the command line keeps that value.
+    const frost::config::PipelineConfig defaults;
     CLI::App app{"frost - FDMT-accelerated Optimal Search for Radio "
                  "Transients"};
     app.formatter(std::make_shared<HelpFormatter>());
     app.usage("Usage:\n"
               "  frost --file obs.fil --dm-max 1000 --output-dir out\n"
               "  frost --file obs.fil --device cuda --subband-levels 2 -v\n"
+              "  frost cutout --help\n"
               "  frost baseband --help\n\n"
               "Defaults are in brackets. A switch that is on is turned off by "
               "its --no- form\n"
@@ -673,17 +878,18 @@ int run_cli(int argc, char const* const* argv) {
         ->option_text("KEY");
     app.add_option("--input-beam", cfg.input.beam,
                    with_default("Beam of a multi-beam HDF5 file, from 0",
-                                cfg.input.beam))
+                                defaults.input.beam))
         ->option_text("N");
     std::string kill_file;
     add_search_options(app, cfg, kill_file, false);
+    add_cutout_options(app, cfg.cutout, false);
 
     // `frost baseband`: coherent search of raw voltages. Its options are its
     // own, so intensity-only options never reach it.
     auto& rfi = cfg.rfi;
     auto* bb  = app.add_subcommand(
         "baseband", "Coherent search of raw voltages (GUPPI RAW)");
-    bb->group("Other searches");
+    bb->group("Other commands");
     bb->usage("Usage:\n"
               "  frost baseband --file scan.raw --sideband lower --tsamp 20 "
               "--dm-max 100\n\n"
@@ -715,21 +921,61 @@ int run_cli(int argc, char const* const* argv) {
         ->option_text("LO HI");
     add_search_options(*bb, cfg, kill_file, true);
 
+    // `frost cutout`: cutouts of the candidates of an earlier search.
+    CutoutRun cutout_run;
+    auto* cut = app.add_subcommand(
+        "cutout", "Cut candidates of an earlier search out of its input");
+    cut->group("Other commands");
+    cut->usage("Usage:\n"
+               "  frost cutout --file obs.fil --cand out/candidates.cand "
+               "--provenance-file out/run.toml --output-dir cutouts\n\n"
+               "Defaults are in brackets. A switch that is on is turned off by "
+               "its --no- form\n"
+               "(--no-rfi-broad). A repeated option takes its last value.");
+    add_general_options(*cut, cfg, config_path, "step");
+    cut->option_defaults()->group("Input");
+    cut->add_option("--file", cfg.input.files,
+                    "The files that were searched, in time order")
+        ->expected(1, -1)
+        ->option_text("FILE...");
+    cut->add_option("--input-beam", cfg.input.beam,
+                    with_default("Beam of a multi-beam HDF5 file, from 0",
+                                 defaults.input.beam))
+        ->option_text("N");
+    cut->add_option("--cand", cutout_run.candidates,
+                    "Candidate files of the search")
+        ->expected(1, -1)
+        ->option_text("FILE...");
+    cut->add_option("--provenance-file", provenance_path,
+                    "run.toml of the search: use its RFI excision, gulp and "
+                    "search range")
+        ->option_text("FILE");
+    cut->option_defaults()->group("Output");
+    cut->add_option("--output-dir", cutout_run.output_dir,
+                    with_default("Directory for the cutout files",
+                                 defaults.output.output_dir))
+        ->option_text("DIR");
+    add_cutout_options(*cut, cfg.cutout, true);
+    add_device_options(*cut, cfg, false);
+    add_rfi_options(*cut, cfg, kill_file, false);
+    cut->option_defaults()->group("RFI excision");
+    cut->add_flag("--rfi-off", cutout_run.rfi_off,
+                  "Calibrate and apply the channel masks given, but excise "
+                  "nothing");
+
     CLI11_PARSE(app, argc, argv);
+    const bool cutout_mode = cut->parsed();
+    if (cutout_mode) {
+        refuse_search_options(app, *cut);
+        cutout_run.gulp_is_default = cut->count("--nsamps-gulp") == 0 &&
+                                     provenance_path.empty() &&
+                                     !config_sets("nsamps_gulp");
+        frost::app::setup_logging(cfg.verbosity);
+        return run_cutout(cfg, cutout_run, kill_file);
+    }
     const bool baseband_mode = bb->parsed();
     if (baseband_mode) {
-        if (app.count("--config") > 0 && bb->count("--config") > 0) {
-            throw std::invalid_argument("--config may be given once");
-        }
-        // Options before `baseband` belong to the intensity search.
-        for (const auto* opt : app.get_options()) {
-            if (opt->count() > 0 && opt->get_name() != "--config") {
-                throw std::invalid_argument(
-                    fmt::format("{} is not a `frost baseband` option (options "
-                                "go after `baseband`)",
-                                opt->get_name()));
-            }
-        }
+        refuse_search_options(app, *bb);
         // Baseband defaults where neither the CLI nor the configuration file
         // sets them.
         const auto unset = [&](const char* option, std::string_view key) {

@@ -6,6 +6,7 @@
 #include <psrio/block_source.hpp>
 
 #include <frost/common/config.hpp>
+#include <frost/output/cutout.hpp>
 #include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/profile.hpp>
 #include <frost/prepare/rfi.hpp>
@@ -14,11 +15,20 @@ namespace frost::pipeline {
 
 /** Drives RFI calibration, streaming FDMTBoxcar detection and candidate
  * clustering/output. Contiguous peaks can span gulps; execute() flushes
- * pending peaks at EOF. Async input overlaps the next read with search. */
+ * pending peaks at EOF. Async input overlaps the next read with search.
+ * With `cutout.enabled` it also cuts out the candidates
+ * (output/cutout.hpp). */
 class Pipeline {
 public:
     Pipeline(const config::PipelineConfig& cfg,
              psrio::BlockSource& data_source);
+    /** One beam of several that share `cutouts`, recorded as `beam`. The
+     * caller calls `cut_out()` on one beam at a time after each
+     * `execute()`, and finishes `cutouts` after the last one. */
+    Pipeline(const config::PipelineConfig& cfg,
+             psrio::BlockSource& data_source,
+             std::shared_ptr<output::CutoutPlan> cutouts,
+             int beam);
     Pipeline(const Pipeline&)            = delete;
     Pipeline& operator=(const Pipeline&) = delete;
     Pipeline(Pipeline&&) noexcept;
@@ -28,6 +38,10 @@ public:
     /** Reads and processes one gulp. Returns the number of new samples
      * read from the data source (0 once it is exhausted). */
     SizeType execute();
+
+    /** Cuts out the candidates written since the last call. Needed only with
+     * a shared plan; otherwise `execute()` does it. */
+    void cut_out();
 
     /** Samples fully searched so far. */
     SizeType nsamps_processed() const;

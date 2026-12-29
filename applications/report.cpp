@@ -256,6 +256,13 @@ void print_result(const pipeline::RunProfile& profile,
                    count(best.width, "sample"), best.f_low_mhz,
                    best.f_high_mhz);
     }
+    const auto& cut = profile.cutouts;
+    if (cut.ring_bytes > 0) {
+        const auto dropped = cut.dropped_evicted + cut.dropped_queue;
+        fmt::print("{}{} written{}\n", prefix, count(cut.written, "cutout"),
+                   dropped > 0 ? fmt::format(", {} dropped", dropped)
+                               : std::string());
+    }
 }
 
 } // namespace frost::app

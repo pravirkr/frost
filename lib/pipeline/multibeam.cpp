@@ -2,12 +2,14 @@
 #include <chrono>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
 #include <fmt/format.h>
 #include <omp.h>
 
+#include <frost/output/cutout.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/multibeam.hpp>
 
@@ -95,6 +97,10 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
             (std::filesystem::path(cfg.output.output_dir) /
              fmt::format("beam{}", k + 1))
                 .string();
+        if (beam_cfg.cutout.output_dir.empty()) {
+            // The beams' cutouts go to the same files.
+            beam_cfg.cutout.output_dir = cfg.output.output_dir;
+        }
         out.checks.push_back(check_memory(beam_cfg, *sources[k],
                                           gulp_is_default, share_mib * kMiB,
                                           host / nbeams));
@@ -153,12 +159,16 @@ public:
         const auto split = split_threads(configs[0].dedisp, sources.size());
         m_outer_threads  = split.outer;
         m_inner_threads  = split.inner;
+        if (configs[0].cutout.enabled) {
+            m_cutouts = make_cutouts(configs, sources);
+        }
         m_beams.reserve(sources.size());
         for (SizeType k = 0; k < sources.size(); ++k) {
             std::filesystem::create_directories(configs[k].output.output_dir);
             auto beam_cfg            = configs[k];
             beam_cfg.dedisp.nthreads = m_inner_threads;
-            m_beams.emplace_back(std::move(beam_cfg), *sources[k]);
+            m_beams.emplace_back(std::move(beam_cfg), *sources[k], m_cutouts,
+                                 static_cast<int>(k + 1));
         }
         m_done.assign(sources.size(), 0);
     }
@@ -214,6 +224,7 @@ public:
         for (const auto r : read) {
             total += r;
         }
+        cut_out(total == 0);
         if (total != 0) {
             m_cycles.push_back(std::chrono::duration<double>(
                                    std::chrono::steady_clock::now() - start)
@@ -222,8 +233,52 @@ public:
         return total;
     }
 
+private:
+    static std::shared_ptr<output::CutoutPlan>
+    make_cutouts(std::span<const config::PipelineConfig> configs,
+                 std::span<psrio::BlockSource* const> sources) {
+        const auto& cfg = configs[0];
+        auto obs        = output::make_cutout_observation(*sources[0], cfg);
+        obs.beams.clear();
+        for (SizeType k = 0; k < sources.size(); ++k) {
+            auto own = output::make_cutout_observation(*sources[k], configs[k]);
+            own.beams.front().id = static_cast<int>(k + 1);
+            obs.beams.push_back(std::move(own.beams.front()));
+            obs.hdf5_input = obs.hdf5_input || own.hdf5_input;
+        }
+        obs.nbeams = std::max(obs.nbeams, static_cast<int>(sources.size()));
+        auto cut   = cfg.cutout;
+        if (cut.output_dir.empty()) {
+            cut.output_dir = cfg.output.output_dir;
+        }
+        auto dedisp = cfg.dedisp;
+        engine::clamp_gpu_threads(dedisp);
+        return std::make_shared<output::CutoutPlan>(
+            cut, obs, "candidates", engine::execution(dedisp), cfg.async_io);
+    }
+
+    // One beam after the other, each with every thread.
+    void cut_out(bool finished) {
+        if (!m_cutouts || m_cutouts_finished) {
+            return;
+        }
+        for (auto& beam : m_beams) {
+            beam.cut_out();
+        }
+        if (finished) {
+            (void)m_cutouts->finish();
+            m_cutouts_finished = true;
+            for (auto& beam : m_beams) {
+                beam.cut_out(); // the final counts
+            }
+        }
+    }
+
+public:
     int m_outer_threads = 1;
     int m_inner_threads = 1;
+    std::shared_ptr<output::CutoutPlan> m_cutouts; // of all beams
+    bool m_cutouts_finished = false;
     std::vector<Pipeline> m_beams;
     std::vector<char> m_done;
     std::vector<double> m_cycles;

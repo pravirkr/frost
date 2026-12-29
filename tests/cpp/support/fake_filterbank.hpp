@@ -38,6 +38,10 @@ struct FakeFilterbankSpec {
     float noise_sigma = 0.0F;
     int nbits         = 8; // of the samples given to write_sigproc()
     int beam          = 0;
+    // Written when they are set.
+    std::string source_name;
+    double src_raj = 0.0;
+    double src_dej = 0.0;
 };
 
 namespace detail {
@@ -129,6 +133,14 @@ inline std::string write_sigproc(const std::string& path,
     detail::write_kv(os, "nifs", 1);
     detail::write_kv(os, "tsamp", spec.tsamp);
     detail::write_kv(os, "tstart", spec.tstart);
+    if (!spec.source_name.empty()) {
+        detail::write_string_field(os, "source_name");
+        detail::write_string_field(os, spec.source_name);
+    }
+    if (spec.src_raj != 0.0 || spec.src_dej != 0.0) {
+        detail::write_kv(os, "src_raj", spec.src_raj);
+        detail::write_kv(os, "src_dej", spec.src_dej);
+    }
     detail::write_kv(os, "ibeam", spec.beam);
     detail::write_string_field(os, "HEADER_END");
     os.write(reinterpret_cast<const char*>(samples.data()),

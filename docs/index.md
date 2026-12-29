@@ -96,6 +96,14 @@ Build frost from source and install the `frost` command.
 Search a filterbank file and read the candidates it writes.
 :::
 
+:::{grid-item-card} Sorting candidates
+:link: getting_started/sorting
+:link-type: doc
+:class-card: sd-shadow-sm
+
+Plot the candidates, score them with FETCH and sort them in a browser.
+:::
+
 :::{grid-item-card} User guide
 :link: user_guide/index
 :link-type: doc
@@ -120,6 +128,7 @@ Every `frost` option, its default and its configuration key.
 
 getting_started/installation
 getting_started/quickstart
+getting_started/sorting
 ```
 
 ```{toctree}
@@ -132,6 +141,7 @@ user_guide/configuration
 user_guide/rfi
 user_guide/search
 user_guide/candidates
+user_guide/cutouts
 user_guide/usage
 user_guide/gpu
 user_guide/baseband

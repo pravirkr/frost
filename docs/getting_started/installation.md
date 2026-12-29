@@ -108,6 +108,22 @@ To run the test suite before installing, leave `FROST_BUILD_TESTING` on and
 run `ctest --test-dir build -j 8`. Run it on a Release build: in Debug the
 tests are very slow.
 
+## Python tools
+
+`frost-plot`, `frost-view` and `frost-fetch` plot, sort and classify the
+[cutouts](../user_guide/cutouts.md#plots) of a search. They are a separate
+Python package (Python 3.10 or newer) that does not need frost, so it also
+installs on a laptop that only looks at the files. In a clone of the
+repository:
+
+```bash
+pip install ./python
+```
+
+`pip install "./python[dm]"` adds pygedm, for the Milky Way's DM in the plots.
+In a conda environment that has numpy, h5py, matplotlib and scipy already, add
+`--no-deps` to leave them as they are.
+
 ## Updating
 
 ```bash

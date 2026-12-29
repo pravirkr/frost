@@ -96,6 +96,24 @@ constexpr Names<search::ClusterMode, 3> kClusterModes{{
     {search::ClusterMode::kSeeded, "seeded"},
 }};
 
+constexpr Names<CutoutLayout, 2> kCutoutLayouts{{
+    {CutoutLayout::kConsolidated, "consolidated"},
+    {CutoutLayout::kPerCandidate, "per-candidate"},
+}};
+constexpr Names<CutoutDtype, 2> kCutoutDtypes{{
+    {CutoutDtype::kFloat32, "fp32"},
+    {CutoutDtype::kFloat16, "fp16"},
+}};
+constexpr Names<DmtSpan, 2> kDmtSpans{{
+    {DmtSpan::kZoomed, "zoomed"},
+    {DmtSpan::kFetch, "fetch"},
+}};
+constexpr Names<CutoutSubbandMode, 3> kCutoutSubbandModes{{
+    {CutoutSubbandMode::kBestFull, "best-full"},
+    {CutoutSubbandMode::kBest, "best"},
+    {CutoutSubbandMode::kFull, "full"},
+}};
+
 template <typename E, std::size_t N>
 E parse_enum(const Names<E, N>& names,
              std::string_view what,
@@ -151,6 +169,31 @@ std::string to_string(dmt::PeakFindingMode mode) {
 }
 std::string to_string(search::ClusterMode mode) {
     return format_enum(kClusterModes, "cluster_mode", mode);
+}
+
+CutoutLayout cutout_layout_from_string(std::string_view s) {
+    return parse_enum(kCutoutLayouts, "cutout layout", s);
+}
+CutoutDtype cutout_dtype_from_string(std::string_view s) {
+    return parse_enum(kCutoutDtypes, "cutout dtype", s);
+}
+DmtSpan dmt_span_from_string(std::string_view s) {
+    return parse_enum(kDmtSpans, "cutout DM-time span", s);
+}
+CutoutSubbandMode cutout_subband_mode_from_string(std::string_view s) {
+    return parse_enum(kCutoutSubbandModes, "cutout sub-band mode", s);
+}
+std::string to_string(CutoutLayout layout) {
+    return format_enum(kCutoutLayouts, "cutout layout", layout);
+}
+std::string to_string(CutoutDtype dtype) {
+    return format_enum(kCutoutDtypes, "cutout dtype", dtype);
+}
+std::string to_string(DmtSpan span) {
+    return format_enum(kDmtSpans, "cutout DM-time span", span);
+}
+std::string to_string(CutoutSubbandMode mode) {
+    return format_enum(kCutoutSubbandModes, "cutout sub-band mode", mode);
 }
 
 std::uint32_t parse_dada_key(std::string_view text) {
@@ -352,6 +395,18 @@ private:
     static void parse(const std::string& s, search::ClusterMode& out) {
         out = cluster_mode_from_string(s);
     }
+    static void parse(const std::string& s, CutoutLayout& out) {
+        out = cutout_layout_from_string(s);
+    }
+    static void parse(const std::string& s, CutoutDtype& out) {
+        out = cutout_dtype_from_string(s);
+    }
+    static void parse(const std::string& s, DmtSpan& out) {
+        out = dmt_span_from_string(s);
+    }
+    static void parse(const std::string& s, CutoutSubbandMode& out) {
+        out = cutout_subband_mode_from_string(s);
+    }
     static void parse(const std::string& s, dmt::Backend& out) {
         out = dmt::parse_backend(s);
     }
@@ -492,6 +547,27 @@ void visit_config(Codec& root, Config& cfg) {
         t.field("freq_range", cfg.baseband.freq_range);
         t.field("tsamp", cfg.baseband.tsamp);
     });
+    root.table("cutout", [&](auto& t) {
+        auto& c = cfg.cutout;
+        t.field("enabled", c.enabled);
+        t.field("output_dir", c.output_dir);
+        t.field("layout", c.layout);
+        t.field("dtype", c.dtype);
+        t.field("dmt_span", c.dmt_span);
+        t.field("subband_mode", c.subband_mode);
+        t.field("dmt_exact", c.dmt_exact);
+        t.field("ntime", c.ntime);
+        t.field("nfreq", c.nfreq);
+        t.field("ndm", c.ndm);
+        t.field("shard_size", c.shard_size);
+        t.field("snr_min", c.snr_min);
+        t.field("dm_min", c.dm_min);
+        t.field("dm_max", c.dm_max);
+        t.field("width_max", c.width_max);
+        t.field("members_min", c.members_min);
+        t.field("max_per_gulp", c.max_per_gulp);
+        t.field("ring_mib", c.ring_mib);
+    });
     root.table("rfi", [&](auto& r) {
         auto& rfi = cfg.rfi;
         r.field("baseline_length", cfg.baseline_length);
@@ -592,6 +668,7 @@ std::string PipelineConfig::to_toml_string() const {
 namespace {
 // The checks shared by both modes (struct defaults always pass them).
 void validate_shared(const PipelineConfig& cfg);
+void validate_cutout(const CutoutConfig& cut);
 
 // Intensity-only settings that differ from their defaults, by config name.
 std::vector<std::string> intensity_settings_in_use(const PipelineConfig& cfg) {
@@ -626,6 +703,7 @@ std::vector<std::string> intensity_settings_in_use(const PipelineConfig& cfg) {
     check(cfg.rfi.zero_dm != def.rfi.zero_dm, "zero_dm");
     check(cfg.rfi.zero_dm_degree != def.rfi.zero_dm_degree, "zero_dm_degree");
     check(cfg.rfi.kadane_channel != def.rfi.kadane_channel, "kadane_channel");
+    check(cfg.cutout != def.cutout, "cutout");
     return used;
 }
 } // namespace
@@ -636,6 +714,7 @@ void PipelineConfig::validate() const {
         throw std::invalid_argument(
             "[baseband] settings apply only to `frost baseband`");
     }
+    validate_cutout(cutout);
 }
 
 void PipelineConfig::validate_baseband() const {
@@ -753,6 +832,40 @@ void validate_shared(const PipelineConfig& cfg) {
     }
     positive(cfg.baseline_length, "baseline_length");
     cfg.rfi.validate();
+}
+
+void validate_cutout(const CutoutConfig& cut) {
+    const auto axis = [](SizeType n, const char* name) {
+        if (n < 16 || n > CutoutConfig::kMaxAxis) {
+            throw std::invalid_argument(fmt::format(
+                "cutout {} must be in [16, {}]", name, CutoutConfig::kMaxAxis));
+        }
+    };
+    axis(cut.ntime, "ntime");
+    axis(cut.nfreq, "nfreq");
+    axis(cut.ndm, "ndm");
+    if (cut.shard_size == 0 || cut.shard_size % CutoutConfig::kChunk != 0 ||
+        cut.shard_size > (SizeType{1} << 24U)) {
+        throw std::invalid_argument(
+            fmt::format("cutout shard_size must be a multiple of {}, at most "
+                        "2^24",
+                        CutoutConfig::kChunk));
+    }
+    if (!is_finite(cut.snr_min) || !is_finite(cut.dm_min) ||
+        !is_finite(cut.dm_max) || !is_finite(cut.width_max) ||
+        cut.snr_min < 0.0F || cut.dm_min < 0.0 || cut.dm_max < 0.0 ||
+        cut.width_max < 0.0 || (cut.dm_max > 0.0 && cut.dm_max < cut.dm_min)) {
+        throw std::invalid_argument(
+            "cutout snr_min, dm_min, dm_max and width_max must be finite, >= 0 "
+            "and in order (dm_max / width_max 0: no limit)");
+    }
+    if (cut.dmt_exact && cut.dmt_span != DmtSpan::kFetch) {
+        throw std::invalid_argument(
+            "cutout dmt_exact applies to the fetch DM span only");
+    }
+    if (cut.ring_mib > std::numeric_limits<SizeType>::max() >> 20U) {
+        throw std::invalid_argument("cutout ring_mib overflows byte count");
+    }
 }
 } // namespace
 

@@ -34,8 +34,15 @@ inline constexpr psrio::VoltageRead kRecorded{
     .frequency_ascending = false,
 };
 
+namespace detail {
+// Whether reading `source` calls libhdf5 (see lib/internal/hdf5_lock.hpp).
+bool is_hdf5_source(const psrio::BlockSource& source) noexcept;
+} // namespace detail
+
 // One beam, one raw buffer (two with async prefetch). The reader thread fills
-// the idle buffer while the caller searches the other.
+// the idle buffer while the caller searches the other. `starts`, when not
+// empty, lists the first sample of every block to read, ascending; the source
+// seeks over the gaps.
 class GulpPrefetch {
 public:
     struct Gulp {
@@ -47,7 +54,8 @@ public:
                  SizeType block,
                  SizeType stride,
                  bool async,
-                 int threads);
+                 int threads,
+                 std::vector<SizeType> starts = {});
     GulpPrefetch(const GulpPrefetch&)            = delete;
     GulpPrefetch& operator=(const GulpPrefetch&) = delete;
     GulpPrefetch(GulpPrefetch&&) noexcept;
@@ -96,7 +104,7 @@ private:
 // host ring straight into DeviceRfi's float32 device input buffer. With
 // `async == true`, a single reader thread overlaps disk reads, H2D transfers
 // and GPU decode of gulp N+1 with FDMTBoxcar and host clustering of gulp N.
-// Defined only in GPU builds.
+// `starts` is as for GulpPrefetch. Defined only in GPU builds.
 class RawPsrfitsPrefetch {
 public:
     RawPsrfitsPrefetch(psrio::BlockSource& source,
@@ -105,7 +113,8 @@ public:
                        const psrio::formats::psrfits::RawLayout& layout,
                        SizeType block,
                        dmt::DeviceSpan<float> dest,
-                       bool async);
+                       bool async,
+                       std::vector<SizeType> starts = {});
     RawPsrfitsPrefetch(const RawPsrfitsPrefetch&)            = delete;
     RawPsrfitsPrefetch& operator=(const RawPsrfitsPrefetch&) = delete;
     RawPsrfitsPrefetch(RawPsrfitsPrefetch&&) noexcept;

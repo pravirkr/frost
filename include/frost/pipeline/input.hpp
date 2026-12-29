@@ -18,6 +18,16 @@ namespace frost::pipeline {
  */
 psrio::BlockSource open_input(const config::InputConfig& input);
 
+/** MJD of the stream's first sample: the header's start time, or UTC_START
+ * where the header has no MJD (a PSRDADA ring). 0 when neither is known. */
+double start_mjd(const psrio::BlockSource& source);
+
+/** The observation's header in sigproc terms, for every kind of input. An
+ * HDF5 filterbank's own attributes (machine, pointing, frame, beams) are
+ * included; `tstart` follows `start_mjd()`. */
+psrio::formats::sigproc::FilterbankHeader
+observation_header(const psrio::BlockSource& source);
+
 /**
  * Opens one baseband stream for `frost baseband` from `input.files`: GUPPI
  * RAW files of one scan, every bank's files in one list in any order. psrio

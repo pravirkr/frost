@@ -15,6 +15,7 @@
 #include <dmt/common/plans.hpp>
 #include <fmt/format.h>
 #include <omp.h>
+#include <psrio/block_source.hpp>
 #include <spdlog/spdlog.h>
 
 #include <frost/common/config.hpp>
@@ -30,6 +31,12 @@ namespace frost::pipeline::engine {
  * queries it), capped by memory_limit_mib. 0 when neither is known. */
 SizeType memory_pool_bytes(const config::PipelineConfig& cfg,
                            SizeType available_bytes = 0);
+
+/** Bytes of frost's own buffers in the selected pool at `gulp`, with their
+ * headroom and without the search engine: input, RFI and post-processing. */
+SizeType own_memory_bytes(const config::PipelineConfig& cfg,
+                          const psrio::BlockSource& source,
+                          SizeType gulp);
 
 /** Host memory this process can still allocate, from the /proc and cgroup
  * mount points given (0: unknown). */
@@ -77,6 +84,16 @@ inline dmt::BoxcarConfig boxcar_config(const config::SearchConfig& cfg) {
     // than charged at the first changed mask.
     out.per_call_masks = true;
     return out;
+}
+
+/** Beam number (from 1) of a single-beam run: as configured, or the input's.
+ */
+inline SizeType resolve_beam(const config::OutputConfig& out,
+                             const psrio::BlockSource& source) {
+    if (out.beam > 0) {
+        return out.beam;
+    }
+    return source.beam() > 0 ? static_cast<SizeType>(source.beam()) : 1;
 }
 
 inline int effective_threads(const config::DedispConfig& cfg) noexcept {

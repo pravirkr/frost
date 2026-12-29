@@ -19,7 +19,8 @@ Each gulp of data passes through the same stages:
    in the full band and optionally in [sub-bands](search.md).
 4. **Reduce** the detections: cluster each event's detections into one row
    and merge sub-band detections of the same event.
-5. **Write** the rows to a [`.cand` file](candidates.md).
+5. **Write** the rows to a [`.cand` file](candidates.md), and optionally a
+   [cutout](cutouts.md) of each candidate.
 
 `frost baseband` searches [raw voltages](baseband.md) instead, with coherent
 dedispersion, and writes the same rows.
@@ -37,6 +38,8 @@ The pages in this guide:
 - [RFI excision](rfi.md): what is on by default, and the other strategies.
 - [The search](search.md): DM trials, widths, thresholds and sub-bands.
 - [Candidates](candidates.md): clustering and the `.cand` format.
+- [Cutouts](cutouts.md): dedispersed images of the candidates in HDF5
+  (`--cutouts`, `frost cutout`), and the tools to plot, sort and classify them.
 - [Recipes and tuning](usage.md): a starting point, and what to change for
   your band and RFI.
 - [GPU runs](gpu.md): building and running on CUDA or HIP.
