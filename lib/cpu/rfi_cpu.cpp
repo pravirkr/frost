@@ -65,6 +65,7 @@ void RFICleaner::Impl::execute(std::span<float> block) {
     m_report.chans_zapped = detail::count_zeros(m_static_mask);
     m_report.chans_masked = m_report.chans_zapped;
     if (nsamps < detail::kMinBlockSamps) {
+        m_s_det.assign(nsamps, 0.0F);
         ++m_block_index;
         // Too short for stable statistics: only the manual zap list
         // applies, and the data are left unchanged.
@@ -265,6 +266,7 @@ void RFICleaner::Impl::normalize_short(SizeType capacity, SizeType valid) {
     m_report.chans_zapped       = detail::count_zeros(m_static_mask);
     m_report.chans_masked       = detail::count_zeros(m_mask);
     m_report.calibration_reused = true;
+    m_s_det.assign(valid, 0.0F);
     m_normalized.assign(capacity * m_nchans, 0.0F);
     // Only transforms are applied: the small tail cannot support a new
     // channel mask or time/cell-excision statistics. Zdot keeps the preceding
@@ -648,6 +650,10 @@ std::span<const uint8_t> RFICleaner::channel_mask() const {
 
 std::span<const uint8_t> RFICleaner::time_flags() const {
     return m_impl->time_flags();
+}
+
+std::span<const float> RFICleaner::zero_dm_series() const {
+    return m_impl->zero_dm_series();
 }
 
 const RfiReport& RFICleaner::report() const { return m_impl->report(); }

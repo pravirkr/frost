@@ -491,8 +491,10 @@ figcaption{font-size:12px;padding:4px 0}
 <script>
 const items=__ITEMS__;
 const names={snr:"S/N",prob:"FETCH probability",dm:"DM",beam:"beam"};
-const key=document.getElementById("key"),order=document.getElementById("order");
-for(const k in names)if(items.some(i=>i[k]!==null))key.add(new Option(names[k],k));
+const key=document.getElementById("key");
+const order=document.getElementById("order");
+for(const k in names)
+ if(items.some(i=>i[k]!==null))key.add(new Option(names[k],k));
 let down=true;
 function show(v,d){return v===null?"-":v.toFixed(d)}
 function draw(){
@@ -503,12 +505,15 @@ function draw(){
    m=document.createElement("img"),c=document.createElement("figcaption");
   a.href=i.href;m.src="data:image/jpeg;base64,"+i.thumb;m.alt=i.name;
   m.loading="lazy";a.append(m);
-  c.textContent=`S/N ${show(i.snr,1)}  DM ${show(i.dm,2)}  beam ${show(i.beam,0)}`
+  c.textContent=`S/N ${show(i.snr,1)}  DM ${show(i.dm,2)}  `
+   +`beam ${show(i.beam,0)}`
    +(i.prob===null?"":`  p ${show(i.prob,2)}`);
   c.title=i.name;f.append(a,c);return f}));
 }
 key.onchange=draw;
-order.onclick=()=>{down=!down;order.textContent=down?"descending":"ascending";draw()};
+order.onclick=()=>{
+ down=!down;order.textContent=down?"descending":"ascending";draw();
+};
 draw();
 </script></body></html>
 """

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -181,11 +182,26 @@ void CutoutRing::push_codes(SizeType start,
               row_length(codes.size(), ring.clock.nchans), mask);
 }
 
+void CutoutRing::push_zerodm(SizeType start, std::span<const float> series) {
+    if (series.empty()) {
+        return;
+    }
+    if (!m_impl->zerodm) {
+        m_impl->zerodm = std::make_unique<cutout::HostRing>(
+            1, std::as_const(*m_impl).clock().capacity, false);
+    }
+    const std::array<uint8_t, 1> mask{1U};
+    m_impl->zerodm->push(static_cast<int64_t>(start), series.size(), series,
+                         series.size(), mask);
+}
+
 SizeType CutoutRing::memory_bytes() const noexcept {
-    return m_impl->host
-               ? m_impl->host->bytes()
-               : cutout::ring_bytes(m_impl->device_clock.capacity,
-                                    m_impl->device_clock.nchans, sizeof(float));
+    const SizeType zbytes = m_impl->zerodm ? m_impl->zerodm->bytes() : 0;
+    return zbytes + (m_impl->host
+                         ? m_impl->host->bytes()
+                         : cutout::ring_bytes(m_impl->device_clock.capacity,
+                                              m_impl->device_clock.nchans,
+                                              sizeof(float)));
 }
 
 CutoutRing CutoutAccess::make_ring(std::unique_ptr<CutoutRing::Impl> impl) {
@@ -327,10 +343,6 @@ private:
         CutoutStats stats;
     };
 
-    [[nodiscard]] bool wanted(const search::Giant& giant) const {
-        return cutout::candidate_in_limits(m_cfg, giant, m_obs.tsamp);
-    }
-
     void run(CutoutRing::Impl& ring,
              std::span<const search::Giant> candidates,
              int beam,
@@ -359,7 +371,7 @@ private:
         std::vector<Queued> fresh;
         for (const auto& giant : candidates) {
             const auto row = state.rows++;
-            if (!wanted(giant)) {
+            if (!cutout::candidate_in_limits(m_cfg, giant, m_obs.tsamp)) {
                 ++state.stats.skipped_filter;
                 continue;
             }
@@ -464,6 +476,9 @@ private:
         for (const auto& item : items) {
             make_record(item, std::as_const(ring).clock(), beam);
         }
+        if (m_obs.has_zerodm) {
+            make_zerodm(ring, items, first);
+        }
 #ifdef FROST_ENABLE_GPU
         if (m_engine) {
             std::vector<cutout::DeviceItem> batch;
@@ -514,7 +529,9 @@ private:
                                           to.dm_time);
             } else {
                 std::ranges::copy(sub.sum, to.sum.begin());
-                std::ranges::copy(sub.count, to.count.begin());
+                std::ranges::transform(
+                    sub.count, to.count.begin(),
+                    [](uint64_t c) { return static_cast<uint32_t>(c); });
             }
             if (g.full_band >= 0 && !g.full_is_ft) {
                 cutout::gather_cpu(ring, axis, m_planner.band(g.full_band),
@@ -524,6 +541,27 @@ private:
         }
     }
 #endif
+
+    // 1D pre-zero-DM time series aligned to each candidate's freq-time window.
+    void make_zerodm(const CutoutRing::Impl& ring,
+                     std::span<const Item> items,
+                     SizeType first) {
+        const auto& layout    = m_writer->layout();
+        const SizeType stride = layout.zerodm_cells * layout.cell_bytes;
+        if (!ring.zerodm) {
+            std::memset(m_batch->zerodm + (first * stride), 0,
+                        items.size() * stride);
+            return;
+        }
+        std::vector<float> curve(m_cfg.ntime);
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            cutout::gather_zerodm_cpu(*ring.zerodm, items[i].geometry.freq_time,
+                                      curve);
+            cutout::normalise_cpu(curve, 1, m_cfg.ntime,
+                                  cutout::PlaneOrder::kRows, m_cfg.dtype,
+                                  m_batch->zerodm + ((first + i) * stride));
+        }
+    }
 
     // Stage 1 of the candidate's own band: the frequency rows and, unless
     // the DM-time plane is exact, its sub-bands. Returns the clipped samples.
@@ -800,6 +838,7 @@ CutoutObservation make_cutout_observation(const psrio::BlockSource& source,
     }
     out.search_dm_max = cfg.dedisp.dm_max;
     out.subbands      = cfg.search.subband_levels > 0;
+    out.has_zerodm    = true;
     out.hdf5_input    = pipeline::detail::is_hdf5_source(source);
     out.live          = !cfg.input.dada_key.empty();
     return out;

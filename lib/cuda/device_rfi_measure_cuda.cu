@@ -415,7 +415,11 @@ SizeType DeviceRfi::Impl::scan(cudaStream_t q,
         check_launch();
     }
     const int ngood = static_good > 0 ? nsamps : 0;
-    copy_d2h(m_sdet_host, raw(m_sdet), ngood, q);
+    if (ngood > 0) {
+        copy_d2h(m_sdet_host, raw(m_sdet), ngood, q);
+    } else {
+        m_sdet_host.assign(static_cast<std::size_t>(nsamps), 0.0F);
+    }
     copy_d2h(m_rowstd_host, raw(m_rowstd), m_cfg.dropout.enabled ? ngood : 0,
              q);
     copy_d2h(m_kspec_whole_host, raw(m_kspec_whole), kspec ? ngood : 0, q);

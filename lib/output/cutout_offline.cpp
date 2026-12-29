@@ -143,12 +143,6 @@ search::Giant parse_row(const Row& row) {
     return g;
 }
 
-bool outside_filter(const CutoutConfig& cfg,
-                    const search::Giant& giant,
-                    double tsamp) {
-    return !cutout::candidate_in_limits(cfg, giant, tsamp);
-}
-
 // What the pass over the file reads and keeps at one gulp length.
 struct Pass {
     std::vector<SizeType> starts; // first sample of each gulp, ascending
@@ -345,6 +339,7 @@ public:
         t = Clock::now();
         ring.push(start, gulp.nread, waterfall,
                   ascending(m_rfi->channel_mask()));
+        ring.push_zerodm(start, m_rfi->zero_dm_series());
         stats.ring_s += seconds_since(t);
         stats.samples_read += gulp.nread;
         return true;
@@ -396,6 +391,7 @@ private:
         t = Clock::now();
         engine.push(clock, waterfall, m_block, static_cast<int64_t>(start),
                     nread, stream);
+        ring.push_zerodm(start, m_device_rfi->zero_dm_series());
         stats.ring_s += seconds_since(t);
         stats.samples_read += nread;
         return true;
@@ -490,25 +486,29 @@ CutoutStats run_offline_cutouts(const config::PipelineConfig& user,
     const auto nchans = static_cast<SizeType>(source.nchans());
     auto obs          = make_cutout_observation(source, cfg);
     const int beam    = obs.beams.front().id;
-    std::vector<search::Giant> wanted;
-    for (const auto& giant : candidates) {
-        const auto best = giant.strongest_location();
-        if (best.samp_idx >= nsamps || giant.chan_end >= nchans) {
+    std::vector<SizeType> wanted; // indices into candidates
+    for (SizeType i = 0; i < candidates.size(); ++i) {
+        const auto& giant = candidates[i];
+        const auto best   = giant.strongest_location();
+        const SizeType chan_end =
+            giant.has_best_extent()
+                ? std::max(giant.chan_end, giant.best_chan_end)
+                : giant.chan_end;
+        if (best.samp_idx >= nsamps || chan_end >= nchans) {
             throw std::invalid_argument(fmt::format(
                 "a candidate at sample {} and channel {} is outside this input "
                 "of {} samples and {} channels: is it from another file?",
-                best.samp_idx, giant.chan_end, nsamps, nchans));
+                best.samp_idx, chan_end, nsamps, nchans));
         }
         obs.subbands =
             obs.subbands || giant.chan_begin > 0 ||
             giant.chan_end + 1 < nchans ||
             (giant.has_best_extent() &&
              (giant.best_chan_begin > 0 || giant.best_chan_end + 1 < nchans));
-        if (!outside_filter(cfg.cutout, giant, obs.tsamp)) {
-            wanted.push_back(giant);
+        if (cutout::candidate_in_limits(cfg.cutout, giant, obs.tsamp)) {
+            wanted.push_back(i);
         }
     }
-
     if (wanted.empty()) {
         CutoutPlan plan(cfg.cutout, obs, "candidates", exec, cfg.async_io);
         auto stats           = plan.finish();
@@ -526,8 +526,8 @@ CutoutStats run_offline_cutouts(const config::PipelineConfig& user,
                                         obs.search_dm_max);
         std::vector<cutout::Geometry> geometries;
         geometries.reserve(wanted.size());
-        for (const auto& giant : wanted) {
-            geometries.push_back(planner.plan(giant));
+        for (const SizeType idx : wanted) {
+            geometries.push_back(planner.plan(candidates[idx]));
         }
         pass = fit_pass(cfg, source, geometries, nsamps, full_plane,
                         gulp_is_default);

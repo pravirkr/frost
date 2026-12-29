@@ -317,22 +317,22 @@ estimate.
 
 ### Candidate cutouts
 
-`--cutouts` and `frost cutout` write dedispersed planes to HDF5
-(`docs/user_guide/cutouts.md`). Open:
+`--cutouts` and `frost cutout` write dedispersed planes and
+`data_zerodm_time` (the pre-zero-DM time series) to HDF5
+(`docs/user_guide/cutouts.md`), with RPDF dithering on online 8-bit cutout
+codes quantised from float32 waterfalls (`--waterfall-nbits 32`). Open:
 
 - Cutouts of `frost baseband` candidates. The voltages have to be
   dedispersed again; `frost cutout` refuses such a run's `run.toml`.
-- The 8-bit codes of a running search round a coarsely quantised input the
-  same way in every sample when its noise is close to a whole number of codes
-  per count (8-bit data with 8 counts per sigma, or 1-2 bit data). The
-  channel then has a constant offset below 1/16 sigma per sample, which adds
-  up over wide pulses to stripes along time. Dithering the codes would remove
-  it.
+- Online cutouts with `--waterfall-nbits 8` reuse the search's undithered
+  8-bit codes, so a coarsely quantised input whose noise is close to a whole
+  number of codes per count can still carry a small per-channel rounding
+  offset (below 1/16 sigma per sample) across wide pulses.
+- Multi-file / multi-band cutout stitching across adjacent receiver bands
+  (e.g. 7-band Effelsberg UBB), with a left-panel toggle in `frost-view` and
+  `frost-plot`.
 - Compare classifier scores of the `zoomed` and `fetch` DM axes on real
   bursts and RFI.
-- `data_zerodm_time`: the DM 0 time series from before the zero-DM filter, 256
-  values per candidate, to show broad-band RFI that the filter took out of the
-  planes. The Python tools draw it already where a file has it.
 
 ### Richer candidate output
 

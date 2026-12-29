@@ -13,9 +13,14 @@ the library API.
 - `--cutouts` writes a dedispersed frequency-time and DM-time plane of every
   candidate up to 30 ms wide (`--cutout-width-max`, `0` for no limit;
   `--cutout-members-min` also filters by cluster size) to HDF5 during the
-  search, and the full band as a third plane for sub-band searches.
-  `frost cutout` does the same afterwards from a `.cand` file. The files can
-  be read by FETCH; `--cutout-dtype fp16` halves their size and
+  search, along with `data_zerodm_time` (the pre-zero-DM band-mean time
+  series) and the full band as a third plane for sub-band searches.
+  `frost cutout` does the same afterwards from a `.cand` file. Online 8-bit
+  cutout codes quantised from float32 waterfalls (`--waterfall-nbits 32`, the
+  default) use zero-mean RPDF dithering (bit-identical on CPU and GPU) to
+  eliminate coherent rounding bias on coarsely quantised inputs;
+  `--waterfall-nbits 8` reuses the search's undithered 8-bit codes. The files
+  can be read by FETCH; `--cutout-dtype fp16` halves their size and
   `--cutout-layout per-candidate` writes one file per candidate. See the
   Cutouts page of the user guide.
 - Static channel zaps (`--zap-chans`, `--zap-freqs`, `--kill-file`) now feed

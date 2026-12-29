@@ -283,6 +283,11 @@ public:
      * before the first block and after a block too short for statistics. */
     std::span<const uint8_t> time_flags() const;
 
+    /** Pre-zero-DM, pre-excision clipped band mean per time sample of the last
+     * block (in noise units per channel). Empty before the first block; zeros
+     * when all channels are masked or the block is shorter than 64 samples. */
+    std::span<const float> zero_dm_series() const;
+
     const RfiReport& report() const;
     [[nodiscard]] SizeType memory_usage() const noexcept;
 

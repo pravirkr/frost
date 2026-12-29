@@ -167,6 +167,11 @@ deliberate decision recorded here in the same change.
   fewer than 25% unmasked channels in a gulp are skipped before clustering so
   narrow zap-edge slivers do not emit single-channel artefacts; full-band
   depth 0 is never skipped.
+- Cutouts are selected by S/N, DM, width and member count, and by the limit
+  per gulp in a running search. Suppressing weaker off-DM echoes of brighter
+  candidates from the `.cand` columns alone was tried and removed: without the
+  data, such a rule cannot bound the S/N of echoes of concentrated-spectrum
+  RFI without risking real bursts.
 - Static channel zaps (`zap_chans`, `zap_freqs`, `--kill-file`) are forwarded
   to `dmt::plans::generate_dm_grid()` as `kill_mask` in ascending frequency
   order (when at least two channels remain active) so edge zaps reduce DM
@@ -202,8 +207,17 @@ deliberate decision recorded here in the same change.
   on a GPU: tens of seconds of a wide band do not fit beside the search on the
   device. This is the one exception to blocks staying on the device. The
   codes come down through a fixed pair of page-locked buffers; the first stage
-  runs on the host and the rest on the device. The ring is sized for the
-  slowest candidate the search can report.
+  runs on the host and the rest on the device. Float waterfalls are quantised
+  into the online cutout ring with zero-mean uniform RPDF dithering keyed on
+  `(channel, sample)` (bit-identical on CPU and GPU) so coarsely quantised
+  inputs do not accumulate coherent rounding bias across wide pulses. The ring
+  is sized for the slowest candidate the search can report.
+- Both online and offline cutouts record `data_zerodm_time` (`(N, ntime)` in
+  consolidated shards, `(ntime,)` per candidate): the pre-zero-DM,
+  pre-excision clipped band-mean time series captured from `RFICleaner` /
+  `DeviceRfi` in a 1-channel host ring with the same time pyramid and aligned
+  to `data_freq_time`, so broadband zero-DM RFI removed from the planes remains
+  visible in `frost-plot` and `frost-view`.
 - `frost cutout` keeps float data, on the device for a GPU run, and reads the
   input once. It cleans whole gulps at the search's gulp boundaries, so masks
   and replaced samples are the search's.

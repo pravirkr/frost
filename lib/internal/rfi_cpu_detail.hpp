@@ -68,6 +68,7 @@ public:
 
     std::span<const uint8_t> channel_mask() const { return m_mask; }
     std::span<const uint8_t> time_flags() const { return m_time_flags; }
+    std::span<const float> zero_dm_series() const { return m_s_det; }
     const RfiReport& report() const { return m_report; }
     const RfiConfig& config() const { return m_cfg; }
 

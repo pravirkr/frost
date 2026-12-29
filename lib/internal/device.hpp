@@ -130,6 +130,10 @@ public:
     /** As RFICleaner::skip_blocks(). */
     void skip_blocks(uint64_t count) noexcept;
 
+    /** Pre-zero-DM, pre-excision clipped band mean per time sample of the last
+     * block (matches RFICleaner::zero_dm_series()). */
+    [[nodiscard]] std::span<const float> zero_dm_series() const;
+
     /** Calibrated channel-major float waterfall (FDMT order: `flip_chans`
      * must be `df < 0`), with masked channels and samples past
      * valid_nsamps zeroed. Matches `RFICleaner::execute_normalized`. The

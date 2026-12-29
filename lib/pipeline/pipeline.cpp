@@ -701,12 +701,15 @@ private:
                     m_code_download->execute(device_waterfall, m_block, ring,
                                              m_queue->stream());
                 }
+                m_ring->push_zerodm(start, m_device_rfi->zero_dm_series());
             } else
 #endif
                 if (codes) {
                 m_ring->push_codes(start, nread, m_codes, m_active_fdmt_mask);
+                m_ring->push_zerodm(start, m_rfi.zero_dm_series());
             } else {
                 m_ring->push(start, nread, waterfall, m_active_fdmt_mask);
+                m_ring->push_zerodm(start, m_rfi.zero_dm_series());
             }
             m_profile.cutout_s += seconds_since(t_cutout);
             t = Clock::now();

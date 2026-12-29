@@ -456,21 +456,26 @@ TEST_CASE("a device waterfall arrives in the host ring as its codes",
     std::ranges::transform(data, codes.begin(), [](float x) {
         return frost::prepare::codes::quantise(x);
     });
+    HostRing direct_codes(kBand.nchans, capacity, true);
+    direct_codes.push(0, n, std::span<const uint8_t>(codes), stride, mask);
     frost::gpu::DeviceVector<uint8_t> bytes(codes.begin(), codes.end());
     HostRing from_codes(kBand.nchans, capacity, true);
     from_codes.begin_push(0, n, mask);
     download.execute(dmt::DeviceSpan<const uint8_t>(frost::gpu::raw(bytes),
                                                     bytes.size(), where),
                      stride, from_codes, stream);
-    for (const auto* ring : {&from_floats, &from_codes}) {
+    const std::array<std::pair<const HostRing*, const HostRing*>, 2> pairs{
+        {{&from_floats, &direct}, {&from_codes, &direct_codes}}};
+    for (const auto& [ring, expected] : pairs) {
         SizeType wrong = 0;
         for (SizeType c = 0; c < kBand.nchans; ++c) {
-            wrong += std::memcmp(ring->codes.get() + (c * capacity[0]),
-                                 direct.codes.get() + (c * capacity[0]), n) == 0
-                         ? 0U
-                         : 1U;
+            wrong +=
+                std::memcmp(ring->codes.get() + (c * capacity[0]),
+                            expected->codes.get() + (c * capacity[0]), n) == 0
+                    ? 0U
+                    : 1U;
             wrong += std::memcmp(ring->sums[1].get() + (c * capacity[1]),
-                                 direct.sums[1].get() + (c * capacity[1]),
+                                 expected->sums[1].get() + (c * capacity[1]),
                                  n / 4 * 2) == 0
                          ? 0U
                          : 1U;

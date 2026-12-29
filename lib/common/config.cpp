@@ -835,6 +835,10 @@ void validate_shared(const PipelineConfig& cfg) {
 }
 
 void validate_cutout(const CutoutConfig& cut) {
+    (void)to_string(cut.layout);
+    (void)to_string(cut.dtype);
+    (void)to_string(cut.dmt_span);
+    (void)to_string(cut.subband_mode);
     const auto axis = [](SizeType n, const char* name) {
         if (n < 16 || n > CutoutConfig::kMaxAxis) {
             throw std::invalid_argument(fmt::format(

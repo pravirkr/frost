@@ -20,6 +20,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_exception.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <fmt/format.h>
 #include <highfive/highfive.hpp>
 
@@ -739,4 +741,98 @@ TEST_CASE("equatorial positions convert to Galactic ones", "[cutout]") {
     const auto crab = frost::output::galactic_position(83.63322, 22.01446);
     CHECK(crab.longitude == Approx(184.5574).margin(1.0e-3));
     CHECK(crab.latitude == Approx(-5.7843).margin(1.0e-3));
+}
+
+TEST_CASE("cutout files record pre-zero-DM time series in both layouts",
+          "[cutout][hdf5][zerodm]") {
+    for (const auto layout : {frost::config::CutoutLayout::kConsolidated,
+                              frost::config::CutoutLayout::kPerCandidate}) {
+        const auto dir        = frost::test::unique_temp_dir("cutout_zerodm");
+        auto cfg              = config_for(dir);
+        cfg.cutout.layout     = layout;
+        cfg.cutout.output_dir = dir.string();
+        cfg.nsamps_gulp       = kSamples;
+        auto obs              = observation();
+        obs.has_zerodm        = true;
+        CutoutPlan plan(cfg.cutout, obs, "candidates",
+                        {.backend = dmt::Backend::kCPU, .nthreads = 1}, false);
+        auto ring = plan.make_ring(cfg, 1000, 0);
+        ring.push(0, kSamples, std::vector<float>(kBand.nchans * kSamples),
+                  std::vector<uint8_t>(kBand.nchans, 1));
+        std::vector<float> zdm(kSamples, 0.0F);
+        zdm[3000] = 15.0F;
+        ring.push_zerodm(0, zdm);
+        const std::vector<Giant> rows{
+            cutout_candidate(kBand, {.centre = 3000.0, .width = 1, .dm = 0.0})};
+        plan.execute(ring, rows);
+        plan.flush(ring);
+        const auto stats = plan.finish();
+        REQUIRE(stats.written == 1);
+
+        const auto files = frost::test::files_with(dir, ".h5");
+        REQUIRE(files.size() == 1);
+        const HighFive::File file(files.front(), HighFive::File::ReadOnly);
+        REQUIRE(file.exist("data_zerodm_time"));
+        const auto ds = file.getDataSet("data_zerodm_time");
+        std::vector<float> curve;
+        if (layout == frost::config::CutoutLayout::kConsolidated) {
+            CHECK(ds.getDimensions() == std::vector<std::size_t>{1, 256});
+            std::vector<std::vector<float>> mat;
+            ds.read(mat);
+            curve = mat.front();
+        } else {
+            CHECK(ds.getDimensions() == std::vector<std::size_t>{256});
+            ds.read(curve);
+        }
+        const auto peak_bin = static_cast<std::size_t>(
+            std::ranges::max_element(curve) - curve.begin());
+        CHECK(peak_bin == 128);
+        CHECK(curve[128] > 8.0F);
+    }
+}
+
+TEST_CASE("cutout validation rejects invalid enum casts and out-of-range "
+          "best_chan_end",
+          "[cutout][robust]") {
+    frost::config::PipelineConfig cfg;
+    cfg.cutout.layout = static_cast<frost::config::CutoutLayout>(99);
+    CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
+    cfg              = {};
+    cfg.cutout.dtype = static_cast<frost::config::CutoutDtype>(99);
+    CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
+
+    const auto dir = frost::test::unique_temp_dir("cutout_oob_best_chan");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans     = kBand.nchans;
+    spec.nsamps     = 2048;
+    spec.tsamp      = kBand.tsamp;
+    spec.fch1       = kBand.fch1;
+    spec.foff       = kBand.foff;
+    const auto path = frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {});
+    PipelineConfig off;
+    off.input.files       = {path};
+    off.cutout.output_dir = (dir / "out").string();
+    off.nsamps_gulp       = 2048;
+    auto source           = frost::pipeline::open_input(off.input);
+
+    Giant bad      = cutout_candidate(kBand, {.centre = 1000.0, .width = 1});
+    bad.chan_begin = 0;
+    bad.chan_end   = kBand.nchans - 1;
+    bad.snr_best   = bad.snr + 1.0F;
+    bad.best_chan_begin = 0;
+    bad.best_chan_end   = kBand.nchans; // out of range (valid: 0..nchans-1)
+    CHECK_THROWS_MATCHES(
+        frost::output::run_offline_cutouts(off, source, std::vector<Giant>{bad},
+                                           false),
+        std::invalid_argument,
+        Catch::Matchers::MessageMatches(
+            Catch::Matchers::ContainsSubstring("outside this input")));
+
+    // The last channel is in range.
+    auto good          = bad;
+    good.best_chan_end = kBand.nchans - 1;
+    const auto stats   = frost::output::run_offline_cutouts(
+        off, source, std::vector<Giant>{good}, false);
+    CHECK(stats.written == 1);
 }

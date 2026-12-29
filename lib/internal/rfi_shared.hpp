@@ -167,6 +167,39 @@ FROST_HD inline float normal(uint64_t h) {
                               std::cos(kTwoPi * u2));
 }
 
+} // namespace frost::prepare::rfi::kernels
+
+namespace frost::prepare::codes {
+
+/** Dithered 8-bit code of noise-unit value `z` for the online cutout ring.
+ * Adds zero-mean uniform RPDF dither in [-0.5, 0.5) code units keyed on
+ * `(chan, sample)` via `floor(raw + u)` (where `u` is in [0, 1)), so
+ * quantisation error is strictly unbiased (`E[Q] = raw`) and uncorrelated
+ * across channels and time, averaging down under summing rather than
+ * accumulating coherently. Bit-identical on CPU and GPU. */
+FROST_HD inline uint8_t quantise_dithered(float z,
+                                          uint64_t chan,
+                                          uint64_t sample,
+                                          float per_sigma = kPerSigma) {
+    const float raw = kMean + (per_sigma * z);
+    if (raw <= 0.0F) {
+        return 0;
+    }
+    if (raw >= 255.0F) {
+        return 255;
+    }
+    const uint64_t h = rfi::kernels::splitmix64(
+        rfi::kernels::splitmix64(chan ^ 0x517CC1B727220A95ULL) ^ sample);
+    const float u = static_cast<float>(h >> 40U) * 0x1.0p-24F;
+    const float c = raw + u;
+    return c >= 255.0F ? static_cast<uint8_t>(255)
+                       : static_cast<uint8_t>(floorf(c));
+}
+
+} // namespace frost::prepare::codes
+
+namespace frost::prepare::rfi::kernels {
+
 /** A run [start, end] of a sequence and its sum; empty when end < start. */
 struct Run {
     double sum      = 0.0;

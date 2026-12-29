@@ -17,6 +17,7 @@
 #include <frost/common/numeric.hpp>
 
 #include "lib/internal/cutout_internal.hpp"
+#include "lib/internal/rfi_shared.hpp"
 
 #include "support/cutouts.hpp"
 
@@ -108,7 +109,7 @@ good_samples(SizeType chan, SizeType nsamps, const std::vector<Gulp>& gulps) {
 // nearest block.
 struct Oracle {
     std::vector<double> sum;
-    std::vector<uint32_t> count;
+    std::vector<uint64_t> count;
 };
 Oracle brute_force(const std::vector<float>& data,
                    SizeType nsamps,
@@ -120,7 +121,7 @@ Oracle brute_force(const std::vector<float>& data,
     const auto ntime  = static_cast<SizeType>(g.ntime);
     const auto factor = level_factor(g.level) * g.residual;
     Oracle out{std::vector<double>(band.nsub() * ntime, 0.0),
-               std::vector<uint32_t>(band.nsub() * ntime, 0)};
+               std::vector<uint64_t>(band.nsub() * ntime, 0)};
     for (SizeType s = 0; s < band.nsub(); ++s) {
         for (auto c = static_cast<SizeType>(band.sub_first[s]);
              std::cmp_less(c, band.sub_first[s + 1]); ++c) {
@@ -518,8 +519,8 @@ TEST_CASE("an 8-bit ring reads as the float one, and counts clipped samples",
         const double d = std::abs(za[i]) < 6.0F ? za[i] - zb[i] : 0.0;
         sum += d * d;
     }
-    // Codes are 1/8 sigma apart: rounding noise 1/8/sqrt(12).
-    CHECK(std::sqrt(sum / double(za.size())) < 0.04);
+    // Codes are 1/8 sigma apart with RPDF dither: rms sqrt(2/12) / 8 ~ 0.051.
+    CHECK(std::sqrt(sum / double(za.size())) < 0.06);
 }
 
 TEST_CASE("a short ring keeps what its clock says at every level",
@@ -545,7 +546,29 @@ TEST_CASE("a short ring keeps what its clock says at every level",
     const auto capacity =
         round_capacity({1, 1500, 500, 100, 17, 3}, gulps[0].length);
     HostRing ring(setup.nchans, capacity, packed);
-    feed(ring, data, nsamps, gulps);
+    if (packed) {
+        // Feed pre-quantised codes so exact pyramid arithmetic is verified
+        // without dither variance.
+        SizeType start = 0;
+        for (std::size_t k = 0; start < nsamps; ++k) {
+            const auto& gulp = gulps[k % gulps.size()];
+            const auto n     = std::min(gulp.length, nsamps - start);
+            std::vector<uint8_t> block(setup.nchans * gulp.length, 128U);
+            for (SizeType c = 0; c < setup.nchans; ++c) {
+                for (SizeType i = 0; i < n; ++i) {
+                    block[(c * gulp.length) + i] =
+                        frost::prepare::codes::quantise(
+                            data[(c * nsamps) + start + i]);
+                }
+            }
+            ring.push(static_cast<int64_t>(start), n,
+                      std::span<const uint8_t>(block), gulp.length,
+                      mask_of(setup.nchans, gulp));
+            start += n;
+        }
+    } else {
+        feed(ring, data, nsamps, gulps);
+    }
     GeometryPlanner planner(
         {}, {setup.nchans, setup.fch1, setup.foff, setup.tsamp}, false, 0.0);
     const auto g = planner.plan(cutout_candidate(setup, {.centre = 5000.0}));
@@ -671,4 +694,27 @@ TEST_CASE("cutout normalisation is the exact median and deviation",
                       reinterpret_cast<std::byte*>(rows.data()));
         CHECK(std::ranges::all_of(rows, [](float x) { return x == 0.0F; }));
     }
+}
+
+TEST_CASE("online 8-bit cutout code dithering eliminates coherent rounding "
+          "bias",
+          "[cutout][dither]") {
+    // Half-LSB offset (0.5 / 8 = 0.0625 sigma): undithered rounding biases
+    // every single sample up to +0.125 (+100% error), whereas RPDF dithering
+    // stays unbiased across samples and channels.
+    constexpr float kHalfLsb = 0.5F / frost::prepare::codes::kPerSigma;
+    constexpr SizeType kN    = 65536;
+    double sum_plain         = 0.0;
+    double sum_dither        = 0.0;
+    for (SizeType i = 0; i < kN; ++i) {
+        const uint8_t q = frost::prepare::codes::quantise(kHalfLsb);
+        const uint8_t d = frost::prepare::codes::quantise_dithered(
+            kHalfLsb, i & 63U, i >> 6U);
+        sum_plain += (static_cast<double>(q) - 128.0) / 8.0;
+        sum_dither += (static_cast<double>(d) - 128.0) / 8.0;
+    }
+    const double mean_plain  = sum_plain / static_cast<double>(kN);
+    const double mean_dither = sum_dither / static_cast<double>(kN);
+    CHECK(std::abs(mean_plain - kHalfLsb) > 0.05);
+    CHECK(std::abs(mean_dither - kHalfLsb) < 2.0e-3);
 }

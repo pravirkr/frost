@@ -402,7 +402,7 @@ struct HostRing {
 /** Sums and counts of valid samples: `rows` rows of `ntime` bins. */
 struct SumCount {
     std::vector<float> sum;
-    std::vector<uint32_t> count;
+    std::vector<uint64_t> count;
     void reset(SizeType rows, SizeType ntime);
 };
 
@@ -423,6 +423,13 @@ SizeType gather_cpu(const HostRing& ring,
 
 /** S/N of each cell, sum / sqrt(count); kNoData without samples. */
 void significance_cpu(const SumCount& in, std::span<float> out);
+
+/** Extracts the 1D zero-DM time series aligned to `gather.start` (zero
+ * dispersion slope, `gather.ntime` bins at `gather.level`/`gather.residual`)
+ * from a 1-channel float ring. Empty bins hold kNoData. */
+void gather_zerodm_cpu(const HostRing& zerodm,
+                       const Gather& gather,
+                       std::span<float> out);
 
 /** Stage 2: the DM-time plane (row = DM) from the sub-bands' sums and
  * counts, each cell sum(U) / sqrt(sum(N)). */
@@ -492,17 +499,22 @@ struct Batch {
     // Planes in file order, one after the other: every candidate's
     // frequency-time, then DM-time, then full-band frequency-time.
     std::array<std::byte*, 3> planes{};
+    // Optional 1D zero-DM time series (kChunk x ntime), null when disabled.
+    std::byte* zerodm = nullptr;
 };
 
 /** Shapes and sizes of the planes in a batch. */
 struct PlaneLayout {
-    PlaneLayout(const config::CutoutConfig& cfg, bool full_plane);
+    PlaneLayout(const config::CutoutConfig& cfg,
+                bool full_plane,
+                bool has_zerodm = false);
     [[nodiscard]] SizeType batch_bytes() const noexcept;
     void assign(Batch& batch) const;
 
     SizeType nplanes;
     SizeType cell_bytes;
     std::array<SizeType, 3> plane_cells{};
+    SizeType zerodm_cells = 0;
 };
 
 struct WriterStats {
@@ -683,8 +695,10 @@ inline bool candidate_in_limits(const config::CutoutConfig& cfg,
                                 const search::Giant& giant,
                                 double tsamp) noexcept {
     const auto best = giant.strongest_location();
-    if (giant.best_snr() < cfg.snr_min || best.dm < cfg.dm_min ||
-        (cfg.dm_max > 0.0 && best.dm > cfg.dm_max)) {
+    // A NaN DM is outside any range.
+    const bool dm_ok =
+        best.dm >= cfg.dm_min && (cfg.dm_max <= 0.0 || best.dm <= cfg.dm_max);
+    if (!dm_ok || giant.best_snr() < cfg.snr_min) {
         return false;
     }
     if (cfg.width_max > 0.0) {
@@ -693,10 +707,7 @@ inline bool candidate_in_limits(const config::CutoutConfig& cfg,
             return false;
         }
     }
-    if (cfg.members_min > 0 && giant.members < cfg.members_min) {
-        return false;
-    }
-    return true;
+    return cfg.members_min == 0 || giant.members >= cfg.members_min;
 }
 
 } // namespace frost::output::cutout
@@ -718,6 +729,8 @@ public:
     }
 
     std::unique_ptr<cutout::HostRing> host;
+    std::unique_ptr<cutout::HostRing>
+        zerodm;                     // 1-channel float pre-zero-DM ring
     cutout::RingClock device_clock; // of a ring that DeviceEngine holds
     SizeType epochs_sent = 0;       // to the writer
 };

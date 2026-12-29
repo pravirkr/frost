@@ -51,6 +51,9 @@ struct CutoutObservation {
     double search_dm_max = 0.0;
     // The search covered sub-bands, so the full band is a third plane.
     bool subbands = false;
+    // Write /data_zerodm_time (1D pre-zero-DM time series aligned to the
+    // frequency-time window).
+    bool has_zerodm = false;
     // The input is read through libhdf5, or arrives live and cannot wait for
     // the disk.
     bool hdf5_input = false;
@@ -124,6 +127,10 @@ public:
                     SizeType nsamps,
                     std::span<const uint8_t> codes,
                     std::span<const uint8_t> mask);
+    /** Stores `series.size()` pre-zero-DM band-mean samples from `start`,
+     * used to write `/data_zerodm_time` when `CutoutObservation::has_zerodm`
+     * is set. */
+    void push_zerodm(SizeType start, std::span<const float> series);
     [[nodiscard]] SizeType memory_bytes() const noexcept;
 
 private:
