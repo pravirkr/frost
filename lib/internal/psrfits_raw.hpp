@@ -126,10 +126,10 @@ inline SizeType read_psrfits_raw(psrio::BlockSource& source,
 namespace frost::pipeline::device {
 
 /**
- * Streams raw 8- or 16-bit search-mode PSRFITS chunks from pinned host
- * staging onto the device and decodes them directly into a device float32
- * Stokes-I gulp buffer (`[sample][channel]`). Implemented in
- * lib/cuda/device_psrfits_cuda.cu.
+ * Streams raw contiguous time-major 1-, 2-, 4-, 8-, or 16-bit search-mode
+ * PSRFITS chunks from pinned host staging onto the device and decodes them
+ * directly into a device float32 Stokes-I gulp buffer (`[sample][channel]`).
+ * Implemented in lib/cuda/device_psrfits_cuda.cu.
  *
  * When constructed with `double_buffer == true`, owns a dedicated non-blocking
  * device stream and events so a background reader thread can overlap disk

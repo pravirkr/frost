@@ -106,19 +106,38 @@ TEST_CASE("GPU PSRFITS raw decode matches psrio::decode_raw across layouts",
          0.0F},
         {"i16 LE single pol1 calibrated", 16, 4, 1, false, false, true, true,
          0.0F},
+        {"1-bit INTEN calibrated", 1, 1, 0, false, false, false, true, 0.5F},
+        {"1-bit AABB calibrated", 1, 2, 0, true, false, false, true, 0.5F},
+        {"1-bit AABB uncalibrated", 1, 2, 0, true, false, false, false, 0.0F},
+        {"2-bit INTEN calibrated", 2, 1, 0, false, false, false, true, 0.0F},
+        {"2-bit AABB calibrated (ignores zero)", 2, 2, 0, true, false, false,
+         true, 1.5F},
+        {"2-bit AABBCRCI uncalibrated", 2, 4, 0, true, false, false, false,
+         0.0F},
+        {"2-bit single pol1 calibrated", 2, 4, 1, false, false, false, true,
+         0.0F},
+        {"4-bit INTEN calibrated", 4, 1, 0, false, false, false, true, 7.5F},
+        {"4-bit AABB calibrated", 4, 2, 0, true, false, false, true, 7.5F},
+        {"4-bit AABB uncalibrated", 4, 2, 0, true, false, false, false, 0.0F},
+        {"4-bit single pol1 calibrated", 4, 4, 1, false, false, false, true,
+         7.5F},
     };
-    constexpr SizeType kNchan = 193; // non-multiple of warp/block size
 
     const Queue queue;
 
     for (const auto& lc : cases) {
         INFO(lc.name);
+        // 193 tests non-warp-multiple channels on 8/16-bit; 200 is a multiple
+        // of 8 (required for 1/2/4-bit) and not a warp/block multiple.
+        const SizeType nchan = lc.nbits < 8 ? 200 : 193;
         RawLayout layout;
-        layout.nchan = kNchan;
+        layout.nchan = nchan;
         layout.npol  = lc.npol;
         layout.nbits = lc.nbits;
         layout.sample_bytes =
-            lc.npol * kNchan * static_cast<std::uint64_t>(lc.nbits / 8);
+            lc.nbits < 8
+                ? lc.npol * (nchan / (8U / lc.nbits))
+                : lc.npol * nchan * static_cast<std::uint64_t>(lc.nbits / 8);
         layout.pol0          = lc.pol0;
         layout.sum           = lc.sum;
         layout.signint       = lc.signint;
@@ -138,14 +157,14 @@ TEST_CASE("GPU PSRFITS raw decode matches psrio::decode_raw across layouts",
         const auto raw_a = make_raw_bytes(layout, ns_a, 303);
         const auto raw_b = make_raw_bytes(layout, ns_b, 404);
 
-        std::vector<float> ref(total * kNchan, 0.0F);
+        std::vector<float> ref(total * nchan, 0.0F);
         psrio::formats::psrfits::decode_raw(
-            layout, raw_a, cal_a, std::span<float>(ref.data(), ns_a * kNchan));
+            layout, raw_a, cal_a, std::span<float>(ref.data(), ns_a * nchan));
         psrio::formats::psrfits::decode_raw(
             layout, raw_b, cal_b,
-            std::span<float>(ref.data() + (ns_a * kNchan), ns_b * kNchan));
+            std::span<float>(ref.data() + (ns_a * nchan), ns_b * nchan));
 
-        frost::gpu::DeviceVector<float> d_out(total * kNchan, 0.0F);
+        frost::gpu::DeviceVector<float> d_out(total * nchan, 0.0F);
         dmt::DeviceSpan<float> out_span(thrust::raw_pointer_cast(d_out.data()),
                                         d_out.size(), {kBackend, 0});
         DevicePsrfitsDecoder decoder(kBackend, 0, layout, ns_a, true);
@@ -155,7 +174,7 @@ TEST_CASE("GPU PSRFITS raw decode matches psrio::decode_raw across layouts",
         decoder.decode_chunk(1, ns_b, cal_b, out_span, ns_a,
                              dmt::Stream(queue));
 
-        std::vector<float> got(total * kNchan, 0.0F);
+        std::vector<float> got(total * nchan, 0.0F);
         FROST_CUDA_CHECK(cudaMemcpyAsync(got.data(), out_span.data(),
                                          got.size() * sizeof(float),
                                          cudaMemcpyDeviceToHost, queue));
@@ -177,6 +196,15 @@ TEST_CASE("GPU PSRFITS raw decode matches psrio::decode_raw across layouts",
             }
         }
     }
+
+    // Invalid packed geometry must be rejected on construction.
+    RawLayout bad_packed;
+    bad_packed.nchan        = 6;
+    bad_packed.npol         = 1;
+    bad_packed.nbits        = 2;
+    bad_packed.sample_bytes = 2;
+    CHECK_THROWS_AS(DevicePsrfitsDecoder(kBackend, 0, bad_packed, 8, false),
+                    std::invalid_argument);
 }
 
 TEST_CASE("GPU PSRFITS decoder ring alternates slots over many chunks",
@@ -187,83 +215,88 @@ TEST_CASE("GPU PSRFITS decoder ring alternates slots over many chunks",
     // Small chunks on the internal decode stream, as the pipeline's reader
     // thread uses them: both slots are refilled after wait_slot(), and the
     // calibration buffers grow while earlier chunks may still be decoding.
-    constexpr SizeType kNchan = 193;
     constexpr SizeType kChunk = 16;
-    RawLayout layout;
-    layout.nchan         = kNchan;
-    layout.npol          = 4;
-    layout.nbits         = 8;
-    layout.sample_bytes  = 4 * kNchan;
-    layout.pol0          = 0;
-    layout.sum           = true;
-    layout.signint       = false;
-    layout.little_endian = false;
-    layout.calibrated    = true;
-    layout.zero          = 128.0F;
-
-    const std::vector<std::vector<SizeType>> chunk_segs{
-        {16}, {9, 7}, {5, 6, 5}, {4, 4, 4, 4}, {3, 4}};
-    SizeType total = 0;
-    for (const auto& segs : chunk_segs) {
-        for (const SizeType len : segs) {
-            total += len;
-        }
-    }
-
-    std::vector<RawCalibration> cals;
-    std::vector<std::vector<std::byte>> raws;
-    std::vector<float> ref(total * kNchan, 0.0F);
-    SizeType offset = 0;
-    for (std::size_t c = 0; c < chunk_segs.size(); ++c) {
-        SizeType ns = 0;
-        for (const SizeType len : chunk_segs[c]) {
-            ns += len;
-        }
-        REQUIRE(ns <= kChunk);
-        const auto seed = static_cast<uint32_t>(c);
-        cals.push_back(make_calibration(layout, chunk_segs[c], 500 + seed));
-        raws.push_back(make_raw_bytes(layout, ns, 600 + seed));
-        psrio::formats::psrfits::decode_raw(
-            layout, raws.back(), cals.back(),
-            std::span<float>(ref.data() + (offset * kNchan), ns * kNchan));
-        offset += ns;
-    }
-
     const Queue queue;
-    frost::gpu::DeviceVector<float> d_out(total * kNchan, 0.0F);
-    dmt::DeviceSpan<float> out_span(thrust::raw_pointer_cast(d_out.data()),
-                                    d_out.size(), {kBackend, 0});
-    {
-        DevicePsrfitsDecoder decoder(kBackend, 0, layout, kChunk, true);
-        decoder.record_rfi_done(dmt::Stream(queue));
-        decoder.wait_rfi_on_decode_stream();
-        int slot = 0;
-        offset   = 0;
-        for (std::size_t c = 0; c < raws.size(); ++c) {
-            const SizeType ns = raws[c].size() / layout.sample_bytes;
-            decoder.wait_slot(slot);
-            std::memcpy(decoder.pinned_host(slot).data(), raws[c].data(),
-                        raws[c].size());
-            decoder.decode_chunk(slot, ns, cals[c], out_span, offset);
-            offset += ns;
-            slot = 1 - slot;
-        }
-        decoder.record_decode_done();
-        decoder.wait_decode_on_stream(dmt::Stream(queue));
-    }
+    for (const int nbits : {8, 2}) {
+        INFO("nbits=" << nbits);
+        const SizeType nchan     = nbits < 8 ? 200 : 193;
+        const std::uint64_t npol = nbits < 8 ? 1 : 4;
+        RawLayout layout;
+        layout.nchan = nchan;
+        layout.npol  = npol;
+        layout.nbits = nbits;
+        layout.sample_bytes =
+            nbits < 8 ? npol * (nchan / (8U / nbits)) : npol * nchan;
+        layout.pol0          = 0;
+        layout.sum           = npol > 1;
+        layout.signint       = false;
+        layout.little_endian = false;
+        layout.calibrated    = true;
+        layout.zero          = nbits == 8 ? 128.0F : 0.0F;
 
-    std::vector<float> got(total * kNchan, 0.0F);
-    FROST_CUDA_CHECK(cudaMemcpyAsync(got.data(), out_span.data(),
-                                     got.size() * sizeof(float),
-                                     cudaMemcpyDeviceToHost, queue));
-    FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
-    const float tol = 1.0e-5F * 256.0F * 2.5F;
-    for (SizeType i = 0; i < got.size(); ++i) {
-        const float diff = std::abs(got[i] - ref[i]);
-        if (diff > tol) {
-            FAIL_CHECK("mismatch at " << i << ": got " << got[i] << " ref "
-                                      << ref[i] << " (tol " << tol << ")");
-            break;
+        const std::vector<std::vector<SizeType>> chunk_segs{
+            {16}, {9, 7}, {5, 6, 5}, {4, 4, 4, 4}, {3, 4}};
+        SizeType total = 0;
+        for (const auto& segs : chunk_segs) {
+            for (const SizeType len : segs) {
+                total += len;
+            }
+        }
+
+        std::vector<RawCalibration> cals;
+        std::vector<std::vector<std::byte>> raws;
+        std::vector<float> ref(total * nchan, 0.0F);
+        SizeType offset = 0;
+        for (std::size_t c = 0; c < chunk_segs.size(); ++c) {
+            SizeType ns = 0;
+            for (const SizeType len : chunk_segs[c]) {
+                ns += len;
+            }
+            REQUIRE(ns <= kChunk);
+            const auto seed = static_cast<uint32_t>(c);
+            cals.push_back(make_calibration(layout, chunk_segs[c], 500 + seed));
+            raws.push_back(make_raw_bytes(layout, ns, 600 + seed));
+            psrio::formats::psrfits::decode_raw(
+                layout, raws.back(), cals.back(),
+                std::span<float>(ref.data() + (offset * nchan), ns * nchan));
+            offset += ns;
+        }
+
+        frost::gpu::DeviceVector<float> d_out(total * nchan, 0.0F);
+        dmt::DeviceSpan<float> out_span(thrust::raw_pointer_cast(d_out.data()),
+                                        d_out.size(), {kBackend, 0});
+        {
+            DevicePsrfitsDecoder decoder(kBackend, 0, layout, kChunk, true);
+            decoder.record_rfi_done(dmt::Stream(queue));
+            decoder.wait_rfi_on_decode_stream();
+            int slot = 0;
+            offset   = 0;
+            for (std::size_t c = 0; c < raws.size(); ++c) {
+                const SizeType ns = raws[c].size() / layout.sample_bytes;
+                decoder.wait_slot(slot);
+                std::memcpy(decoder.pinned_host(slot).data(), raws[c].data(),
+                            raws[c].size());
+                decoder.decode_chunk(slot, ns, cals[c], out_span, offset);
+                offset += ns;
+                slot = 1 - slot;
+            }
+            decoder.record_decode_done();
+            decoder.wait_decode_on_stream(dmt::Stream(queue));
+        }
+
+        std::vector<float> got(total * nchan, 0.0F);
+        FROST_CUDA_CHECK(cudaMemcpyAsync(got.data(), out_span.data(),
+                                         got.size() * sizeof(float),
+                                         cudaMemcpyDeviceToHost, queue));
+        FROST_CUDA_CHECK(cudaStreamSynchronize(queue));
+        const float tol = 1.0e-5F * 256.0F * 2.5F;
+        for (SizeType i = 0; i < got.size(); ++i) {
+            const float diff = std::abs(got[i] - ref[i]);
+            if (diff > tol) {
+                FAIL_CHECK("mismatch at " << i << ": got " << got[i] << " ref "
+                                          << ref[i] << " (tol " << tol << ")");
+                break;
+            }
         }
     }
 }

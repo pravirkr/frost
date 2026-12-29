@@ -96,16 +96,26 @@ inline std::string write_fake_psrfits(const std::string& path,
                                       std::span<const uint8_t> samples,
                                       SizeType nsblk = 256,
                                       double chan_dm = 0.0,
-                                      SizeType nstot = 0) {
-    const SizeType nchan  = spec.nchans;
-    const SizeType nsamps = samples.size() / nchan;
+                                      SizeType nstot = 0,
+                                      int nbits      = 8) {
+    if (nbits != 1 && nbits != 2 && nbits != 4 && nbits != 8) {
+        throw std::invalid_argument("fake PSRFITS: nbits must be 1, 2, 4 or 8");
+    }
+    const SizeType nchan = spec.nchans;
+    const SizeType spb   = static_cast<SizeType>(8 / nbits);
+    if (nbits < 8 && (nchan % spb != 0 || nsblk % spb != 0)) {
+        throw std::invalid_argument("fake PSRFITS: packed nchan and nsblk must "
+                                    "be multiples of 8/nbits");
+    }
+    const SizeType packed_chan = nbits < 8 ? nchan / spb : nchan;
+    const SizeType nsamps      = samples.size() / nchan;
     if (nsamps % nsblk != 0) {
         throw std::invalid_argument("fake PSRFITS: nsamps % nsblk != 0");
     }
     const SizeType nsub = nsamps / nsblk;
     // TSUBINT, OFFS_SUB, DAT_FREQ (D), DAT_WTS, DAT_OFFS, DAT_SCL (E), DATA.
     const SizeType row_bytes =
-        8 + 8 + (8 * nchan) + (3 * 4 * nchan) + (nsblk * nchan);
+        8 + 8 + (8 * nchan) + (3 * 4 * nchan) + (nsblk * packed_chan);
     const double imjd = std::floor(spec.tstart);
     const double secs = (spec.tstart - imjd) * 86400.0;
     const double smjd = std::floor(secs);
@@ -150,11 +160,16 @@ inline std::string write_fake_psrfits(const std::string& path,
     fits.card("TTYPE6", psrfits_detail::quoted("DAT_SCL"));
     fits.card("TFORM6", psrfits_detail::quoted(std::to_string(nchan) + "E"));
     fits.card("TTYPE7", psrfits_detail::quoted("DATA"));
-    fits.card("TFORM7",
-              psrfits_detail::quoted(std::to_string(nsblk * nchan) + "B"));
+    fits.card("TFORM7", psrfits_detail::quoted(
+                            std::to_string(nsblk * packed_chan) + "B"));
+    if (nbits < 8) {
+        fits.card("TDIM7",
+                  psrfits_detail::quoted("(" + std::to_string(nchan) + ",1," +
+                                         std::to_string(nsblk / spb) + ")"));
+    }
     fits.card("NPOL", "1");
     fits.card("NCHAN", std::to_string(nchan));
-    fits.card("NBITS", "8");
+    fits.card("NBITS", std::to_string(nbits));
     fits.card("NSBLK", std::to_string(nsblk));
     if (nstot != 0) {
         fits.card("NSTOT", std::to_string(nstot));
@@ -166,6 +181,10 @@ inline std::string write_fake_psrfits(const std::string& path,
     fits.end_header();
 
     const double tsub = static_cast<double>(nsblk) * spec.tsamp;
+    std::vector<uint8_t> packed_row;
+    if (nbits < 8) {
+        packed_row.resize(nsblk * packed_chan);
+    }
     for (SizeType row = 0; row < nsub; ++row) {
         fits.be(tsub);
         fits.be((static_cast<double>(row) + 0.5) * tsub);
@@ -181,7 +200,29 @@ inline std::string write_fake_psrfits(const std::string& path,
         for (SizeType c = 0; c < nchan; ++c) {
             fits.be(1.0F); // scale
         }
-        fits.raw(samples.subspan(row * nsblk * nchan, nsblk * nchan));
+        const auto row_samps =
+            samples.subspan(row * nsblk * nchan, nsblk * nchan);
+        if (nbits == 8) {
+            fits.raw(row_samps);
+        } else {
+            const unsigned bits = static_cast<unsigned>(nbits);
+            const unsigned mask = (1U << bits) - 1U;
+            for (SizeType s = 0; s < nsblk; ++s) {
+                for (SizeType b = 0; b < packed_chan; ++b) {
+                    unsigned byte = 0U;
+                    for (SizeType f = 0; f < spb; ++f) {
+                        const unsigned digit =
+                            static_cast<unsigned>(
+                                row_samps[(s * nchan) + (b * spb) + f]) &
+                            mask;
+                        byte |= digit << ((spb - 1U - f) * bits);
+                    }
+                    packed_row[(s * packed_chan) + b] =
+                        static_cast<uint8_t>(byte);
+                }
+            }
+            fits.raw(packed_row);
+        }
     }
     fits.pad('\0');
     fits.write(path);

@@ -24,9 +24,16 @@ the library API.
   real, RFI and ambiguous in a browser, and `frost-fetch` runs FETCH on whole
   cutout files.
 
+### Changed
+
+- frost builds against psrio 0.7.7 (0.7.6 before) and dmt 0.10.0.
+- Time-major 1-, 2-, and 4-bit search-mode PSRFITS now streams through the GPU
+  pinned chunk ring and decodes on the device alongside 8- and 16-bit data,
+  cutting host memory on multi-beam packed PSRFITS runs.
+
 ### Fixed
 
-- PSRFITS samples that are read on the host (all but 8- and 16-bit on a GPU,
+- PSRFITS samples that are read on the host (non-time-major layouts on a GPU,
   and every CPU run) took a third gulp of host memory, which the memory check
   did not count, so that a run of several beams could exceed the memory of
   its job. They are now read 64 MiB at a time, and that is counted.

@@ -229,7 +229,7 @@ bottleneck on the fused engine.
   30-min scan of a wide band, depth 3); windowing on aligned time would
   bound worst-case storms.
 - GPU runs use pageable host copies and do not overlap the next gulp's
-  FDMT/RFI with the current search, except 8- and 16-bit search-mode
+  FDMT/RFI with the current search, except contiguous time-major search-mode
   PSRFITS, which streams through a pinned ring and decodes the next gulp
   on the device during the search.
 - The bandpass stage (remedian seed plus clipped refinement) is about 70%
@@ -245,7 +245,7 @@ user documentation is a Sphinx site for Read the Docs. Still to do:
 
 - **Reproducible pins.** `URL_HASH` on every downloaded dependency archive;
   a more reliable source for PSRDADA than SourceForge git. psrio is pinned
-  to tag `v0.7.6` and dmt to tag `v0.10.0`.
+  to tag `v0.7.7` and dmt to tag `v0.10.0`.
 - **Read the Docs pull-request builds.** Enable them on the `frost` project,
   so documentation changes are checked without CI minutes.
 - **GitHub social preview.** Upload `social-preview.png` from

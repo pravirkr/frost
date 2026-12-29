@@ -61,10 +61,9 @@ the gulp's duration.
 
 frost decodes search-mode PSRFITS directly to calibrated float32 Stokes I,
 applying `DAT_SCL`, `DAT_OFFS`, `ZERO_OFF` and the channel weights `DAT_WTS`,
-without requantising or writing any intermediate file. On CUDA and HIP, 8- and
-16-bit time-major PSRFITS streams the raw stored bytes to the GPU through a
-small pinned chunk buffer and decodes on the device; 1/2/4-bit and
-non-time-major layouts decode on the host.
+without requantising or writing any intermediate file. On CUDA and HIP, time-major search-mode PSRFITS (1-, 2-, 4-, 8-, and 16-bit)
+streams the raw stored bytes to the GPU through a small pinned chunk buffer and
+decodes on the device; non-time-major layouts decode on the host.
 
 To search PSRFITS in less memory, use
 [`--waterfall-nbits 8`](resources.md#gulps-and-memory) on a GPU. Requantising

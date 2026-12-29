@@ -323,3 +323,75 @@ TEST_CASE("GPU raw PSRFITS decode matches CPU float32 search end to end",
         }
     }
 }
+
+TEST_CASE("GPU packed 1/2/4-bit PSRFITS decode matches CPU float32 search end "
+          "to end",
+          "[gpu][parity][psrfits]") {
+    const auto backend = frost::test::require_gpu_backend();
+    const auto root    = frost::test::unique_temp_dir("gpu_psrfits_packed");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans      = 64;
+    spec.nsamps      = 4096;
+    spec.tsamp       = 0.001;
+    spec.fch1        = 1500.0;
+    spec.foff        = -4.0;
+    spec.noise_sigma = 10.0F;
+    const auto raw8  = frost::testing::fake_samples(
+        spec, {{.start = 1800, .width = 4, .amplitude = 40.0F, .dm = 80.0F}},
+        77);
+
+    for (const int nbits : {1, 2, 4}) {
+        CAPTURE(nbits);
+        const int levels = 1 << nbits;
+        std::vector<uint8_t> digits(raw8.size());
+        for (std::size_t i = 0; i < raw8.size(); ++i) {
+            const float z =
+                (static_cast<float>(raw8[i]) - 128.0F) / spec.noise_sigma;
+            int q = 0;
+            if (nbits == 1) {
+                q = z >= 0.0F ? 1 : 0;
+            } else {
+                const float scaled =
+                    ((z + 2.0F) / 4.0F) * static_cast<float>(levels - 1);
+                q = std::clamp(static_cast<int>(std::lround(scaled)), 0,
+                               levels - 1);
+            }
+            digits[i] = static_cast<uint8_t>(q);
+        }
+        const auto sf = frost::testing::write_fake_psrfits(
+            (root / ("packed_" + std::to_string(nbits) + ".sf")).string(), spec,
+            digits, 256, 0.0, 0, nbits);
+
+        const auto run_one = [&](dmt::Backend which,
+                                 const std::filesystem::path& out_dir) {
+            frost::config::PipelineConfig cfg;
+            cfg.input.files          = {sf};
+            cfg.dedisp.device        = which;
+            cfg.dedisp.device_id     = 0;
+            cfg.dedisp.dm_min        = 0.0F;
+            cfg.dedisp.dm_max        = 120.0F;
+            cfg.search.boxcar_max    = 32;
+            cfg.search.detect_thresh = 6.0F;
+            cfg.rfi.narrow.enabled   = false;
+            cfg.rfi.broad.enabled    = false;
+            cfg.nsamps_gulp          = 1536; // non-NSBLK multiple
+            cfg.baseline_length      = 0.5F;
+            cfg.output.output_dir    = out_dir.string();
+            std::filesystem::create_directories(out_dir);
+            auto source = frost::pipeline::open_input(cfg.input);
+            {
+                frost::pipeline::Pipeline pipeline(cfg, source);
+                while (pipeline.execute() != 0) {
+                }
+            }
+            return read_cand(out_dir / "candidates.cand");
+        };
+
+        const auto cpu = run_one(dmt::Backend::kCPU,
+                                 root / ("cpu_" + std::to_string(nbits)));
+        const auto gpu =
+            run_one(backend, root / ("gpu_" + std::to_string(nbits)));
+        REQUIRE_FALSE(cpu.empty());
+        check_cand_parity(cpu, gpu);
+    }
+}

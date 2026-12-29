@@ -100,11 +100,11 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
-// Streams raw 8- or 16-bit search-mode PSRFITS chunks through a small pinned
-// host ring straight into DeviceRfi's float32 device input buffer. With
-// `async == true`, a single reader thread overlaps disk reads, H2D transfers
-// and GPU decode of gulp N+1 with FDMTBoxcar and host clustering of gulp N.
-// `starts` is as for GulpPrefetch. Defined only in GPU builds.
+// Streams raw 1-, 2-, 4-, 8-, or 16-bit search-mode PSRFITS chunks through a
+// small pinned host ring straight into DeviceRfi's float32 device input buffer.
+// With `async == true`, a single reader thread overlaps disk reads, H2D
+// transfers and GPU decode of gulp N+1 with FDMTBoxcar and host clustering of
+// gulp N. `starts` is as for GulpPrefetch. Defined only in GPU builds.
 class RawPsrfitsPrefetch {
 public:
     RawPsrfitsPrefetch(psrio::BlockSource& source,

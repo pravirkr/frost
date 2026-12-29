@@ -478,24 +478,28 @@ TEST_CASE("GPU raw PSRFITS host estimate budgets pinned chunk ring not whole "
     spec.nchans        = 512;
     spec.nsamps        = 1024;
     const auto samples = frost::testing::fake_samples(spec, {});
-    const auto sf      = frost::testing::write_fake_psrfits(
-        (dir / "obs.sf").string(), spec, samples, 256, 0.0);
+    for (const int nbits : {8, 2, 4, 1}) {
+        INFO("nbits=" << nbits);
+        const auto sf = frost::testing::write_fake_psrfits(
+            (dir / ("obs_" + std::to_string(nbits) + ".sf")).string(), spec,
+            samples, 256, 0.0, 0, nbits);
 
-    PipelineConfig cfg;
-    cfg.input.files       = {sf};
-    cfg.dedisp.device     = dmt::Backend::kCUDA;
-    cfg.dedisp.dm_max     = 20.0F;
-    cfg.search.boxcar_max = 64;
-    cfg.nsamps_gulp       = 262144; // 512 MiB float32 per gulp
-    auto source           = frost::pipeline::open_input(cfg.input);
+        PipelineConfig cfg;
+        cfg.input.files       = {sf};
+        cfg.dedisp.device     = dmt::Backend::kCUDA;
+        cfg.dedisp.dm_max     = 20.0F;
+        cfg.search.boxcar_max = 64;
+        cfg.nsamps_gulp       = 262144; // 512 MiB float32 per gulp
+        auto source           = frost::pipeline::open_input(cfg.input);
 
-    const auto check = frost::pipeline::check_memory(cfg, source, false,
-                                                     1024 * kGiB, 1024 * kGiB);
-    // Two whole float32 gulps would be 1 GiB; the raw pinned chunk ring is
-    // bounded by 2 * 64 MiB (+ 4 MiB calibration headroom).
-    CHECK(check.host_estimate.input_bytes <= (132 * kMiB));
-    CHECK(check.host_estimate.input_bytes <
-          source.bytes_per_sample() * cfg.nsamps_gulp);
+        const auto check = frost::pipeline::check_memory(
+            cfg, source, false, 1024 * kGiB, 1024 * kGiB);
+        // Two whole float32 gulps would be 1 GiB; the raw pinned chunk ring is
+        // bounded by 2 * 64 MiB (+ 4 MiB calibration headroom).
+        CHECK(check.host_estimate.input_bytes <= (132 * kMiB));
+        CHECK(check.host_estimate.input_bytes <
+              source.bytes_per_sample() * cfg.nsamps_gulp);
+    }
 }
 
 TEST_CASE("PSRFITS read on the host budgets the reader's own buffer",

@@ -82,11 +82,12 @@ deliberate decision recorded here in the same change.
 - Non-finite input is rejected, never repaired.
 - Search-mode PSRFITS is always decoded to calibrated float32 Stokes I (never
   requantised inside frost), avoiding second-quantisation S/N loss and host
-  requantisation work. On CUDA and HIP, 8- and 16-bit time-major PSRFITS
-  streams raw stored bytes through a small pinned host chunk ring (`<= 2 x 64
-  MiB`) directly to the GPU and decodes on device into `DeviceRfi`'s float32
-  input buffer, overlapping gulp N+1 reads and decode with gulp N search;
-  1/2/4-bit and non-time-major layouts fall back to host float32 reads. On the
+  requantisation work. On CUDA and HIP, time-major search-mode PSRFITS (1-, 2-,
+  4-, 8-, and 16-bit) streams raw stored bytes through a small pinned host
+  chunk ring (`<= 2 x 64 MiB`) directly to the GPU and decodes on device into
+  `DeviceRfi`'s float32 input buffer, overlapping gulp N+1 reads and decode
+  with gulp N search; non-time-major layouts fall back to host float32 reads.
+  On the
   CPU, the PSRFITS reader thread stays on 1 OpenMP thread (multi-thread
   `pread` regresses on KVM nodes while 1 thread saturates storage). Users who
   want an 8-bit or lower-bit search of PSRFITS requantise it first with
