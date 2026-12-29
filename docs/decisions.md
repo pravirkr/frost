@@ -107,10 +107,17 @@ deliberate decision recorded here in the same change.
   whatever their S/N. The engine's capacities, which keep the brightest,
   bound a candidate storm.
 - Within a plane, candidates are clustered friends-of-friends on time, DM
-  trial and width, with a physical DM tolerance
+  trial and width (`cand_sep_filter` defaults to 6 so off-DM smeared wings of
+  bright narrow pulses stay in one cluster), with a physical DM tolerance
   `cand_sep_dm_smear * widest_width * dm_step(band)`, then a seeded pass
   lets bright clusters absorb weaker DM wings. Members must share plane and
-  channel extent.
+  channel extent. When a cluster's winner is broad, cluster-level
+  narrow-excess rescue emits the brightest much-narrower member whose S/N
+  exceeds `2 * snr_wide * sqrt(w_narrow / w_wide) + max(detect_thresh, 6)` so
+  a narrow burst inside broad RFI is not lost. In sub-band dedup, a narrower
+  sub-band may be at most one width step wider than its containing band, and
+  group-level narrow-excess rescue likewise protects narrower bursts whose
+  strongest group member is broad sub-band RFI.
 - Every member of an unfinished group is kept across gulps, bounded by
   `max_pending_candidates`; overflow is an error.
 - One setting, `cluster_mode`, selects how both passes group: `chain` (the
@@ -160,6 +167,10 @@ deliberate decision recorded here in the same change.
   fewer than 25% unmasked channels in a gulp are skipped before clustering so
   narrow zap-edge slivers do not emit single-channel artefacts; full-band
   depth 0 is never skipped.
+- Static channel zaps (`zap_chans`, `zap_freqs`, `--kill-file`) are forwarded
+  to `dmt::plans::generate_dm_grid()` as `kill_mask` in ascending frequency
+  order (when at least two channels remain active) so edge zaps reduce DM
+  trials automatically.
 - `.cand` files have 23 tab-separated columns; the first nine follow the
   common single-pulse layout.
 

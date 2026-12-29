@@ -89,7 +89,7 @@ struct SearchConfig {
     SizeType max_pending_candidates = 0;
     float detect_thresh             = 6.0F;
     SizeType cand_sep_time          = 3;
-    SizeType cand_sep_filter        = 3;
+    SizeType cand_sep_filter        = 6;
     SizeType cand_sep_dm            = 200;
     // Physical DM tolerance for clustering and sub-band dedup, in boxcar
     // widths of dispersive smearing across the band. Beyond adjacent trials

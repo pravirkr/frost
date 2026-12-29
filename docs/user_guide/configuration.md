@@ -101,7 +101,7 @@ max_cands_per_dm       = 16            # detections per plane and DM trial (<= 1
 max_pending_candidates = 0             # carried across gulps; 0 = max_candidates, at most 1048576
 cluster_mode           = "chain"       # chain | seeded | off (write every detection)
 cand_sep_time          = 3             # clustering tolerance in time, samples
-cand_sep_filter        = 3             # clustering tolerance in width index
+cand_sep_filter        = 6             # clustering tolerance in width index
 cand_sep_dm            = 200           # clustering tolerance in DM trials
 cand_sep_dm_smear      = 8.0           # physical DM tolerance; 0 = trials only
 subband_levels         = 0             # 0 full band; each level halves again

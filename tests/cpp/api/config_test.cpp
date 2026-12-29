@@ -216,7 +216,7 @@ TEST_CASE("PipelineConfig defaults are the documented search defaults",
     CHECK(cfg.search.wtsp == 2.0F);
     CHECK(cfg.search.detect_thresh == 6.0F);
     CHECK(cfg.search.cand_sep_time == 3);
-    CHECK(cfg.search.cand_sep_filter == 3);
+    CHECK(cfg.search.cand_sep_filter == 6);
     CHECK(cfg.search.cand_sep_dm == 200);
     CHECK(cfg.search.cand_sep_dm_smear == 8.0F);
     CHECK(cfg.search.cluster_mode == frost::search::ClusterMode::kChain);
@@ -348,7 +348,7 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     cfg.search.max_pending_candidates = 5678;
     cfg.search.detect_thresh          = 8.5F;
     cfg.search.cand_sep_time          = 5;
-    cfg.search.cand_sep_filter        = 6;
+    cfg.search.cand_sep_filter        = 4;
     cfg.search.cand_sep_dm            = 7;
     cfg.search.cand_sep_dm_smear      = 9.5F;
     cfg.search.cluster_mode           = frost::search::ClusterMode::kSeeded;

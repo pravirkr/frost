@@ -2,6 +2,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <limits>
 #include <map>
@@ -64,6 +65,89 @@ std::vector<Giant> merge_clusters(std::span<const Giant> candidates,
         merged.push_back(giant);
     }
     return merged;
+}
+
+// Emits each finalized cluster's brightest member plus, when that winner is
+// broad, the brightest much-narrower member whose S/N exceeds what the broad
+// winner could explain by at least the search detection threshold
+// (2 * snr_wide * sqrt(w_narrow / w_wide) + max(detect_thresh, 6)). This
+// protects narrow bursts embedded in or chained onto broad RFI/red-noise
+// clusters when cand_sep_filter is wide without splitting real broad pulses
+// on single-sample noise fluctuations.
+constexpr double kNarrowRescueFactor = 2.0;
+constexpr double kNarrowRescueFloor  = 6.0;
+
+bool better_narrow_rescue(const Giant& a, const Giant& b) noexcept {
+    if (a.snr != b.snr) {
+        return a.snr > b.snr;
+    }
+    return std::tie(a.samp_idx, a.dm_idx, a.filter_idx) <
+           std::tie(b.samp_idx, b.dm_idx, b.filter_idx);
+}
+
+void emit_clusters_with_rescue(std::span<const Giant> work,
+                               std::span<const SizeType> labels,
+                               std::span<const uint8_t> skip_group,
+                               double snr_floor,
+                               std::vector<Giant>& out) {
+    const double slack = std::max(snr_floor, kNarrowRescueFloor);
+    struct Cluster {
+        Giant best;
+        SizeType members = 0;
+        std::vector<SizeType> indices;
+    };
+    std::map<SizeType, Cluster> clusters;
+    for (SizeType i = 0; i < work.size(); ++i) {
+        const SizeType label = labels[i];
+        if (!skip_group.empty() && skip_group[label] != 0) {
+            continue;
+        }
+        auto [it, inserted] = clusters.try_emplace(label);
+        auto& c             = it->second;
+        if (inserted) {
+            c.best = work[i];
+        } else if (work[i].snr > c.best.snr) {
+            c.best = work[i];
+        }
+        c.members += work[i].members;
+        c.indices.push_back(i);
+    }
+
+    for (auto& [label, c] : clusters) {
+        Giant winner   = c.best;
+        winner.members = c.members;
+        out.push_back(winner);
+
+        const SizeType w_best = giant_boxcar_width(winner);
+        if (w_best <= 4 || c.indices.size() <= 1) {
+            continue;
+        }
+        bool found_rescue = false;
+        Giant rescued;
+        SizeType narrow_members = 0;
+        for (const SizeType idx : c.indices) {
+            const Giant& m     = work[idx];
+            const SizeType w_m = giant_boxcar_width(m);
+            if (4 * w_m >= w_best) {
+                continue;
+            }
+            narrow_members += m.members;
+            const double expected = static_cast<double>(winner.snr) *
+                                    std::sqrt(static_cast<double>(w_m) /
+                                              static_cast<double>(w_best));
+            if (static_cast<double>(m.snr) >
+                (kNarrowRescueFactor * expected) + slack) {
+                if (!found_rescue || better_narrow_rescue(m, rescued)) {
+                    rescued      = m;
+                    found_rescue = true;
+                }
+            }
+        }
+        if (found_rescue) {
+            rescued.members = std::max(narrow_members, rescued.members);
+            out.push_back(rescued);
+        }
+    }
 }
 
 // The decimal a float trial DM stands for (411.1, not 411.100006...): the
@@ -455,10 +539,14 @@ private:
         if (run_wings) {
             groups = m_wings.execute(merged, tolerances());
         }
-        const auto reduced =
-            run_wings ? merge_clusters(merged, groups) : std::move(merged);
+        std::vector<SizeType> final_labels(work.size());
+        for (SizeType i = 0; i < work.size(); ++i) {
+            final_labels[i] = groups[merged_index[labels[i]]];
+        }
         if (final) {
-            ready_out.insert(ready_out.end(), reduced.begin(), reduced.end());
+            emit_clusters_with_rescue(work, final_labels, {},
+                                      static_cast<double>(m_cfg.detect_thresh),
+                                      ready_out);
             return;
         }
 
@@ -468,11 +556,11 @@ private:
         std::vector<uint8_t> recent(groups.size(), 0);
         for (SizeType i = 0; i < work.size(); ++i) {
             if (work[i].end >= watermark) {
-                recent[groups[merged_index[labels[i]]]] = 1;
+                recent[final_labels[i]] = 1;
             }
         }
         for (SizeType i = 0; i < work.size(); ++i) {
-            if (recent[groups[merged_index[labels[i]]]] == 0) {
+            if (recent[final_labels[i]] == 0) {
                 continue;
             }
             if (pending_out.size() == limit) {
@@ -480,16 +568,9 @@ private:
             }
             pending_out.push_back(work[i]);
         }
-        rank = 0;
-        for (SizeType group = 0; group < groups.size(); ++group) {
-            if (groups[group] != group) {
-                continue;
-            }
-            if (recent[group] == 0) {
-                ready_out.push_back(reduced[rank]);
-            }
-            ++rank;
-        }
+        emit_clusters_with_rescue(work, final_labels, recent,
+                                  static_cast<double>(m_cfg.detect_thresh),
+                                  ready_out);
     }
 
     ClusterTolerances tolerances() const {

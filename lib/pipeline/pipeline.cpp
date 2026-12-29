@@ -143,6 +143,18 @@ make_dedisp_plan_config(const config::PipelineConfig& cfg,
     dd.subband_max_snr_loss = cfg.dedisp.subband_max_snr_loss;
     dd.block_nsamps         = cfg.nsamps_gulp;
     dd.subband_depth        = cfg.search.subband_levels;
+    if (!cfg.rfi.zap_chans.empty() || !cfg.rfi.zap_freqs.empty()) {
+        auto mask = prepare::rfi::detail::static_mask(
+            cfg.rfi, rfi_block_layout(data_source, cfg.nsamps_gulp));
+        const auto active = static_cast<SizeType>(
+            std::ranges::count_if(mask, [](uint8_t v) { return v != 0; }));
+        if (active < mask.size() && active >= 2) {
+            if (dd.df < 0.0F) {
+                std::ranges::reverse(mask);
+            }
+            dd.kill_mask = std::move(mask);
+        }
+    }
     return dd;
 }
 

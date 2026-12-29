@@ -166,7 +166,6 @@ the coherent model. `--coherent-dm` stays a user choice (default 0).
 - Calibrate `--dm-max-snr-loss` with injections over DM, width and band
   (S/N recovered against trials and run time), with and without a coherent
   DM, including DMs far from it.
-- Pass static channel zaps to the grid as its `kill_mask`.
 - In sub-band planes pruned by `subband_max_snr_loss`, searched DM rows
   are not adjacent in `dm_idx`, so clustering's adjacent-trial rule and
   `cand_sep_dm` (counted in trials) behave differently there; check that

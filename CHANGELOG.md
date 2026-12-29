@@ -18,7 +18,9 @@ the library API.
   be read by FETCH; `--cutout-dtype fp16` halves their size and
   `--cutout-layout per-candidate` writes one file per candidate. See the
   Cutouts page of the user guide.
-- `run.toml` records the cutouts of a run as `cutout_*`.
+- Static channel zaps (`--zap-chans`, `--zap-freqs`, `--kill-file`) now feed
+  into dmt's DM-grid generator as its `kill_mask`, avoiding unnecessary DM
+  trials when band edges are masked.
 - Python tools for the cutout files, in `python/` (`pip install ./python`):
   `frost-plot` draws diagnostic plots, `frost-view` sorts candidates into
   real, RFI and ambiguous in a browser, and `frost-fetch` runs FETCH on whole
@@ -27,6 +29,11 @@ the library API.
 ### Changed
 
 - frost builds against psrio 0.7.7 (0.7.6 before) and dmt 0.10.0.
+- `search.cand_sep_filter` now defaults to `6` (was `3`) to collapse off-DM
+  width wings of bright pulses, paired with narrow-excess rescue in both
+  within-plane clustering and sub-band merging (and an upward sub-band width
+  guard) so narrow bursts near broad RFI are preserved.
+- `run.toml` records the cutouts of a run as `cutout_*`.
 - Multi-beam runs (`--beam-files`, repeated `-k`) now share one `FDMTBoxcar`
   search engine across beams through dmt's `BeamState`, cutting device and
   host search-engine memory while keeping identical per-beam candidates.
