@@ -6,14 +6,15 @@
 #include <stdexcept>
 #include <utility>
 
+#include <dmt/algorithms/fdmt_boxcar.hpp>
 #include <fmt/format.h>
-#include <omp.h>
 
 #include <frost/output/cutout.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/multibeam.hpp>
 
 #include "lib/internal/engine_config.hpp"
+#include "lib/internal/pipeline_access.hpp"
 
 namespace frost::pipeline {
 
@@ -33,21 +34,42 @@ void require_same_setup(const psrio::BlockSource& first,
     }
 }
 
-// On a GPU backend (or CPU with nthreads == 1), beams run in turn on one
-// host thread so a GPU job needs only one CPU core. On multi-core CPU runs,
-// `outer` beams run in parallel with `inner` threads each, without exceeding
-// `nthreads`.
-struct ThreadSplit {
-    int outer = 1;
-    int inner = 1;
-};
-
-ThreadSplit split_threads(const config::DedispConfig& cfg, SizeType nbeams) {
-    const int total = engine::effective_threads(cfg);
-    const int outer = cfg.device == dmt::Backend::kCPU
-                          ? std::min(static_cast<int>(nbeams), total)
-                          : 1;
-    return {.outer = outer, .inner = std::max(1, total / outer)};
+// Whether every beam produces an identical FDMTPlan, BoxcarConfig, execution
+// target and constructor kill mask so all beams can share one FDMTBoxcar
+// engine with per-beam dmt::BeamState storage.
+bool can_share_engine(std::span<const config::PipelineConfig> configs,
+                      std::span<psrio::BlockSource* const> sources) {
+    if (sources.size() <= 1) {
+        return false;
+    }
+    const auto& c0    = configs[0];
+    const double cdm0 = resolve_coherent_dm(c0.dedisp, *sources[0]);
+    for (SizeType k = 1; k < configs.size(); ++k) {
+        const auto& c = configs[k];
+        if (c.nsamps_gulp != c0.nsamps_gulp ||
+            c.dedisp.device != c0.dedisp.device ||
+            c.dedisp.device_id != c0.dedisp.device_id ||
+            c.dedisp.dm_min != c0.dedisp.dm_min ||
+            c.dedisp.dm_max != c0.dedisp.dm_max ||
+            c.dedisp.dm_max_snr_loss != c0.dedisp.dm_max_snr_loss ||
+            c.dedisp.dm_pulse_width != c0.dedisp.dm_pulse_width ||
+            c.dedisp.subband_max_snr_loss != c0.dedisp.subband_max_snr_loss ||
+            resolve_coherent_dm(c.dedisp, *sources[k]) != cdm0 ||
+            c.search.boxcar_max != c0.search.boxcar_max ||
+            c.search.wtsp != c0.search.wtsp ||
+            c.search.use_trapezoid != c0.search.use_trapezoid ||
+            c.search.detect_thresh != c0.search.detect_thresh ||
+            c.search.peak_mode != c0.search.peak_mode ||
+            c.search.max_candidates != c0.search.max_candidates ||
+            c.search.max_cands_per_dm != c0.search.max_cands_per_dm ||
+            c.search.subband_levels != c0.search.subband_levels ||
+            c.search.waterfall_nbits != c0.search.waterfall_nbits ||
+            c.rfi.zap_chans != c0.rfi.zap_chans ||
+            c.rfi.zap_freqs != c0.rfi.zap_freqs) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -74,23 +96,15 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
     const SizeType host = device ? available_host_memory() : 0;
 
     MultiBeamPlan out;
-    out.pool_bytes           = pool;
-    out.share_bytes          = pool / nbeams;
-    out.beam_threads         = split_threads(cfg.dedisp, nbeams).inner;
-    const SizeType share_mib = out.share_bytes / kMiB;
-    if (share_mib == 0) {
-        throw std::runtime_error(
-            fmt::format("frost: memory pool too small for {} beams", nbeams));
-    }
-    out.configs.reserve(nbeams);
-    out.checks.reserve(nbeams);
-    auto base = cfg;
+    out.pool_bytes  = pool;
+    out.share_bytes = pool / nbeams;
+    auto base       = cfg;
     engine::clamp_gpu_threads(base.dedisp);
-    SizeType gulp     = 0;
-    SizeType shortest = 0; // the beam that sets the gulp
+    out.beam_threads = engine::effective_threads(base.dedisp);
+
+    out.configs.reserve(nbeams);
     for (SizeType k = 0; k < nbeams; ++k) {
-        auto beam_cfg             = base;
-        beam_cfg.memory_limit_mib = share_mib;
+        auto beam_cfg = base;
         // The beam's Pipeline raises max_candidates the same way: plan for it.
         (void)resolve_search_capacity(beam_cfg, *sources[k]);
         beam_cfg.output.output_dir =
@@ -101,28 +115,53 @@ MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
             // The beams' cutouts go to the same files.
             beam_cfg.cutout.output_dir = cfg.output.output_dir;
         }
-        out.checks.push_back(check_memory(beam_cfg, *sources[k],
-                                          gulp_is_default, share_mib * kMiB,
-                                          host / nbeams));
-        if (k == 0 || beam_cfg.nsamps_gulp < gulp) {
-            gulp     = beam_cfg.nsamps_gulp;
-            shortest = k;
-        }
         out.configs.push_back(std::move(beam_cfg));
     }
-    // One gulp for every beam: re-check any beam planned at a longer one.
-    for (SizeType k = 0; k < nbeams; ++k) {
-        if (out.configs[k].nsamps_gulp != gulp) {
-            out.configs[k].nsamps_gulp = gulp;
-            auto& check                = out.checks[k];
-            check = check_memory(out.configs[k], *sources[k], false,
-                                 share_mib * kMiB, host / nbeams);
-            // Shortened for the beam that needed it, not chosen by the user.
-            const auto& cause    = out.checks[shortest];
-            check.gulp_requested = cause.gulp_requested;
-            check.lowered        = cause.lowered;
-            check.subband_floor  = cause.subband_floor;
+
+    if (nbeams == 1 || !can_share_engine(out.configs, sources)) {
+        const SizeType share_mib = out.share_bytes / kMiB;
+        if (share_mib == 0) {
+            throw std::runtime_error(fmt::format(
+                "frost: memory pool too small for {} beams", nbeams));
         }
+        out.checks.reserve(nbeams);
+        SizeType gulp     = 0;
+        SizeType shortest = 0;
+        for (SizeType k = 0; k < nbeams; ++k) {
+            if (nbeams == 1) {
+                out.configs[k].memory_limit_mib = share_mib;
+            }
+            out.checks.push_back(check_memory(out.configs[k], *sources[k],
+                                              gulp_is_default, share_mib * kMiB,
+                                              host / nbeams));
+            if (k == 0 || out.configs[k].nsamps_gulp < gulp) {
+                gulp     = out.configs[k].nsamps_gulp;
+                shortest = k;
+            }
+        }
+        for (SizeType k = 0; k < nbeams; ++k) {
+            if (out.configs[k].nsamps_gulp != gulp) {
+                out.configs[k].nsamps_gulp = gulp;
+                auto& check                = out.checks[k];
+                check = check_memory(out.configs[k], *sources[k], false,
+                                     share_mib * kMiB, host / nbeams);
+                const auto& cause    = out.checks[shortest];
+                check.gulp_requested = cause.gulp_requested;
+                check.lowered        = cause.lowered;
+                check.subband_floor  = cause.subband_floor;
+            }
+        }
+        return out;
+    }
+
+    // Shared FDMTBoxcar across all beams with per-beam dmt::BeamState.
+    const auto shared = engine::check_shared_multibeam_memory(
+        base, out.configs, sources, gulp_is_default, pool, host);
+    out.checks              = shared.checks;
+    out.engine_budget_bytes = shared.engine_budget;
+    out.beam_state_bytes    = shared.beam_state_bytes;
+    for (SizeType k = 0; k < nbeams; ++k) {
+        out.configs[k].nsamps_gulp = shared.gulp_used;
     }
     return out;
 }
@@ -156,68 +195,76 @@ public:
         auto dedisp     = configs[0].dedisp;
         dedisp.nthreads = max_requested;
         engine::clamp_gpu_threads(dedisp);
-        const auto split = split_threads(configs[0].dedisp, sources.size());
-        m_outer_threads  = split.outer;
-        m_inner_threads  = split.inner;
-        if (configs[0].cutout.enabled) {
-            m_cutouts = make_cutouts(configs, sources);
-        }
-        m_beams.reserve(sources.size());
+        m_beam_threads = engine::effective_threads(dedisp);
+        std::vector<config::PipelineConfig> resolved;
+        resolved.reserve(sources.size());
         for (SizeType k = 0; k < sources.size(); ++k) {
             std::filesystem::create_directories(configs[k].output.output_dir);
             auto beam_cfg            = configs[k];
-            beam_cfg.dedisp.nthreads = m_inner_threads;
-            m_beams.emplace_back(std::move(beam_cfg), *sources[k], m_cutouts,
-                                 static_cast<int>(k + 1));
+            beam_cfg.dedisp.nthreads = m_beam_threads;
+            (void)resolve_search_capacity(beam_cfg, *sources[k]);
+            resolved.push_back(std::move(beam_cfg));
+        }
+
+        // Read the pool before anything is allocated: the budget below already
+        // charges for the cutout buffers.
+        const bool share = can_share_engine(resolved, sources);
+        SizeType budget  = 0;
+        if (share) {
+            budget = engine::shared_engine_budget(
+                resolved, sources, engine::memory_pool_bytes(resolved[0]));
+        } else if (resolved.size() > 1) {
+            // Independent engines: split each memory pool evenly between the
+            // beams that use it. Beams on different GPUs share no pool; on the
+            // CPU all beams share host memory.
+            for (SizeType k = 0; k < resolved.size(); ++k) {
+                auto& beam_cfg        = resolved[k];
+                const SizeType nbeams = engine::beams_in_pool(resolved, k);
+                const SizeType pool   = engine::memory_pool_bytes(beam_cfg);
+                if (pool > 0) {
+                    const SizeType share_mib = (pool / nbeams) / kMiB;
+                    if (share_mib == 0) {
+                        throw std::runtime_error(fmt::format(
+                            "frost: memory pool too small for {} beams",
+                            nbeams));
+                    }
+                    beam_cfg.memory_limit_mib = share_mib;
+                }
+            }
+        }
+        if (configs[0].cutout.enabled) {
+            m_cutouts = make_cutouts(configs, sources);
+        }
+        if (share) {
+            m_shared_engine = PipelineAccess::make_shared_engine(
+                resolved[0], *sources[0], engine::execution(resolved[0].dedisp),
+                budget);
+        }
+        m_beams.reserve(sources.size());
+        for (SizeType k = 0; k < sources.size(); ++k) {
+            if (m_shared_engine) {
+                m_beams.push_back(PipelineAccess::make_with_engine(
+                    resolved[k], *sources[k], m_shared_engine, m_cutouts,
+                    static_cast<int>(k + 1)));
+            } else {
+                m_beams.emplace_back(std::move(resolved[k]), *sources[k],
+                                     m_cutouts, static_cast<int>(k + 1));
+            }
         }
         m_done.assign(sources.size(), 0);
     }
 
     SizeType execute() {
-        const auto n = static_cast<int>(m_beams.size());
-        std::vector<SizeType> read(m_beams.size(), 0);
+        const auto n = static_cast<SizeType>(m_beams.size());
+        std::vector<SizeType> read(n, 0);
         const auto start = std::chrono::steady_clock::now();
-        if (m_outer_threads <= 1) {
-            for (int k = 0; k < n; ++k) {
-                const auto idx = static_cast<std::size_t>(k);
-                if (m_done[idx] != 0) {
-                    continue;
-                }
-                read[idx] = m_beams[idx].execute();
-                if (read[idx] == 0) {
-                    m_done[idx] = 1;
-                }
+        for (SizeType k = 0; k < n; ++k) {
+            if (m_done[k] != 0) {
+                continue;
             }
-        } else {
-            std::vector<std::exception_ptr> errors(m_beams.size());
-            // Beams in parallel, each with its share of the CPU threads.
-            const int levels = omp_get_max_active_levels();
-            if (m_inner_threads > 1) {
-                omp_set_max_active_levels(std::max(levels, 2));
-            }
-#pragma omp parallel for num_threads(m_outer_threads) schedule(static, 1)
-            for (int k = 0; k < n; ++k) {
-                const auto idx = static_cast<std::size_t>(k);
-                if (m_done[idx] != 0) {
-                    continue;
-                }
-                try {
-                    read[idx] = m_beams[idx].execute();
-                    if (read[idx] == 0) {
-                        m_done[idx] = 1;
-                    }
-                } catch (...) {
-                    errors[idx] = std::current_exception();
-                    m_done[idx] = 1;
-                }
-            }
-            if (m_inner_threads > 1) {
-                omp_set_max_active_levels(levels);
-            }
-            for (const auto& e : errors) {
-                if (e) {
-                    std::rethrow_exception(e);
-                }
+            read[k] = m_beams[k].execute();
+            if (read[k] == 0) {
+                m_done[k] = 1;
             }
         }
         SizeType total = 0;
@@ -275,8 +322,8 @@ private:
     }
 
 public:
-    int m_outer_threads = 1;
-    int m_inner_threads = 1;
+    int m_beam_threads = 1;
+    std::shared_ptr<dmt::algorithms::FDMTBoxcar> m_shared_engine;
     std::shared_ptr<output::CutoutPlan> m_cutouts; // of all beams
     bool m_cutouts_finished = false;
     std::vector<Pipeline> m_beams;

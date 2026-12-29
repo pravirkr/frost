@@ -359,15 +359,15 @@ deliberate decision recorded here in the same change.
   `cuda` and `hip`, `nthreads` is ignored and fixed to `1` (values above `1`
   are clamped and logged) so GPU cluster jobs need only one CPU core; on
   `cpu`, `device_id` is ignored and OpenMP loops use `nthreads`.
-- Several beams of one observation run in one process as one `Pipeline`
-  per beam (`MultiBeamPipeline`, `--beam-files`): one device, the memory
-  pool split evenly, one gulp length. On a GPU backend (or CPU with
-  `nthreads == 1`), beams run sequentially in turn on a single host thread
-  so GPU jobs stay on one CPU core; on multi-core CPU runs, `nthreads` is
-  split across beams without exceeding it. Each beam's candidates equal
-  those of a run of its own; each beam has its own engine, and no state is
-  shared between them (dmt's `BeamState`, which lets one engine serve several
-  beams, is not used).
+- Several beams of one observation run in one process (`MultiBeamPipeline`,
+  `--beam-files`, repeated `-k`) sharing one `FDMTBoxcar` engine on the
+  selected device through dmt's `BeamState` (`kDevice` on GPUs, `kHost` on
+  CPUs), with one common gulp length and per-beam RFI, input and
+  post-processing. Beams run sequentially in turn on every backend (using
+  all `nthreads` on CPU and 1 host thread on GPU). Each beam's candidates
+  equal those of a run of its own. (If a library caller passes heterogeneous
+  per-beam search plans, `MultiBeamPipeline` falls back to independent
+  engines.)
 - Device RFI parity with `RFICleaner::execute_normalized` (the CPU
   pipeline's path, which cleans in float): identical channel masks, time
   flags and counts, normalized output within `kFloatFillAbsTol`, and the

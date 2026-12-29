@@ -27,6 +27,9 @@ the library API.
 ### Changed
 
 - frost builds against psrio 0.7.7 (0.7.6 before) and dmt 0.10.0.
+- Multi-beam runs (`--beam-files`, repeated `-k`) now share one `FDMTBoxcar`
+  search engine across beams through dmt's `BeamState`, cutting device and
+  host search-engine memory while keeping identical per-beam candidates.
 - Time-major 1-, 2-, and 4-bit search-mode PSRFITS now streams through the GPU
   pinned chunk ring and decodes on the device alongside 8- and 16-bit data,
   cutting host memory on multi-beam packed PSRFITS runs.

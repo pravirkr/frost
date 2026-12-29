@@ -16,35 +16,37 @@ namespace frost::pipeline {
 struct MultiBeamPlan {
     std::vector<config::PipelineConfig> configs;
     std::vector<MemoryCheck> checks;
-    // Memory pool split between the beams (bytes) and each beam's share.
+    // Memory pool of the run (bytes) and its per-beam share (pool / nbeams).
     SizeType pool_bytes  = 0;
     SizeType share_bytes = 0;
-    // Host threads each beam's search runs with: its share of
-    // `dedisp.nthreads` on the CPU (`configs` keep the total), 1 on a GPU.
+    // Shared FDMTBoxcar budget and per-beam BeamState payload (bytes; 0 when
+    // nbeams == 1 or engines are not shared).
+    SizeType engine_budget_bytes = 0;
+    SizeType beam_state_bytes    = 0;
+    // Host threads each beam's search runs with: `dedisp.nthreads` on the CPU,
+    // 1 on a GPU.
     int beam_threads = 1;
 };
 
 /**
  * Splits `cfg` into one configuration per beam of `sources` (one entry per
  * beam, in output order). Every source must have the same channel count,
- * sampling time and frequency axis as the first. The memory pool
- * (`cfg.memory_limit_mib` for all beams together, or the selected backend's
- * available memory, read once) is split evenly: each beam gets
- * `memory_limit_mib` = its share. Each beam is checked with `check_memory`;
- * a default gulp lowered for any beam is lowered for all, so every beam uses
- * one `nsamps_gulp`. Beam `k` (1-based) writes to `<output_dir>/beam<k>`.
- * `cfg.input` is left as given; the caller opened the sources.
+ * sampling time and frequency axis as the first. When `sources.size() > 1`,
+ * beams share one `FDMTBoxcar` engine inside the selected memory pool
+ * (`cfg.memory_limit_mib`, or the backend's available memory, read once) with
+ * per-beam `dmt::BeamState` storage and one common `nsamps_gulp`. Beam `k`
+ * (1-based) writes to `<output_dir>/beam<k>`. `cfg.input` is left as given;
+ * the caller opened the sources.
  */
 MultiBeamPlan plan_multibeam(const config::PipelineConfig& cfg,
                              std::span<psrio::BlockSource* const> sources,
                              bool gulp_is_default);
 
-/** Several beams of one observation searched by one process: one `Pipeline`
- * per beam on the same device, each within its memory share, advanced
- * together one gulp at a time. On a GPU backend, or with one thread, the
- * beams run in turn on the calling thread; on the CPU with more threads
- * they run in parallel, `dedisp.nthreads` split between them. Each beam's
- * output is that of a single-beam run with its configuration. */
+/** Several beams of one observation searched by one process: one shared
+ * `FDMTBoxcar` engine with per-beam `dmt::BeamState` when beams share their
+ * search configuration (or independent engines otherwise), advanced in turn
+ * one gulp at a time. Each beam's output is that of a single-beam run with
+ * its configuration. */
 class MultiBeamPipeline {
 public:
     /** `configs[k]` searches `*sources[k]`; the sources must outlive this

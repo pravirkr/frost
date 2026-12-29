@@ -50,7 +50,9 @@ public:
     const RunProfile& profile() const;
 
 private:
+    friend struct PipelineAccess;
     class Impl;
+    explicit Pipeline(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> m_impl;
 };
 

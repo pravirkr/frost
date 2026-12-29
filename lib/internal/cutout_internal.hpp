@@ -569,6 +569,11 @@ struct Window {
  * per DM. */
 inline constexpr SizeType kWindowBytes = SizeType{64} << 20U;
 
+/** Host bytes of the writer's batches, which all beams of a run share: the part
+ * of `estimate_cutout_memory` that is not a beam's own ring. 0 when cutouts are
+ * off. */
+SizeType shared_batch_bytes(const config::PipelineConfig& cfg);
+
 /** Device bytes of a batch's buffers at most, without the ring. */
 SizeType device_work_bytes(const config::CutoutConfig& cfg,
                            SizeType nchans,

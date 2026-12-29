@@ -589,7 +589,7 @@ TEST_CASE("frost searches beams given with --beam-files in one process",
     CHECK(tight.status == 0);
     CHECK_THAT(tight.output,
                ContainsSubstring("Default nsamps_gulp 262144 does not fit"));
-    CHECK_THAT(tight.output, ContainsSubstring("for each beam"));
+    CHECK_THAT(tight.output, ContainsSubstring("across 2 beams"));
 
     const auto mixed = run_frost("--beam-files " + a + " --file " + b + " " +
                                  kFast + " --output-dir " + out.string());

@@ -48,10 +48,11 @@ Each beam is searched exactly as a run of its own would search it, and
 beam *k* writes its candidates (and `run.toml` with `--provenance`) to
 `<output-dir>/beam<k>`, counting from 1. For live data, repeat `-k KEY` once
 per beam instead, each with its PSRDADA ring-buffer key. The beams must share
-the channel count, sampling time and frequency axis. They share one device and split the memory limit
-(`--memory-mib`, or the memory available) evenly with one gulp length: on a
-GPU (`cuda` or `hip`) they run in turn on a single host thread, and on the
-CPU `--nthreads` is shared out across the beams.
+the channel count, sampling time and frequency axis. They share one device and
+one `FDMTBoxcar` search engine (with per-beam streaming state) inside the
+memory limit (`--memory-mib`, or the memory available) with one gulp length,
+running in turn with all `--nthreads` on the CPU or a single host thread on a
+GPU (`cuda` or `hip`).
 A beam that ends early stops while the others continue. With `-v`, frost logs
 at the end how long a gulp of all beams took: the first, then the median and
 the longest of the rest. For a real-time search, the longest must stay below

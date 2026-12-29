@@ -726,9 +726,15 @@ SizeType estimate_cutout_memory(const config::PipelineConfig& cfg,
             axis.nchans, 1);
         ring = std::min(ring, std::max(cfg.cutout.ring_mib << 20U, smallest));
     }
-    const cutout::PlaneLayout layout(cfg.cutout, cfg.search.subband_levels > 0);
-    return ring +
-           (batch_count(!cfg.input.dada_key.empty()) * layout.batch_bytes());
+    return ring + cutout::shared_batch_bytes(cfg);
+}
+
+SizeType cutout::shared_batch_bytes(const config::PipelineConfig& cfg) {
+    if (!cfg.cutout.enabled) {
+        return 0;
+    }
+    const PlaneLayout layout(cfg.cutout, cfg.search.subband_levels > 0);
+    return batch_count(!cfg.input.dada_key.empty()) * layout.batch_bytes();
 }
 
 SizeType cutout::device_work_bytes(const CutoutConfig& cfg,

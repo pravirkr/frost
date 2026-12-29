@@ -131,10 +131,20 @@ int run_multibeam(frost::config::PipelineConfig cfg,
     for (std::size_t k = 0; k < plan.configs.size(); ++k) {
         plan.configs[k].input = inputs[k];
     }
-    spdlog::debug("{} beams: memory {:.0f} MiB split into {:.0f} MiB per beam; "
-                  "nsamps_gulp {}",
-                  plan.configs.size(), mib(plan.pool_bytes),
-                  mib(plan.share_bytes), plan.configs.front().nsamps_gulp);
+    if (plan.engine_budget_bytes > 0) {
+        spdlog::debug(
+            "{} beams: shared engine in {:.0f} MiB pool (engine budget {:.0f} "
+            "MiB, BeamState {:.1f} MiB/beam); nsamps_gulp {}",
+            plan.configs.size(), mib(plan.pool_bytes),
+            mib(plan.engine_budget_bytes), mib(plan.beam_state_bytes),
+            plan.configs.front().nsamps_gulp);
+    } else {
+        spdlog::debug(
+            "{} beams: memory {:.0f} MiB split into {:.0f} MiB per beam; "
+            "nsamps_gulp {}",
+            plan.configs.size(), mib(plan.pool_bytes), mib(plan.share_bytes),
+            plan.configs.front().nsamps_gulp);
+    }
     for (std::size_t k = 0; k < plan.checks.size(); ++k) {
         const auto& check = plan.checks[k];
         spdlog::debug("Beam {}: estimated {} memory {:.1f} MiB{}", k + 1,
@@ -150,7 +160,33 @@ int run_multibeam(frost::config::PipelineConfig cfg,
         return check.lowered || check.host_exceeded;
     });
     if (tight != plan.checks.end()) {
-        frost::app::warn_memory(*tight, " for each beam");
+        if (plan.engine_budget_bytes > 0) {
+            // Shared engine: plan.checks[k] holds beam k's share against the
+            // whole pool, so sum across beams for the warning.
+            auto total          = *tight;
+            total.estimate      = {};
+            total.host_estimate = {};
+            const auto add_est =
+                [](frost::pipeline::MemoryEstimate& dst,
+                   const frost::pipeline::MemoryEstimate& src) {
+                    dst.input_bytes += src.input_bytes;
+                    dst.rfi_bytes += src.rfi_bytes;
+                    dst.fdmt_bytes += src.fdmt_bytes;
+                    dst.postprocess_bytes += src.postprocess_bytes;
+                    dst.reserve_bytes += src.reserve_bytes;
+                    dst.total_bytes += src.total_bytes;
+                    dst.fixed_bytes += src.fixed_bytes;
+                    dst.per_sample_bytes += src.per_sample_bytes;
+                };
+            for (const auto& check : plan.checks) {
+                add_est(total.estimate, check.estimate);
+                add_est(total.host_estimate, check.host_estimate);
+            }
+            frost::app::warn_memory(
+                total, fmt::format(" across {} beams", plan.checks.size()));
+        } else {
+            frost::app::warn_memory(*tight, " for each beam");
+        }
     }
     std::vector<frost::output::RunProvenancePlan> provenance;
     if (cfg.output.provenance) {
