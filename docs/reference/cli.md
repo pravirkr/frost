@@ -17,8 +17,10 @@ command can be changed by adding to its end. Options that take a list
 (`--file`, `--beam-files`, `--dada-key`, `--zap-chans`, `--zap-freqs`) collect
 every value.
 
-Two subcommands have their own options: `frost cutout`, for
-[cutouts of an earlier search](#cutouts-of-an-earlier-search), and
+Three subcommands have their own options: `frost cutout`, for
+[cutouts of an earlier search](#cutouts-of-an-earlier-search),
+`frost coincide`, for
+[offline multi-beam coincidencing](#multi-beam-coincidencing), and
 `frost baseband`, the coherent [search of raw voltages](#baseband-search).
 
 ## General
@@ -49,6 +51,7 @@ See [Inputs](../user_guide/inputs.md).
 | `--output-dir DIR` | `.` | `output.output_dir` | Directory for `.cand` files and `run.toml`; created if needed. |
 | `--per-gulp-files` | off | `output.per_gulp_files` | Write one `<utc>_<beam>.cand` per gulp instead of one `candidates.cand`. |
 | `--provenance` | off | `output.provenance` | Write the effective settings and run metadata to `run.toml`. |
+| `--cand-format NAME` | `standard` | `output.cand_format` | `.cand` column layout: `standard` (23 columns, no header) or `extended` (`#` header plus `mjd_top`, `width_s`, `bw_best_mhz`, `subband_level`). |
 
 See [Candidates](../user_guide/candidates.md) and [Memory and
 performance](../user_guide/resources.md).
@@ -175,6 +178,33 @@ Shared with the search:
 
 See [Cutouts](../user_guide/cutouts.md).
 
+## Multi-beam coincidencing
+
+```text
+frost coincide --cand BEAM0.cand BEAM1.cand ... [OPTIONS]
+```
+
+`frost coincide` merges candidates from two or more beams' `.cand` files
+(standard or extended) without dispersion-delay shifting and flags events
+seen in more than `--max-beams` beams as RFI. `frost coincide --help`
+prints its options.
+
+| Option | Default | Key | Description |
+|---|---|---|---|
+| `--cand FILE...` | required | | Candidate files, one per beam (at least 2). |
+| `--tstart-mjd MJD...` | aligned | | Observation start MJD per beam (same count as `--cand`), used to align beams that started at different epochs. |
+| `--tsamp SEC` | inferred | | Sampling interval in seconds; inferred from the `.cand` files when omitted. |
+| `--max-beams N` | `3` | | Flag events seen in more than `N` distinct beams as RFI (`0`: group without RFI flagging). |
+| `--time-tol-s SEC` | automatic | | Arrival-time tolerance in seconds (`0`: scale by boxcar width via `are_coincident`). |
+| `--dm-tol DM` | automatic | | DM tolerance in pc cm⁻³ (`0`: physical DM-smear tolerance across the overlapping band). |
+| `--snr-min SNR` | `0` | | Ignore input candidates with `snr_best` below `SNR`. |
+| `--output-dir DIR` | `.` | | Directory for `coincident.cand` (and per-beam files when `--write-per-beam` is set). |
+| `--keep-rfi` | off | | Include rows flagged as RFI (`rfi = 1`) in `coincident.cand`. |
+| `--write-per-beam` | off | | Also write filtered `beam_BB_<stem>.coinc.cand` files (standard 23-column format, ready for `frost cutout`) for each input beam. |
+| `-v`, `--verbose` | warnings only | | Log coincidence summary (`-vv` for details). |
+
+See [Candidates](../user_guide/candidates.md#multi-beam-coincidencing).
+
 ## Baseband search
 
 ```text
@@ -200,7 +230,7 @@ ones listed after it. An intensity-only option, on the command line or in a
 Shared with the intensity search:
 
 - **General:** `--config`, `-v`/`--verbose`
-- **Output:** `--output-dir`, `--provenance`
+- **Output:** `--output-dir`, `--provenance`, `--cand-format`
 - **Device and memory:** `--device`, `--nthreads`, `--device-id`,
   `--memory-mib`
 - **RFI excision:** `--baseline-length`, `--rfi-broad`, `--rfi-thresh`

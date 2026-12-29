@@ -120,11 +120,15 @@ public:
         allocate_ring();
         build_notches();
         if (!m_cfg.output.per_gulp_files) {
-            m_writer.emplace(std::filesystem::path(m_cfg.output.output_dir) /
-                                 "candidates.cand",
-                             plan.get_tsamp(),
-                             output::CandWriter::OpenMode::kTruncate,
-                             plan.get_output_time_offset());
+            m_writer.emplace(
+                std::filesystem::path(m_cfg.output.output_dir) /
+                    "candidates.cand",
+                plan.get_tsamp(), output::CandWriter::OpenMode::kTruncate,
+                plan.get_output_time_offset(),
+                output::CandFormatMeta{.format    = m_cfg.output.cand_format,
+                                       .start_mjd = m_source.tstart(),
+                                       .f_top_mhz = plan.get_f_max(),
+                                       .nchans    = plan.get_nchans()});
         }
         log_plan();
         const auto usage                     = m_engine.get_memory_usage();

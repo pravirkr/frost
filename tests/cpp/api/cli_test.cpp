@@ -14,8 +14,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <dmt/common/boxcar_plans.hpp>
 #include <sys/wait.h>
 #include <toml++/toml.h>
+
+#include <frost/common/policies.hpp>
+#include <frost/output/cand_writer.hpp>
+#include <frost/search/candidate.hpp>
 
 #include "support/fake_filterbank.hpp"
 #include "support/temp_dir.hpp"
@@ -297,6 +302,9 @@ TEST_CASE("the CLI reference documents exactly the options frost offers",
     const auto cutout_help = run_frost("cutout --help");
     REQUIRE(cutout_help.status == 0);
     help.output += cutout_help.output;
+    const auto coincide_help = run_frost("coincide --help");
+    REQUIRE(coincide_help.status == 0);
+    help.output += coincide_help.output;
     std::ifstream file(FROST_CLI_REFERENCE);
     REQUIRE(file);
     const std::string reference((std::istreambuf_iterator<char>(file)),
@@ -683,4 +691,218 @@ TEST_CASE("frost cutout refuses what it cannot use", "[cli][cutout]") {
     // The other commands do not take its options.
     CHECK(run_frost("--file a.fil --cand b.cand").status != 0);
     CHECK(run_frost("baseband --cutouts").status != 0);
+}
+
+TEST_CASE("frost coincide merges beams, flags RFI, and aligns MJD offsets",
+          "[cli][coincide]") {
+    const auto dir = frost::test::unique_temp_dir("cli_coincide");
+    const auto b0  = dir / "b0" / "candidates.cand";
+    const auto b1  = dir / "b1" / "candidates.cand";
+    const auto b2  = dir / "b2" / "candidates.cand";
+    const auto out = dir / "out";
+
+    const auto make_row = [](float snr, frost::SizeType samp, double dm) {
+        frost::search::Giant g;
+        g.snr          = snr;
+        g.snr_best     = snr;
+        g.samp_idx     = samp;
+        g.filter_idx   = 2;
+        g.filter_width = 4;
+        g.dm           = dm;
+        g.begin        = samp;
+        g.end          = samp + 4;
+        g.f_low        = 1200.0F;
+        g.f_high       = 1500.0F;
+        g.chan_begin   = 0;
+        g.chan_end     = 63;
+        return g;
+    };
+
+    const double dt = 0.001;
+    // Beam 0 starts at MJD 60000.0: burst at t=1.0 s + RFI at t=5.0 s
+    {
+        frost::output::CandWriter w(b0, dt);
+        w.write(std::vector<frost::search::Giant>{make_row(20.0F, 1000, 100.0),
+                                                  make_row(15.0F, 5000, 0.5)});
+    }
+    // Beam 1 starts 2.0 s later (MJD 60000.0 + 2/86400): same RFI at local
+    // t=3.0 s
+    {
+        frost::output::CandWriter w(b1, dt);
+        w.write(std::vector<frost::search::Giant>{make_row(25.0F, 3000, 0.5)});
+    }
+    // Beam 2 starts at MJD 60000.0 (extended .cand): same RFI at t=5.0 s
+    {
+        frost::output::CandWriter w(
+            b2, dt, frost::output::CandWriter::OpenMode::kTruncate, 0.0,
+            {.format    = frost::config::CandFormat::kExtended,
+             .start_mjd = 60000.0,
+             .f_top_mhz = 1500.0,
+             .nchans    = 64});
+        w.write(std::vector<frost::search::Giant>{make_row(18.0F, 5000, 0.5)});
+    }
+
+    const double mjd1 = 60000.0 + (2.0 / 86400.0);
+    std::ostringstream mjd1_str;
+    mjd1_str.precision(12);
+    mjd1_str << std::fixed << mjd1;
+    const auto cmd =
+        "coincide --cand " + b0.string() + " " + b1.string() + " " +
+        b2.string() + " --tstart-mjd 60000.0 " + mjd1_str.str() +
+        " 60000.0 --max-beams 2 --write-per-beam --output-dir " + out.string();
+    const auto res = run_frost(cmd);
+    INFO(res.output);
+    REQUIRE(res.status == 0);
+    CHECK_THAT(res.output, ContainsSubstring("1 kept, 1 RFI"));
+
+    const auto coinc_path = out / "coincident.cand";
+    REQUIRE(std::filesystem::exists(coinc_path));
+    const auto kept_rows = frost::output::read_cand_records(coinc_path);
+    REQUIRE(kept_rows.size() == 1);
+    CHECK(kept_rows[0].giant.best_snr() == 20.0F);
+
+    // Per-beam filtered files exist and only beam 0 retains the single-beam
+    // burst.
+    const auto p0 = out / "beam_00_candidates.coinc.cand";
+    const auto p1 = out / "beam_01_candidates.coinc.cand";
+    const auto p2 = out / "beam_02_candidates.coinc.cand";
+    REQUIRE(std::filesystem::exists(p0));
+    REQUIRE(std::filesystem::exists(p1));
+    REQUIRE(std::filesystem::exists(p2));
+    CHECK(frost::output::read_cand_records(p0).size() == 1);
+    CHECK(frost::output::read_cand_records(p1).empty());
+    CHECK(frost::output::read_cand_records(p2).empty());
+
+    // --keep-rfi retains both rows in coincident.cand.
+    const auto res_keep = run_frost(cmd + " --keep-rfi");
+    INFO(res_keep.output);
+    REQUIRE(res_keep.status == 0);
+    CHECK(frost::output::read_cand_records(coinc_path).size() == 2);
+
+    // Error handling.
+    CHECK(run_frost("coincide").status != 0);
+    CHECK(run_frost("coincide --cand " + b0.string()).status != 0);
+    CHECK(run_frost("--dm-max 10 coincide --cand " + b0.string() + " " +
+                    b1.string())
+              .status != 0);
+}
+
+namespace {
+
+// A row of a sub-band search. With `width_best` set it is a merged row whose
+// strongest member is another, narrower sub-band detection.
+frost::search::Giant sub_band_row(frost::SizeType samp,
+                                  double dm,
+                                  frost::SizeType filter_idx,
+                                  frost::SizeType width,
+                                  frost::SizeType width_best = 0) {
+    frost::search::Giant g;
+    g.snr          = 12.0F;
+    g.snr_best     = 12.0F;
+    g.samp_idx     = samp;
+    g.filter_idx   = filter_idx;
+    g.filter_width = width;
+    g.dm           = dm;
+    g.begin        = samp;
+    g.end          = samp + width;
+    g.f_low        = 1200.0F;
+    g.f_high       = 1500.0F;
+    g.chan_begin   = 0;
+    g.chan_end     = 63;
+    if (width_best > 0) {
+        g.snr_best        = 15.0F;
+        g.n_extents       = 2;
+        g.best_chan_begin = 32;
+        g.best_chan_end   = 63;
+        g.location_best =
+            frost::search::CandidateLocation{.samp_idx     = samp,
+                                             .dm           = dm,
+                                             .filter_width = width_best,
+                                             .f_low        = 1350.0F,
+                                             .f_high       = 1500.0F};
+    }
+    return g;
+}
+
+// Writes one `.cand` file per beam and returns the `frost coincide` command.
+std::string
+coincide_command(const std::filesystem::path& dir,
+                 const std::vector<std::vector<frost::search::Giant>>& beams) {
+    std::string cmd = "coincide --output-dir " + (dir / "out").string() +
+                      " --keep-rfi --cand";
+    for (std::size_t b = 0; b < beams.size(); ++b) {
+        const auto path = dir / ("beam" + std::to_string(b) + ".cand");
+        frost::output::CandWriter writer(path, 0.001);
+        writer.write(beams[b]);
+        cmd += " " + path.string();
+    }
+    return cmd;
+}
+
+} // namespace
+
+TEST_CASE("frost coincide times a merged row by its own width",
+          "[cli][coincide]") {
+    // The same 512-sample RFI (filter_idx 9) in five beams, 200 samples apart:
+    // within 3 x 512 samples, but not within 3 x 16, the width of the sub-band
+    // detection each row was merged with.
+    const auto beams_with = [](bool own_rows) {
+        std::vector<std::vector<frost::search::Giant>> beams;
+        for (frost::SizeType b = 0; b < 5; ++b) {
+            std::vector<frost::search::Giant> rows{
+                sub_band_row(50000 + (200 * b), 100.0, 9, 512, 16)};
+            if (own_rows) {
+                // An unmerged row of the same width, alone in its beam.
+                rows.push_back(
+                    sub_band_row(100000 + (20000 * b), 100.0, 9, 512));
+            }
+            beams.push_back(std::move(rows));
+        }
+        return beams;
+    };
+    {
+        const auto dir = frost::test::unique_temp_dir("cli_coincide_merged");
+        const auto res = run_frost(coincide_command(dir, beams_with(true)) +
+                                   " --max-beams 3");
+        INFO(res.output);
+        REQUIRE(res.status == 0);
+        CHECK_THAT(res.output, ContainsSubstring("6 events (5 kept, 1 RFI)"));
+    }
+    {
+        // No row tells the width of the index: `width_best` is used.
+        const auto dir = frost::test::unique_temp_dir("cli_coincide_no_map");
+        const auto res = run_frost(coincide_command(dir, beams_with(false)) +
+                                   " --max-beams 3");
+        INFO(res.output);
+        REQUIRE(res.status == 0);
+        CHECK_THAT(res.output, ContainsSubstring("5 events (5 kept, 0 RFI)"));
+    }
+}
+
+TEST_CASE("frost coincide takes widths from the file, not from 2^filter_idx",
+          "[cli][coincide]") {
+    // The widths --wtsp 1.5 searches.
+    constexpr frost::SizeType kIdx = 9;
+    const auto widths = dmt::plans::generate_box_width_trials(4096, 1.5F);
+    REQUIRE(widths.size() > kIdx);
+    const auto width = static_cast<frost::SizeType>(widths[kIdx]);
+    REQUIRE(4 * width < (frost::SizeType{1} << kIdx) * 3);
+    REQUIRE(width > 16);
+    // The tolerance is 3 widths: 2.5 apart merge, 3.5 apart do not.
+    const auto beam = [&](frost::SizeType inside, frost::SizeType outside) {
+        return std::vector<frost::search::Giant>{
+            sub_band_row(10000 + inside, 100.0, kIdx, width, 4),
+            sub_band_row(50000 + outside, 100.0, kIdx, width, 4)};
+    };
+    auto first  = beam(0, 0);
+    auto second = beam(5 * width / 2, 7 * width / 2);
+    first.push_back(sub_band_row(100000, 100.0, kIdx, width));
+    second.push_back(sub_band_row(150000, 100.0, kIdx, width));
+    const auto dir = frost::test::unique_temp_dir("cli_coincide_wtsp");
+    const auto res =
+        run_frost(coincide_command(dir, {first, second}) + " --max-beams 1");
+    INFO(res.output);
+    REQUIRE(res.status == 0);
+    // The pair inside the tolerance, the two outside it, the two lone rows.
+    CHECK_THAT(res.output, ContainsSubstring("5 events (4 kept, 1 RFI)"));
 }

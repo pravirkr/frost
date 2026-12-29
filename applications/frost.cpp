@@ -11,17 +11,21 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <CLI/CLI.hpp>
 #include <dmt/common/backend.hpp>
 #include <fmt/core.h>
+#include <fmt/ranges.h>
 #include <spdlog/spdlog.h>
 #include <toml++/toml.h>
 
 #include <frost/common/config.hpp>
+#include <frost/common/numeric.hpp>
 #include <frost/common/version.hpp>
+#include <frost/output/cand_writer.hpp>
 #include <frost/output/cutout.hpp>
 #include <frost/output/provenance.hpp>
 #include <frost/pipeline/baseband.hpp>
@@ -31,6 +35,7 @@
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/pipeline/profile.hpp>
 #include <frost/prepare/rfi.hpp>
+#include <frost/search/coincide.hpp>
 
 #include "report.hpp"
 
@@ -620,6 +625,17 @@ void add_search_options(CLI::App& target,
                     with_default("Also write the settings and run details to "
                                  "run.toml",
                                  defaults.output.provenance));
+    target
+        .add_option_function<std::string>(
+            "--cand-format",
+            [&cfg](const std::string& name) {
+                cfg.output.cand_format =
+                    frost::config::cand_format_from_string(name);
+            },
+            with_default("Candidate columns: standard (23) or extended (header "
+                         "+ 27)",
+                         frost::config::to_string(defaults.output.cand_format)))
+        ->option_text("NAME");
 
     if (!baseband) {
         target.add_flag("--per-gulp-files,!--no-per-gulp-files",
@@ -795,6 +811,175 @@ int run_cutout(frost::config::PipelineConfig cfg,
     return 0;
 }
 
+struct CoincideRun {
+    std::vector<std::string> cand_files;
+    std::vector<double> tstart_mjds;
+    std::string output_dir = ".";
+    frost::search::CoincideConfig cfg{};
+    bool keep_rfi       = false;
+    bool write_per_beam = false;
+    int verbosity       = 0;
+};
+
+// The boxcar width of each `filter_idx` in one `.cand` file, from the rows
+// whose `width_best` is their own: a merged row's (`n_extents > 1`) can be that
+// of another sub-band's detection.
+std::unordered_map<frost::SizeType, frost::SizeType>
+own_widths(std::span<const frost::output::CandRecord> records) {
+    std::unordered_map<frost::SizeType, frost::SizeType> widths;
+    for (const auto& rec : records) {
+        if (rec.giant.n_extents == 1) {
+            widths.try_emplace(rec.giant.filter_idx,
+                               rec.giant.strongest_location().filter_width);
+        }
+    }
+    return widths;
+}
+
+int run_coincide(const CoincideRun& run) {
+    if (run.cand_files.size() < 2) {
+        throw std::invalid_argument(
+            "frost coincide needs at least two --cand files");
+    }
+    if (!run.tstart_mjds.empty() &&
+        run.tstart_mjds.size() != run.cand_files.size()) {
+        throw std::invalid_argument(
+            "--tstart-mjd must have one value per --cand file");
+    }
+    for (const double mjd : run.tstart_mjds) {
+        if (!frost::is_finite(mjd)) {
+            throw std::invalid_argument("--tstart-mjd values must be finite");
+        }
+    }
+    const double ref_mjd =
+        run.tstart_mjds.empty() ? 0.0 : run.tstart_mjds.front();
+
+    std::vector<frost::search::BeamCandidate> all;
+    std::vector<std::string> standard_lines;
+    std::vector<double> beam_tsamps(run.cand_files.size(), 0.0);
+    double fallback_tsamp = run.cfg.tsamp;
+
+    for (frost::SizeType b = 0; b < run.cand_files.size(); ++b) {
+        const auto records =
+            frost::output::read_cand_records(run.cand_files[b]);
+        const double tsamp = run.cfg.tsamp > 0.0
+                                 ? run.cfg.tsamp
+                                 : frost::output::infer_cand_tsamp(records);
+        beam_tsamps[b]     = tsamp;
+        if (fallback_tsamp == 0.0 && tsamp > 0.0) {
+            fallback_tsamp = tsamp;
+        }
+        const double offset_s = run.tstart_mjds.empty()
+                                    ? 0.0
+                                    : (run.tstart_mjds[b] - ref_mjd) * 86400.0;
+        const auto widths     = own_widths(records);
+        for (frost::SizeType row = 0; row < records.size(); ++row) {
+            const auto& rec    = records[row];
+            auto giant         = rec.giant;
+            const auto own     = widths.find(giant.filter_idx);
+            giant.filter_width = own != widths.end()
+                                     ? own->second
+                                     : giant.strongest_location().filter_width;
+            all.push_back({.beam_id    = b,
+                           .source_row = row,
+                           .giant      = giant,
+                           .time_s     = rec.time_s + offset_s,
+                           .tsamp      = tsamp});
+            standard_lines.push_back(rec.standard_line);
+        }
+    }
+    if (fallback_tsamp > 0.0) {
+        for (auto& c : all) {
+            if (c.tsamp == 0.0) {
+                c.tsamp = fallback_tsamp;
+            }
+        }
+    }
+
+    const auto events = frost::search::coincide_beams(all, run.cfg);
+
+    const std::filesystem::path out_dir(run.output_dir);
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        throw std::runtime_error(
+            fmt::format("Cannot create output directory {}: {}",
+                        out_dir.string(), ec.message()));
+    }
+
+    const auto out_path = out_dir / "coincident.cand";
+    std::ofstream out(out_path, std::ios::out | std::ios::trunc);
+    if (!out) {
+        throw std::runtime_error(
+            fmt::format("Failed to open output file: {}", out_path.string()));
+    }
+    out << "#snr\tsamp_idx\ttime\tfilter_idx\tdm_idx\tdm\tmembers\tbegin\t"
+           "end\tf_low\tf_high\tchan_begin\tchan_end\tsnr_best\t"
+           "chan_begin_best\tchan_end_best\tn_extents\tsamp_idx_best\t"
+           "time_best\tdm_best\twidth_best\tf_low_best\tf_high_best\t"
+           "beam_id\tnbeams\trfi\tbeams\n";
+
+    frost::SizeType kept = 0;
+    frost::SizeType rfi  = 0;
+    std::vector<std::vector<frost::SizeType>> per_beam_rows(
+        run.cand_files.size());
+    for (const auto& ev : events) {
+        if (ev.is_rfi) {
+            ++rfi;
+            if (!run.keep_rfi) {
+                continue;
+            }
+        } else {
+            ++kept;
+        }
+        out << standard_lines[ev.primary_index] << '\t' << ev.primary_beam
+            << '\t' << ev.nbeams << '\t' << (ev.is_rfi ? 1 : 0) << '\t'
+            << fmt::format("{}", fmt::join(ev.beams, ",")) << '\n';
+        if (run.write_per_beam) {
+            for (const auto idx : ev.members) {
+                per_beam_rows[all[idx].beam_id].push_back(idx);
+            }
+        }
+    }
+    out.flush();
+    if (!out) {
+        throw std::runtime_error("Failed writing coincident.cand (disk full?)");
+    }
+
+    if (run.write_per_beam) {
+        for (frost::SizeType b = 0; b < run.cand_files.size(); ++b) {
+            auto& indices = per_beam_rows[b];
+            std::ranges::sort(indices,
+                              [&](frost::SizeType i, frost::SizeType j) {
+                                  return all[i].source_row < all[j].source_row;
+                              });
+            const auto stem =
+                std::filesystem::path(run.cand_files[b]).stem().string();
+            const auto beam_path =
+                out_dir / fmt::format("beam_{:02d}_{}.coinc.cand", b, stem);
+            std::ofstream beam_out(beam_path, std::ios::out | std::ios::trunc);
+            if (!beam_out) {
+                throw std::runtime_error(fmt::format(
+                    "Failed to open output file: {}", beam_path.string()));
+            }
+            for (const auto idx : indices) {
+                beam_out << standard_lines[idx] << '\n';
+            }
+            beam_out.flush();
+            if (!beam_out) {
+                throw std::runtime_error(fmt::format(
+                    "Failed writing {} (disk full?)", beam_path.string()));
+            }
+        }
+    }
+
+    fmt::print("Coincide: {} beams, {} candidates -> {} events ({} kept, {} "
+               "RFI) written to {}\n",
+               run.cand_files.size(), all.size(), events.size(), kept, rfi,
+               out_path.string());
+    return 0;
+}
+
 // Options before a subcommand belong to the intensity search; only --config
 // may stand there.
 void refuse_search_options(const CLI::App& app, const CLI::App& command) {
@@ -881,6 +1066,7 @@ int run_cli(int argc, char const* const* argv) {
               "  frost --file obs.fil --dm-max 1000 --output-dir out\n"
               "  frost --file obs.fil --device cuda --subband-levels 2 -v\n"
               "  frost cutout --help\n"
+              "  frost coincide --help\n"
               "  frost baseband --help\n\n"
               "Defaults are in brackets. A switch that is on is turned off by "
               "its --no- form\n"
@@ -999,7 +1185,80 @@ int run_cli(int argc, char const* const* argv) {
                   "Calibrate and apply the channel masks given, but excise "
                   "nothing");
 
+    // `frost coincide`: offline multi-beam coincidencing and RFI flagging.
+    CoincideRun coincide_run;
+    const frost::search::CoincideConfig coinc_defaults;
+    auto* coinc = app.add_subcommand(
+        "coincide", "Match candidates across beams and flag multi-beam RFI");
+    coinc->group("Other commands");
+    coinc->usage(
+        "Usage:\n"
+        "  frost coincide --cand b0/candidates.cand b1/candidates.cand "
+        "b2/candidates.cand --output-dir out\n\n"
+        "Defaults are in brackets.");
+    coinc->option_defaults()->group("General");
+    coinc->add_flag("-v,--verbose", coincide_run.verbosity,
+                    "Log coincidence summary (-vv for details)");
+    coinc->option_defaults()->group("Input");
+    coinc
+        ->add_option("--cand", coincide_run.cand_files,
+                     "Candidate files, one per beam (at least 2)")
+        ->expected(2, -1)
+        ->option_text("FILE...");
+    coinc
+        ->add_option("--tstart-mjd", coincide_run.tstart_mjds,
+                     "Observation start MJD per beam (same count as --cand) "
+                     "[aligned]")
+        ->expected(2, -1)
+        ->option_text("MJD...");
+    coinc
+        ->add_option("--tsamp", coincide_run.cfg.tsamp,
+                     "Sampling interval in seconds [inferred from .cand]")
+        ->option_text("SEC");
+    coinc->option_defaults()->group("Matching");
+    coinc
+        ->add_option("--max-beams", coincide_run.cfg.max_beams,
+                     with_default("Flag events seen in more than N beams as "
+                                  "RFI (0: flag none)",
+                                  coinc_defaults.max_beams))
+        ->option_text("N");
+    coinc
+        ->add_option("--time-tol-s", coincide_run.cfg.time_tol_s,
+                     "Arrival-time tolerance in seconds [automatic from width]")
+        ->option_text("SEC");
+    coinc
+        ->add_option("--dm-tol", coincide_run.cfg.dm_tol,
+                     "DM tolerance in pc cm^-3 [automatic from DM smear]")
+        ->option_text("DM");
+    coinc
+        ->add_option(
+            "--snr-min", coincide_run.cfg.snr_min,
+            with_default("Lowest snr_best to include", coinc_defaults.snr_min))
+        ->option_text("SNR");
+    coinc->option_defaults()->group("Output");
+    coinc
+        ->add_option("--output-dir", coincide_run.output_dir,
+                     with_default("Directory for coincident.cand",
+                                  defaults.output.output_dir))
+        ->option_text("DIR");
+    coinc->add_flag(
+        "--keep-rfi", coincide_run.keep_rfi,
+        with_default("Include RFI-flagged rows in coincident.cand", false));
+    coinc->add_flag(
+        "--write-per-beam", coincide_run.write_per_beam,
+        with_default("Also write filtered beam_BB_<stem>.coinc.cand per beam",
+                     false));
+
     CLI11_PARSE(app, argc, argv);
+    if (coinc->parsed()) {
+        if (app.count("--config") > 0) {
+            throw std::invalid_argument(
+                "--config is not a `frost coincide` option");
+        }
+        refuse_search_options(app, *coinc);
+        frost::app::setup_logging(coincide_run.verbosity);
+        return run_coincide(coincide_run);
+    }
     const bool cutout_mode = cut->parsed();
     if (cutout_mode) {
         refuse_search_options(app, *cut);

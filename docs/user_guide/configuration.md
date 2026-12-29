@@ -112,6 +112,7 @@ output_dir     = "."
 beam           = 0          # 1-based beam in file names; 0 = from the input
 per_gulp_files = false      # one <utc>_<beam>.cand per gulp
 provenance     = false      # write run.toml
+cand_format    = "standard" # standard (23 cols) | extended (# header + 27 cols)
 
 [cutout]                    # --cutouts and `frost cutout`
 enabled       = false       # cut candidates out during the search

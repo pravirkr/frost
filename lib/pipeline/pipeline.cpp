@@ -24,6 +24,7 @@
 
 #include <frost/output/cand_writer.hpp>
 #include <frost/output/cutout.hpp>
+#include <frost/pipeline/input.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/prepare/rfi.hpp>
@@ -169,6 +170,13 @@ double band_bottom_mhz(const psrio::BlockSource& ds) {
     const auto nchans = static_cast<double>(ds.nchans());
     const double last = ds.fch1() + ((nchans - 1.0) * ds.foff());
     return std::min(ds.fch1(), last) - (0.5 * std::abs(ds.foff()));
+}
+
+// Upper edge of the highest channel (for extended .cand mjd_top).
+double band_top_mhz(const psrio::BlockSource& ds) {
+    const auto nchans = static_cast<double>(ds.nchans());
+    const double last = ds.fch1() + ((nchans - 1.0) * ds.foff());
+    return std::max(ds.fch1(), last) + (0.5 * std::abs(ds.foff()));
 }
 
 // Validate before constructing the engine and allocating gulp storage.
@@ -353,9 +361,14 @@ public:
             std::ranges::reverse(m_active_fdmt_mask);
         }
         if (!m_cfg.output.per_gulp_files) {
-            m_writer.emplace(std::filesystem::path(m_cfg.output.output_dir) /
-                                 "candidates.cand",
-                             m_dt);
+            m_writer.emplace(
+                std::filesystem::path(m_cfg.output.output_dir) /
+                    "candidates.cand",
+                m_dt, output::CandWriter::OpenMode::kTruncate, 0.0,
+                output::CandFormatMeta{.format    = m_cfg.output.cand_format,
+                                       .start_mjd = start_mjd(m_source),
+                                       .f_top_mhz = band_top_mhz(m_source),
+                                       .nchans    = m_nchans});
         }
 #ifdef FROST_ENABLE_GPU
         if (m_raw_prefetch) {
@@ -488,7 +501,12 @@ private:
             output::CandWriter writer(
                 std::filesystem::path(m_cfg.output.output_dir) / name, m_dt,
                 first ? output::CandWriter::OpenMode::kTruncate
-                      : output::CandWriter::OpenMode::kAppend);
+                      : output::CandWriter::OpenMode::kAppend,
+                0.0,
+                output::CandFormatMeta{.format    = m_cfg.output.cand_format,
+                                       .start_mjd = start_mjd(m_source),
+                                       .f_top_mhz = band_top_mhz(m_source),
+                                       .nchans    = m_nchans});
             writer.write(rows);
         }
     }

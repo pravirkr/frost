@@ -44,16 +44,40 @@ def snr_loss(sweep, width) -> np.ndarray:
     return np.where(small, 1.0, 0.5 * math.sqrt(math.pi) * erf(safe) / safe)
 
 
+def _effective_inv_f2(cut: Cutout) -> float:
+    """Inverse-square frequency of the median active channel in `cut.band`.
+
+    frost's DM-time plane sums linear-frequency channels weighted by channel
+    count (`sum / sqrt(count)`), so channel density in 1/f^2 scales as f^3.
+    The median active channel frequency tracks the DM-time ridge on both
+    narrow and ultra-wide bands (such as Parkes UWL 704-4032 MHz), where
+    0.5 * (f_low^-2 + f_high^-2) lies near the bottom edge of the band.
+    """
+    low, high = cut.band
+    if cut.mask is not None and cut.mask.size > 0:
+        weights = np.clip(1.0 - np.asarray(cut.mask, dtype=np.float64), 0.0, 1.0)
+        total = float(weights.sum())
+        if total > 0.0:
+            # cut.mask runs top of band first (high -> low).
+            nrows = weights.size
+            edges = np.linspace(high, low, nrows + 1)
+            centres = 0.5 * (edges[:-1] + edges[1:])
+            cdf = np.cumsum(weights)
+            idx = int(np.searchsorted(cdf, 0.5 * total))
+            idx = min(max(idx, 0), nrows - 1)
+            return float(centres[idx] ** -2)
+    return float((0.5 * (low + high)) ** -2)
+
+
 def ridge_bins(cut: Cutout) -> np.ndarray:
     """Time bin of the pulse centre in every row of the DM-time plane.
 
     Rows line up at the pivot frequency. The pulse of a row above the
     candidate's DM is corrected by too much, so it comes early wherever the
-    pivot lies above the middle of the band.
+    pivot lies above the median active channel frequency.
     """
-    low, high = cut.band
-    middle = 0.5 * (low**-2 + high**-2)
-    per_dm = cut.disp_const * (middle - cut.dm_pivot_mhz**-2) / cut.tsamp_dmt
+    ref_inv = _effective_inv_f2(cut)
+    per_dm = cut.disp_const * (ref_inv - cut.dm_pivot_mhz**-2) / cut.tsamp_dmt
     return cut.time_bin - (per_dm * (cut.dms() - cut.dms()[cut.dm_row]))
 
 

@@ -99,6 +99,7 @@ subband_levels = 2
 output_dir = "/tmp/frost_out"
 beam = 5
 per_gulp_files = true
+cand_format = "extended"
 )";
 
 } // namespace
@@ -177,6 +178,7 @@ TEST_CASE("PipelineConfig::from_toml loads every field", "[config]") {
     CHECK(cfg.dedisp.device == dmt::Backend::kCPU);
     CHECK(cfg.output.beam == 5);
     CHECK(cfg.output.per_gulp_files);
+    CHECK(cfg.output.cand_format == frost::config::CandFormat::kExtended);
 }
 
 TEST_CASE("PipelineConfig::from_toml keeps struct defaults for omitted "
@@ -358,6 +360,7 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     cfg.output.beam                   = 5;
     cfg.output.per_gulp_files         = true;
     cfg.output.provenance             = true;
+    cfg.output.cand_format            = frost::config::CandFormat::kExtended;
     cfg.baseband.sideband             = frost::config::Sideband::kLower;
     cfg.baseband.freq_range = frost::prepare::rfi::FrequencyRange{660.0, 942.5};
     cfg.baseband.tsamp      = 5.46F;
@@ -432,7 +435,7 @@ TEST_CASE("malformed configuration values are rejected", "[config][robust]") {
           "[rfi]\nzap_chans = [[5]]", "[rfi]\nzap_chans = [[9, 3]]",
           "[rfi]\nzap_freqs = [[1400.0]]",
           "[rfi]\nzap_freqs = [[1401.0, 1400.0]]", "[rfi]\nfill = \"zero\"",
-          "[rfi]\nzero_dm = \"yes\""}) {
+          "[rfi]\nzero_dm = \"yes\"", "[output]\ncand_format = \"csv\""}) {
         INFO(bad);
         CHECK_THROWS_AS(load_toml(bad), std::invalid_argument);
     }

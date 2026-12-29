@@ -176,8 +176,15 @@ deliberate decision recorded here in the same change.
   to `dmt::plans::generate_dm_grid()` as `kill_mask` in ascending frequency
   order (when at least two channels remain active) so edge zaps reduce DM
   trials automatically.
-- `.cand` files have 23 tab-separated columns; the first nine follow the
-  common single-pulse layout.
+- `.cand` files default to 23 tab-separated columns without a header; the
+  first nine follow the common single-pulse layout. `--cand-format extended`
+  (`output.cand_format = "extended"`) is an opt-in 27-column layout with a `#`
+  header adding `mjd_top`, `width_s`, `bw_best_mhz` and `subband_level`.
+- Offline multi-beam coincidencing (`frost coincide`, `search::coincide_beams`)
+  reuses `search::are_coincident` across overlapping frequency bands without
+  cross-beam dispersion-delay shifts, leaving same-beam rows unmerged unless
+  bridged by another beam, and flags events seen in more than `--max-beams`
+  beams as RFI.
 
 ## Cutouts
 

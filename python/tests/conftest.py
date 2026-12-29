@@ -60,7 +60,10 @@ def make_candidate(
     pulse = top_hat(np.zeros(N), width / factor)
     ft += (0.1 * amplitude * pulse.T).astype(np.float32)
     # Rows of higher DM read lower frequencies later: the pulse comes early.
-    subs = inv[0] - ((np.arange(256) + 0.5) / 256 * (inv[0] - inv[1]))
+    # Channels are evenly spaced in linear frequency, matching frost's cutout
+    # engine (sum over channels weighted by channel count).
+    freqs = band[0] + ((np.arange(256) + 0.5) / 256 * (band[1] - band[0]))
+    subs = freqs**-2
     shift = K * offsets[:, None] * (subs - pivot) / (TSAMP * dmt_factor)
     dmt = np.zeros((N, N), dtype=np.float32)
     for r in range(N):

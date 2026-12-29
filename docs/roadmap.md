@@ -132,8 +132,9 @@ the total false-alarm rate, or a trials-corrected significance column.
   clustering can absorb a real injected pulse into a nearby red-noise event;
   moments+IQRM recover it. Compare both at a matched false-alarm rate on
   more real data before revisiting the default.
-- `.cand` has no absolute arrival-time column. Run provenance (`run.toml`)
-  records the start time but is not a substitute.
+- Standard 23-column `.cand` keeps no absolute arrival-time column (for
+  downstream compatibility); use `--cand-format extended` (`mjd_top`) or
+  `run.toml` (`input.start_mjd`) when absolute timestamps are needed.
 - **Wide-width noise calibration.** dmt's S/N assumes white noise. On
   Parkes UWL with `--rfi-zero-dm poly` (degree 8) the boxcar S/N spread is
   1.06 at width 32 but 1.6–2.3 at widths 512–4096 (correlated noise finer
@@ -259,18 +260,16 @@ user documentation is a Sphinx site for Read the Docs. Still to do:
 
 ### Multi-beam coincidencing
 
-Match candidates across beams as a mode of the `frost` binary, reusing
-`search::are_coincident`. This is a different problem from in-pipeline
-sub-band association, which matches frequency planes of one beam; do not
-fold the dispersion-delay shift into the cross-beam match. It needs a
-network transport and a multi-beam candidate-buffering design. An offline
-mode that merges several beams' `.cand` files and flags events seen in many
-beams as RFI would cover most offline use. Multi-beam RFI rejection belongs
-here too.
+Offline multi-beam coincidencing (`frost coincide` and
+`frost::search::coincide_beams`) merges `.cand` files across beams using
+`search::are_coincident` (without cross-beam dispersion-delay shifting),
+flags events seen in more than `--max-beams` beams as RFI, aligns beams with
+optional `--tstart-mjd`, and writes `coincident.cand` and optional per-beam
+filtered `.cand` files for `frost cutout`.
 
-Several beams already run in one process (`--beam-files`,
-repeated `-k`), each with its own search; candidates are not yet
-matched across beams.
+Open: live / online cross-beam coincidencing across beams running in one
+process (`--beam-files`, repeated `-k`) or over a network transport with
+multi-beam candidate buffering.
 
 ### Baseband search
 
@@ -336,10 +335,10 @@ codes quantised from float32 waterfalls (`--waterfall-nbits 32`). Open:
 
 ### Richer candidate output
 
-The first nine `.cand` columns follow the common single-pulse layout,
-followed by frequency/channel extents, strongest-member S/N and extent, and
-strongest-member coordinates. An optional extended format could add MJD, DM
-range, width in seconds and a per-candidate RFI score.
+`--cand-format extended` (`output.cand_format = "extended"`) adds a `#`
+header and four derived columns (`mjd_top`, `width_s`, `bw_best_mhz`,
+`subband_level`) while keeping the 23-column standard format as the default.
+Open: optional DM range or per-candidate RFI score columns if needed.
 
 ### Further RFI methods
 

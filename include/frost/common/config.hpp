@@ -145,6 +145,13 @@ struct BasebandConfig {
     bool operator==(const BasebandConfig&) const = default;
 };
 
+/** Column layout of `.cand` files written by `CandWriter`. */
+enum class CandFormat : uint8_t {
+    kStandard, // 23 tab-separated columns, no header
+    kExtended, // # column header plus mjd_top, width_s, bw_best_mhz,
+               // subband_level
+};
+
 struct OutputConfig {
     std::string output_dir = ".";
     // 1-based beam number for output naming; 0 takes it from the input.
@@ -153,6 +160,7 @@ struct OutputConfig {
     // `<gulp start UTC>_<beam>.cand` per gulp.
     bool per_gulp_files                        = false;
     bool provenance                            = false;
+    CandFormat cand_format                     = CandFormat::kStandard;
     bool operator==(const OutputConfig&) const = default;
 };
 
@@ -281,6 +289,10 @@ std::string to_string(dmt::PeakFindingMode mode);
 /** Parse/format the clustering mode ("off", "chain", "seeded"). */
 search::ClusterMode cluster_mode_from_string(std::string_view s);
 std::string to_string(search::ClusterMode mode);
+
+/** Parse/format the candidate file format ("standard", "extended"). */
+CandFormat cand_format_from_string(std::string_view s);
+std::string to_string(CandFormat format);
 
 /** Parse/format the cutout enums by their config names ("consolidated",
  * "per-candidate"; "fp32", "fp16"; "zoomed", "fetch"; "best-full", "best",

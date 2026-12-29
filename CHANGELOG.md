@@ -26,6 +26,14 @@ the library API.
 - Static channel zaps (`--zap-chans`, `--zap-freqs`, `--kill-file`) now feed
   into dmt's DM-grid generator as its `kill_mask`, avoiding unnecessary DM
   trials when band edges are masked.
+- `--cand-format extended` (`output.cand_format = "extended"`) writes a `#`
+  header and four derived columns (`mjd_top`, `width_s`, `bw_best_mhz`,
+  `subband_level`) to `.cand` files while keeping the 23-column `standard`
+  layout as the default. `frost cutout` and `frost coincide` accept both.
+- `frost coincide` (and `frost::search::coincide_beams`) performs offline
+  multi-beam coincidencing across `.cand` files, flagging events seen in more
+  than `--max-beams` beams as RFI and optionally writing filtered per-beam
+  `.cand` files for `frost cutout`.
 - Python tools for the cutout files, in `python/` (`pip install ./python`):
   `frost-plot` draws diagnostic plots, `frost-view` sorts candidates into
   real, RFI and ambiguous in a browser, and `frost-fetch` runs FETCH on whole
@@ -56,6 +64,9 @@ the library API.
   far beyond `--dm-max`, up to minutes on ultra-wide bands. They are now
   written as soon as no other band can still report the same event.
 - `run.toml` gives the start MJD of a PSRDADA input, from its `UTC_START`.
+- `frost_tools.analytics.ridge_bins` now uses the median active channel
+  frequency rather than the $1/f^2$ midpoint, tracking the DM-time peak
+  accurately on ultra-wide bands such as Parkes UWL (704–4032 MHz).
 
 ## [0.3.0] - 2026-12-28
 

@@ -96,6 +96,11 @@ constexpr Names<search::ClusterMode, 3> kClusterModes{{
     {search::ClusterMode::kSeeded, "seeded"},
 }};
 
+constexpr Names<CandFormat, 2> kCandFormats{{
+    {CandFormat::kStandard, "standard"},
+    {CandFormat::kExtended, "extended"},
+}};
+
 constexpr Names<CutoutLayout, 2> kCutoutLayouts{{
     {CutoutLayout::kConsolidated, "consolidated"},
     {CutoutLayout::kPerCandidate, "per-candidate"},
@@ -169,6 +174,13 @@ std::string to_string(dmt::PeakFindingMode mode) {
 }
 std::string to_string(search::ClusterMode mode) {
     return format_enum(kClusterModes, "cluster_mode", mode);
+}
+
+CandFormat cand_format_from_string(std::string_view s) {
+    return parse_enum(kCandFormats, "cand_format", s);
+}
+std::string to_string(CandFormat format) {
+    return format_enum(kCandFormats, "cand_format", format);
 }
 
 CutoutLayout cutout_layout_from_string(std::string_view s) {
@@ -395,6 +407,9 @@ private:
     static void parse(const std::string& s, search::ClusterMode& out) {
         out = cluster_mode_from_string(s);
     }
+    static void parse(const std::string& s, CandFormat& out) {
+        out = cand_format_from_string(s);
+    }
     static void parse(const std::string& s, CutoutLayout& out) {
         out = cutout_layout_from_string(s);
     }
@@ -541,6 +556,7 @@ void visit_config(Codec& root, Config& cfg) {
         t.field("beam", cfg.output.beam);
         t.field("per_gulp_files", cfg.output.per_gulp_files);
         t.field("provenance", cfg.output.provenance);
+        t.field("cand_format", cfg.output.cand_format);
     });
     root.table("baseband", [&](auto& t) {
         t.field("sideband", cfg.baseband.sideband);
@@ -794,6 +810,7 @@ void validate_shared(const PipelineConfig& cfg) {
             "max_candidates and max_cands_per_dm must be > 0");
     }
     (void)to_string(search.peak_mode);
+    (void)to_string(cfg.output.cand_format);
     if (search.max_cands_per_dm > PipelineConfig::kMaxKeepBrightestPerDm) {
         throw std::invalid_argument(fmt::format(
             "max_cands_per_dm detections are kept in memory per plane and DM "

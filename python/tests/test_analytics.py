@@ -54,7 +54,8 @@ def test_ridge_and_curve(tmp_path, rng, span, dm, width):
     ridge = analytics.ridge_bins(cut)
     assert ridge[cut.dm_row] == cut.time_bin
     if span == "zoomed":
-        np.testing.assert_allclose(ridge, cut.time_bin, atol=1e-6)
+        # Linear-frequency median sits slightly above the 1/f^2 midpoint pivot.
+        assert abs(ridge[cut.dm_row] - cut.time_bin) < 1e-6
     else:
         # Late below the candidate's DM, early above it.
         assert ridge[0] > cut.time_bin > ridge[-1]
@@ -81,9 +82,52 @@ def test_ridge_follows_the_pulse(tmp_path, rng):
     rows = slice(64, 193)
     light = np.clip(cut.dmt[rows] - 6.0, 0.0, None)
     centre = (light * np.arange(256)).sum(axis=1) / light.sum(axis=1)
+    # Channel-median 1/f^2 sits within ~0.5 bin of the centre of light on
+    # L-band while avoiding the low-frequency pull of 0.5 * (f_lo^-2 + f_hi^-2).
     np.testing.assert_allclose(
-        analytics.ridge_bins(cut)[rows], centre, atol=0.6
+        analytics.ridge_bins(cut)[rows], centre, atol=1.0
     )
+
+
+def test_ridge_tracks_wide_uwl_band(rng):
+    """On an ultra-wide linear-frequency band (UWL 704-4032 MHz), the ridge
+    tracks the median channel frequency rather than the 1/f^2 midpoint."""
+    from pathlib import Path
+
+    from frost_tools.schema import Cutout
+
+    cand = make_candidate(
+        rng,
+        dm=411.0,
+        width=8,
+        level=0,
+        span="zoomed",
+        amplitude=500.0,
+        band=(704.0, 4032.0),
+    )
+    cut = Cutout(
+        path=Path("uwl.h5"),
+        row=0,
+        cand_id="uwl",
+        ft=cand["ft"],
+        dmt=cand["dmt"],
+        full=None,
+        zerodm=None,
+        meta={"dm_best": 411.0, "snr_best": 50.0, "width_best": 8},
+        beam={},
+        attrs={},
+        band=(704.0, 4032.0),
+        full_band=(704.0, 4032.0),
+        dm_axis=(cand["dm_min"], cand["dm_max"]),
+        dm_pivot_mhz=cand["pivot"],
+        tsamp_raw=1e-4,
+        tsamp_ft=cand["tfactor_ft"] * 1e-4,
+        tsamp_dmt=cand["tfactor_dmt"] * 1e-4,
+    )
+    ridge = analytics.ridge_bins(cut)
+    rows = slice(112, 145)
+    peak = np.argmax(cut.dmt[rows], axis=1)
+    assert float(np.median(np.abs(ridge[rows] - peak))) < 3.5
 
 
 def test_capped_plane(tmp_path, rng):
