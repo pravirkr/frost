@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -21,6 +22,7 @@
 #include <spdlog/spdlog.h>
 
 #include <frost/output/cand_writer.hpp>
+#include <frost/output/cutout.hpp>
 #include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/prepare/rfi.hpp>
@@ -28,6 +30,7 @@
 #include <frost/search/postprocess.hpp>
 
 #ifdef FROST_ENABLE_GPU
+#include "lib/internal/cutout_internal.hpp"
 #include "lib/internal/device.hpp"
 #endif
 #include "lib/internal/engine_config.hpp"
@@ -43,14 +46,6 @@ using Clock = std::chrono::steady_clock;
 
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
-}
-
-SizeType resolve_beam(const config::OutputConfig& out,
-                      const psrio::BlockSource& ds) {
-    if (out.beam > 0) {
-        return out.beam;
-    }
-    return ds.beam() > 0 ? static_cast<SizeType>(ds.beam()) : 1;
 }
 
 void log_rfi_report(const prepare::rfi::RfiReport& r) {
@@ -153,6 +148,7 @@ namespace {
 using engine::boxcar_config;
 using engine::execution;
 using engine::fdmt_kill_mask;
+using engine::resolve_beam;
 
 // Lower edge of the lowest channel: no candidate's band starts below it.
 double band_bottom_mhz(const psrio::BlockSource& ds) {
@@ -255,7 +251,10 @@ void warn_wide_broad_boxcar(const config::PipelineConfig& cfg,
 
 class Pipeline::Impl {
 public:
-    Impl(config::PipelineConfig cfg, psrio::BlockSource& source)
+    Impl(config::PipelineConfig cfg,
+         psrio::BlockSource& source,
+         std::shared_ptr<output::CutoutPlan> cutouts,
+         int beam)
         : m_cfg(validated(std::move(cfg), source)),
           m_source(source),
           m_nchans(source.nchans()),
@@ -278,7 +277,11 @@ public:
                                          m_df < 0.0,
                                          m_fdmt_mask))),
           m_postprocess(m_cfg.search,
-                        {m_nchans, m_dt, m_df, band_bottom_mhz(source)}) {
+                        {.nchans         = m_nchans,
+                         .tsamp          = m_dt,
+                         .frequency_step = m_df,
+                         .f_bottom_mhz   = band_bottom_mhz(source),
+                         .dm_max         = m_cfg.dedisp.dm_max}) {
         engine::set_log_level(m_cfg.verbosity);
         engine::clamp_gpu_threads(m_cfg.dedisp);
         m_max_delay = engine::plan_lag(m_engine.get_plan());
@@ -359,6 +362,7 @@ public:
         m_profile.threads                    = m_exec.nthreads;
         m_profile.dm_trials = m_engine.get_plan().get_dm_grid_final().size();
         m_profile.tsamp     = static_cast<float>(m_dt);
+        start_cutouts(std::move(cutouts), beam);
     }
 
     SizeType execute() {
@@ -366,12 +370,64 @@ public:
         const auto start = Clock::now();
         const auto nread = execute_block();
         m_profile.wall_s += seconds_since(start);
+        if (m_owns_cutouts) {
+            cut_out();
+        }
         return nread;
+    }
+    void cut_out() {
+        if (!m_cutouts) {
+            return;
+        }
+        const auto start = Clock::now();
+        m_cutouts->execute(*m_ring, m_released, m_beam);
+        m_released.clear();
+        if (m_flushed && !m_cutouts_flushed) {
+            m_cutouts->flush(*m_ring, m_beam);
+            if (m_owns_cutouts) {
+                (void)m_cutouts->finish();
+            }
+            m_cutouts_flushed = true;
+        }
+        m_profile.cutouts    = m_cutouts->stats(m_beam);
+        const double seconds = seconds_since(start);
+        m_profile.cutout_s += seconds;
+        m_profile.wall_s += seconds;
     }
     SizeType nsamps_processed() const { return m_profile.samples_searched; }
     const RunProfile& profile() const { return m_profile; }
 
 private:
+    // The recent data of this beam, and the plan unless beams share one.
+    void start_cutouts(std::shared_ptr<output::CutoutPlan> shared, int beam) {
+        if (!m_cfg.cutout.enabled) {
+            return;
+        }
+        m_owns_cutouts = shared == nullptr;
+        m_cutouts      = std::move(shared);
+        m_beam         = beam;
+        if (m_owns_cutouts) {
+            auto cut = m_cfg.cutout;
+            if (cut.output_dir.empty()) {
+                cut.output_dir = m_cfg.output.output_dir;
+            }
+            m_beam    = static_cast<int>(resolve_beam(m_cfg.output, m_source));
+            m_cutouts = std::make_shared<output::CutoutPlan>(
+                cut, output::make_cutout_observation(m_source, m_cfg),
+                "candidates", m_exec, m_cfg.async_io);
+        }
+        m_ring.emplace(m_cutouts->make_ring(
+            m_cfg, m_max_delay,
+            static_cast<SizeType>(m_engine.get_search_latency())));
+#ifdef FROST_ENABLE_GPU
+        if (m_exec.backend != dmt::Backend::kCPU) {
+            m_code_download.emplace(m_exec.backend, m_exec.device);
+        }
+#endif
+        spdlog::debug("Cutouts: {:.1f} MiB of recent data",
+                      static_cast<double>(m_ring->memory_bytes()) / 1048576.0);
+    }
+
     void write_candidates(std::span<const search::Giant> candidates) {
         if (m_writer) {
             m_writer->write(candidates);
@@ -437,6 +493,9 @@ private:
         const auto t   = Clock::now();
         write_candidates(all);
         m_profile.write_s += seconds_since(t);
+        if (m_cutouts) {
+            m_released.insert(m_released.end(), all.begin(), all.end());
+        }
         m_profile.candidates += all.size();
         engine::note_best(m_profile, all, m_dt);
     }
@@ -584,6 +643,33 @@ private:
         if (m_df < 0.0) {
             std::ranges::reverse(m_active_fdmt_mask);
         }
+        if (m_cutouts) {
+            const auto start    = m_profile.samples_read - nread;
+            const auto t_cutout = Clock::now();
+#ifdef FROST_ENABLE_GPU
+            if (m_queue) {
+                // The one block that comes back from the device, as 8-bit
+                // codes (docs/decisions.md, "Cutouts").
+                auto& ring = *output::CutoutAccess::impl(*m_ring).host;
+                ring.begin_push(static_cast<int64_t>(start), nread,
+                                m_active_fdmt_mask);
+                if (codes) {
+                    m_code_download->execute(device_codes, m_block, ring,
+                                             m_queue->stream());
+                } else {
+                    m_code_download->execute(device_waterfall, m_block, ring,
+                                             m_queue->stream());
+                }
+            } else
+#endif
+                if (codes) {
+                m_ring->push_codes(start, nread, m_codes, m_active_fdmt_mask);
+            } else {
+                m_ring->push(start, nread, waterfall, m_active_fdmt_mask);
+            }
+            m_profile.cutout_s += seconds_since(t_cutout);
+            t = Clock::now();
+        }
         dmt::CandidateResultView result;
 #ifdef FROST_ENABLE_GPU
         if (m_queue) {
@@ -638,6 +724,15 @@ private:
     std::optional<device::DeviceRfi> m_device_rfi;
 #endif
     std::optional<output::CandWriter> m_writer;
+    std::shared_ptr<output::CutoutPlan> m_cutouts; // null: no cutouts
+    std::optional<output::CutoutRing> m_ring;
+    std::vector<search::Giant> m_released; // written, not yet cut out
+    int m_beam             = 1;
+    bool m_owns_cutouts    = false;
+    bool m_cutouts_flushed = false;
+#ifdef FROST_ENABLE_GPU
+    std::optional<output::cutout::CodeDownload> m_code_download;
+#endif
     std::set<std::string> m_gulp_files; // written by this run
     RunProfile m_profile;
     SizeType m_max_delay = 0;
@@ -654,13 +749,19 @@ private:
 
 Pipeline::Pipeline(const config::PipelineConfig& cfg,
                    psrio::BlockSource& source)
-    : m_impl(std::make_unique<Impl>(cfg, source)) {}
+    : m_impl(std::make_unique<Impl>(cfg, source, nullptr, 1)) {}
+Pipeline::Pipeline(const config::PipelineConfig& cfg,
+                   psrio::BlockSource& source,
+                   std::shared_ptr<output::CutoutPlan> cutouts,
+                   int beam)
+    : m_impl(std::make_unique<Impl>(cfg, source, std::move(cutouts), beam)) {}
 
 Pipeline::~Pipeline()                              = default;
 Pipeline::Pipeline(Pipeline&&) noexcept            = default;
 Pipeline& Pipeline::operator=(Pipeline&&) noexcept = default;
 
 SizeType Pipeline::execute() { return m_impl->execute(); }
+void Pipeline::cut_out() { m_impl->cut_out(); }
 SizeType Pipeline::nsamps_processed() const {
     return m_impl->nsamps_processed();
 }

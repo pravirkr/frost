@@ -361,6 +361,25 @@ TEST_CASE("configuration round trips defaults and every non-default field",
     cfg.baseband.sideband             = frost::config::Sideband::kLower;
     cfg.baseband.freq_range = frost::prepare::rfi::FrequencyRange{660.0, 942.5};
     cfg.baseband.tsamp      = 5.46F;
+    auto& cut               = cfg.cutout;
+    cut.enabled             = true;
+    cut.output_dir          = "cut outs";
+    cut.layout              = frost::config::CutoutLayout::kPerCandidate;
+    cut.dtype               = frost::config::CutoutDtype::kFloat16;
+    cut.dmt_span            = frost::config::DmtSpan::kFetch;
+    cut.subband_mode        = frost::config::CutoutSubbandMode::kFull;
+    cut.dmt_exact           = true;
+    cut.ntime               = 128;
+    cut.nfreq               = 64;
+    cut.ndm                 = 32;
+    cut.shard_size          = 320;
+    cut.snr_min             = 8.25F;
+    cut.dm_min              = 1.5;
+    cut.dm_max              = 99.5;
+    cut.width_max           = 12.5;
+    cut.members_min         = 5;
+    cut.max_per_gulp        = 17;
+    cut.ring_mib            = 2048;
     auto& r                 = cfg.rfi;
     r.zap_chans             = {{1, 3}, {11, 15}};
     r.zap_freqs             = {{1400.0, 1401.25}};
@@ -505,6 +524,14 @@ TEST_CASE("PipelineConfig::validate rejects degenerate settings",
     cfg.search.cand_sep_dm_smear = nan;
     CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
     cfg.search.cand_sep_dm_smear = 0.0F; // trial count only is allowed
+    CHECK_NOTHROW(cfg.validate());
+
+    cfg                  = good();
+    cfg.cutout.width_max = -1.0;
+    CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
+    cfg.cutout.width_max = nan;
+    CHECK_THROWS_AS(cfg.validate(), std::invalid_argument);
+    cfg.cutout.width_max = 0.0; // no limit
     CHECK_NOTHROW(cfg.validate());
 }
 

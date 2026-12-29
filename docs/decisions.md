@@ -162,6 +162,61 @@ deliberate decision recorded here in the same change.
 - `.cand` files have 23 tab-separated columns; the first nine follow the
   common single-pulse layout.
 
+## Cutouts
+
+- Planes come from sums and counts of valid samples, not means. The DM-time
+  plane adds up to 256 sub-bands equally spaced in 1/f^2, so that one DM
+  offset smears them all equally, and every cell is `sum / sqrt(count)`.
+  A mean of sub-bands would weigh a sub-band of few channels like one of
+  many, and lose half of a flat burst's S/N on Parkes UWL.
+- Wide pulses read a pyramid of sums over 4, 16, ... 1024 samples, aligned to
+  the start of the input and stored as binary16 sums with 16-bit counts. A
+  time bin is one, two or four blocks, and a block at most half a bin.
+- The time bin is a power of two that puts two to four bins across the
+  strongest member's width. The pulse centre, not the trailing edge that
+  `.cand` records, is in bin 128. Delays count from the band's upper edge.
+- The DM axis is half open with the candidate exactly on row 128. The default
+  axis (`zoomed`) spans 128 bins of sweep either side, so the bow-tie looks
+  the same at any DM and does not collapse at DM 0. It turns about the middle
+  of the band in 1/f^2, which halves the sweep.
+- FETCH's own axis (`fetch`) is an option and copies `your`: always 0 to
+  twice the DM, turning about the top of the band, also where the bow-tie is
+  wider than that or the DM is 0. Where the first and last row together sweep
+  more than 1024 bins, the DM-time plane takes a longer time bin and is
+  flagged. A wider axis at low DM would put the candidate off the middle row.
+- Masks are exact per sample: a cutout that spans gulps with different masks
+  counts each sample under its own gulp's mask.
+- A running search keeps its recent data in host memory as 8-bit codes, also
+  on a GPU: tens of seconds of a wide band do not fit beside the search on the
+  device. This is the one exception to blocks staying on the device. The
+  codes come down through a fixed pair of page-locked buffers; the first stage
+  runs on the host and the rest on the device. The ring is sized for the
+  slowest candidate the search can report.
+- `frost cutout` keeps float data, on the device for a GPU run, and reads the
+  input once. It cleans whole gulps at the search's gulp boundaries, so masks
+  and replaced samples are the search's.
+- All beams of a run share one `CutoutPlan` and one set of files. Each beam
+  has its own ring. Cutouts are made one beam at a time after the beams have
+  searched a gulp. Position, source, input file and start time are kept per
+  beam (`beams` group), never as an attribute of a shared file.
+- Files hold up to 24576 candidates in fixed-size, uncompressed datasets,
+  written a chunk of 32 candidates at a time under a temporary name and
+  renamed when complete. One file per candidate is an option, for tools
+  that want it: 10^5 small files are a burden on a shared file system.
+- A file says how to read its planes: bands cut out, DM axis and pivot, and the
+  candidate's row and time bin. A per-candidate file describes the band it
+  shows: `fch1`, `nchans` and `tcand` are those of a sub-band. `dm_opt` and
+  `snr_opt` are -1, since nothing is measured again on the cutout.
+- `subband_level` follows from the channel range alone, so that a search and
+  `frost cutout`, which reads `.cand` files, record the same.
+- Binary16 is described to HDF5 field by field, because HDF5 names it only
+  from 1.14. Values saturate at 65504, so no infinity is written.
+- One process-wide lock covers every libhdf5 call, those of HDF5 input
+  included: libhdf5 is often built without thread safety. It is never held
+  while waiting for a buffer.
+- A live input never waits for the disk: when every buffer is in use, cutouts
+  are dropped and counted. File input waits.
+
 ## Baseband search
 
 - Coherent search of raw voltages is the `frost baseband` subcommand, with
@@ -278,7 +333,8 @@ deliberate decision recorded here in the same change.
   extents.
 - On GPU intensity runs, each raw block read by psrio is uploaded once, and RFI
   excision, normalization and the search all run on the device; the data
-  block never comes back to the host. Only reductions (per-sample series,
+  block never comes back to the host, except as 8-bit codes for the cutouts
+  of a running search (see "Cutouts"). Only reductions (per-sample series,
   per-channel sums, counts) are downloaded, for decisions made by the same
   host code as `RFICleaner`. Candidate processing and output stay on the
   host. Every RFI strategy, on every input sample type, runs on the

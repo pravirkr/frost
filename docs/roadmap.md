@@ -318,10 +318,19 @@ estimate.
 
 ### Candidate cutouts
 
-For each merged candidate, write the dedispersed time series and a
-dedispersed dynamic-spectrum cutout to HDF5 (via the existing HighFive
-dependency), for machine-learning classifiers and human vetting. Cutouts
-come before a richer candidate format.
+`--cutouts` and `frost cutout` write dedispersed planes to HDF5
+(`docs/user_guide/cutouts.md`). Open:
+
+- Cutouts of `frost baseband` candidates. The voltages have to be
+  dedispersed again; `frost cutout` refuses such a run's `run.toml`.
+- The 8-bit codes of a running search round a coarsely quantised input the
+  same way in every sample when its noise is close to a whole number of codes
+  per count (8-bit data with 8 counts per sigma, or 1-2 bit data). The
+  channel then has a constant offset below 1/16 sigma per sample, which adds
+  up over wide pulses to stripes along time. Dithering the codes would remove
+  it.
+- Compare classifier scores of the `zoomed` and `fetch` DM axes on real
+  bursts and RFI.
 
 ### Richer candidate output
 

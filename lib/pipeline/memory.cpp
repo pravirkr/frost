@@ -17,11 +17,13 @@
 #include <dmt/dmt.hpp>
 #include <fmt/format.h>
 
+#include <frost/output/cutout.hpp>
 #include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/search/candidate.hpp>
 #include <frost/search/postprocess.hpp>
 
+#include "lib/internal/cutout_internal.hpp"
 #include "lib/internal/device.hpp"
 #include "lib/internal/engine_config.hpp"
 #include "lib/internal/psrfits_raw.hpp"
@@ -192,12 +194,13 @@ std::string gib(SizeType bytes) {
 }
 
 // frost's own buffers in host memory for a CPU run at cfg.nsamps_gulp, without
-// FDMTBoxcar: input, RFI and post-processing. GulpPrefetch uses two buffers
-// with prefetch, one synchronously.
+// FDMTBoxcar: input, RFI and post-processing with the cutouts. GulpPrefetch
+// uses two buffers with prefetch, one synchronously.
 MemoryEstimate host_owned(const config::PipelineConfig& cfg,
                           SizeType nchans,
                           SizeType bytes_per_sample,
-                          SizeType rfi_scratch_bytes) {
+                          SizeType rfi_scratch_bytes,
+                          SizeType cutout_bytes) {
     MemoryEstimate out;
     out.input_bytes =
         saturating_mul(saturating_mul(cfg.async_io ? 2 : 1, bytes_per_sample),
@@ -211,9 +214,10 @@ MemoryEstimate host_owned(const config::PipelineConfig& cfg,
     const SizeType float_and_rows = saturating_mul(
         saturating_add(saturating_mul(2 * sizeof(float), nchans), 128),
         cfg.nsamps_gulp);
-    out.rfi_bytes = std::max(float_and_rows, rfi_scratch_bytes);
-    out.postprocess_bytes =
-        search::CandidatePostprocessPlan::estimate_memory(cfg.search);
+    out.rfi_bytes         = std::max(float_and_rows, rfi_scratch_bytes);
+    out.postprocess_bytes = saturating_add(
+        search::CandidatePostprocessPlan::estimate_memory(cfg.search),
+        cutout_bytes);
     return out;
 }
 
@@ -317,6 +321,10 @@ MemoryEstimate device_owned(const config::PipelineConfig& cfg,
         saturating_mul(saturating_mul(cell, nchans), gulp), scratch);
     out.rfi_bytes =
         saturating_add(rfi_tables, saturating_mul(rfi_per_sample, gulp));
+    if (cfg.cutout.enabled) {
+        out.postprocess_bytes = output::cutout::device_work_bytes(
+            cfg.cutout, nchans, cfg.search.subband_levels > 0);
+    }
     return out;
 }
 
@@ -359,9 +367,12 @@ MemoryEstimate gpu_host_estimate(const config::PipelineConfig& cfg,
                        per_cell));
     // dmt's host bytes (plan copies, result storage) and plan tables, from
     // the caller.
-    est.fdmt_bytes = engine_bytes;
-    est.postprocess_bytes =
-        search::CandidatePostprocessPlan::estimate_memory(cfg.search);
+    est.fdmt_bytes        = engine_bytes;
+    auto at_gulp          = cfg;
+    at_gulp.nsamps_gulp   = gulp;
+    est.postprocess_bytes = saturating_add(
+        search::CandidatePostprocessPlan::estimate_memory(cfg.search),
+        output::estimate_cutout_memory(at_gulp, source));
     const SizeType grows = saturating_add(est.input_bytes - fixed_input,
                                           est.rfi_bytes); // with the gulp
     const SizeType fixed =
@@ -615,7 +626,7 @@ private:
             m_threads);
         return host_owned(trial, m_nchans,
                           static_cast<SizeType>(m_source.bytes_per_sample()),
-                          rfi);
+                          rfi, output::estimate_cutout_memory(trial, m_source));
     }
 
     // Totals: frost's components with 10% headroom plus FDMTBoxcar's exact
@@ -659,6 +670,12 @@ private:
 };
 
 } // namespace
+
+SizeType engine::own_memory_bytes(const config::PipelineConfig& cfg,
+                                  const psrio::BlockSource& source,
+                                  SizeType gulp) {
+    return Planner(cfg, source, 0).owned(gulp);
+}
 
 SizeType floor_gulp(const config::PipelineConfig& cfg,
                     const psrio::BlockSource& source) {

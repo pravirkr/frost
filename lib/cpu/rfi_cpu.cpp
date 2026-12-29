@@ -638,6 +638,10 @@ RFICleaner::execute_normalized(std::span<const uint8_t> block,
     return m_impl->execute_normalized(block, nsamps);
 }
 
+void RFICleaner::skip_blocks(uint64_t count) noexcept {
+    m_impl->skip_blocks(count);
+}
+
 std::span<const uint8_t> RFICleaner::channel_mask() const {
     return m_impl->channel_mask();
 }

@@ -347,6 +347,10 @@ RfiDeviceOutput DeviceRfi::execute(std::span<const uint8_t> host,
     return m_impl->execute(host, stride, nsamps, block, stream);
 }
 
+void DeviceRfi::skip_blocks(uint64_t count) noexcept {
+    m_impl->skip_blocks(count);
+}
+
 dmt::DeviceSpan<float> DeviceRfi::input_float_buffer(SizeType block) {
     return m_impl->input_float_buffer(block);
 }

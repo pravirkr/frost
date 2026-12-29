@@ -4,6 +4,7 @@
 #include <vector>
 
 #include <frost/common/policies.hpp>
+#include <frost/output/cutout.hpp>
 
 namespace frost::pipeline {
 
@@ -50,6 +51,7 @@ struct RunProfile {
     double cluster_s      = 0.0;
     double dedup_s        = 0.0;
     double write_s        = 0.0;
+    double cutout_s       = 0.0; // storing recent data and cutting out
     double wall_s         = 0.0;
 
     // Resident capacities sampled at stage boundaries, plus planning bounds.
@@ -72,6 +74,8 @@ struct RunProfile {
     // FDMTBoxcar's searched planes, in its search order (one when the
     // search has no sub-bands).
     std::vector<PlaneProfile> planes;
+    // Cutouts of this beam; the times are those of all beams together.
+    output::CutoutStats cutouts;
     int threads = 1;
     float tsamp = 0.0F;
 };

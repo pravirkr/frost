@@ -156,6 +156,64 @@ struct OutputConfig {
     bool operator==(const OutputConfig&) const = default;
 };
 
+/** Files the cutout writer makes. */
+enum class CutoutLayout : uint8_t {
+    kConsolidated, // shards of many candidates, one row each
+    kPerCandidate, // one FETCH-style file per candidate
+};
+/** Pixel type of the cutout planes in the file. */
+enum class CutoutDtype : uint8_t { kFloat32, kFloat16 };
+/** DM axis of the DM-time plane. */
+enum class DmtSpan : uint8_t {
+    kZoomed, // the bow-tie around the candidate's DM
+    kFetch,  // 0 to twice the candidate's DM
+};
+/** Bands cut out for a candidate found in a sub-band. */
+enum class CutoutSubbandMode : uint8_t {
+    kBestFull, // its own band, and the full band as a third plane
+    kBest,     // its own band only
+    kFull,     // the full band only
+};
+
+// Cutouts of the candidates (`frost --cutouts`, `frost cutout`): dedispersed
+// frequency-time and DM-time planes in HDF5; see output/cutout.hpp.
+struct CutoutConfig {
+    bool enabled = false; // of the running search
+    // Directory of the cutout files; empty takes the output directory.
+    std::string output_dir;
+    CutoutLayout layout            = CutoutLayout::kConsolidated;
+    CutoutDtype dtype              = CutoutDtype::kFloat32;
+    DmtSpan dmt_span               = DmtSpan::kZoomed;
+    CutoutSubbandMode subband_mode = CutoutSubbandMode::kBestFull;
+    // kFetch only: gather every channel at every DM instead of using a
+    // coarser time bin for a long sweep. Slow.
+    bool dmt_exact = false;
+    // Plane shapes. FETCH reads 256 x 256.
+    SizeType ntime = 256;
+    SizeType nfreq = 256;
+    SizeType ndm   = 256;
+    // Candidates per consolidated file, a multiple of kChunk.
+    SizeType shard_size = 24576;
+    // Candidates cut out: S/N, DM, width and cluster member count. A dm_max,
+    // width_max or members_min of 0 sets no limit; width_max is in
+    // milliseconds.
+    float snr_min        = 0.0F;
+    double dm_min        = 0.0;
+    double dm_max        = 0.0;
+    double width_max     = 30.0;
+    SizeType members_min = 0;
+    // Running search: the brightest candidates cut out per gulp (0: all).
+    SizeType max_per_gulp = 0;
+    // Running search: host memory for the recent data of each beam, MiB;
+    // 0 sizes it for the slowest candidate the search can report.
+    SizeType ring_mib = 0;
+
+    // Candidates per HDF5 chunk, and per batch.
+    static constexpr SizeType kChunk           = 32;
+    static constexpr SizeType kMaxAxis         = 1024;
+    bool operator==(const CutoutConfig&) const = default;
+};
+
 struct PipelineConfig {
     InputConfig input;
     RfiConfig rfi;
@@ -163,6 +221,7 @@ struct PipelineConfig {
     SearchConfig search;
     OutputConfig output;
     BasebandConfig baseband;
+    CutoutConfig cutout;
     // MiB, applied to host RAM on CPU or device memory on GPU; 0 is automatic.
     SizeType memory_limit_mib = 0;
     SizeType nsamps_gulp      = 262144;
@@ -174,10 +233,10 @@ struct PipelineConfig {
     bool async_io = true;
 
     /** Loads a `PipelineConfig` from a TOML file (see the [input]/[device]/
-     * [rfi]/[rfi.<strategy>]/[dedisp]/[search]/[output]/[baseband] tables and
-     * the top-level nsamps_gulp/verbosity/async_io keys). Fields absent from
-     * the file keep their struct defaults above. Unknown keys
-     * and wrong-typed or negative values throw. */
+     * [rfi]/[rfi.<strategy>]/[dedisp]/[search]/[output]/[baseband]/[cutout]
+     * tables and the top-level nsamps_gulp/verbosity/async_io keys). Fields
+     * absent from the file keep their struct defaults above. Unknown keys and
+     * wrong-typed or negative values throw. */
     static PipelineConfig from_toml(const std::string& path);
     static PipelineConfig from_toml_string(std::string_view text);
 
@@ -222,6 +281,18 @@ std::string to_string(dmt::PeakFindingMode mode);
 /** Parse/format the clustering mode ("off", "chain", "seeded"). */
 search::ClusterMode cluster_mode_from_string(std::string_view s);
 std::string to_string(search::ClusterMode mode);
+
+/** Parse/format the cutout enums by their config names ("consolidated",
+ * "per-candidate"; "fp32", "fp16"; "zoomed", "fetch"; "best-full", "best",
+ * "full"). */
+CutoutLayout cutout_layout_from_string(std::string_view s);
+CutoutDtype cutout_dtype_from_string(std::string_view s);
+DmtSpan dmt_span_from_string(std::string_view s);
+CutoutSubbandMode cutout_subband_mode_from_string(std::string_view s);
+std::string to_string(CutoutLayout layout);
+std::string to_string(CutoutDtype dtype);
+std::string to_string(DmtSpan span);
+std::string to_string(CutoutSubbandMode mode);
 
 /** Parse/format the RFI enums by their config names ("neighbour", "mean",
  * "noise"; "off", "subtract", "zdot", "poly"). */

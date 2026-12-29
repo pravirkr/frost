@@ -9,7 +9,7 @@ namespace frost::pipeline {
 std::string format_run_profile(const RunProfile& profile) {
     const double output_s = profile.dedup_s + profile.write_s;
     const double staged   = profile.read_s + profile.rfi_s + profile.dedisp_s +
-                            profile.cluster_s + output_s;
+                            profile.cluster_s + output_s + profile.cutout_s;
     std::string out =
         fmt::format("{:<14}{:>10}{:>8}\n", "Stage", "Time (s)", "%");
     const auto stage = [&](std::string_view name, double seconds) {
@@ -21,6 +21,9 @@ std::string format_run_profile(const RunProfile& profile) {
     stage("search", profile.dedisp_s);
     stage("cluster", profile.cluster_s);
     stage("output", output_s);
+    if (profile.cutout_s > 0.0) {
+        stage("cutouts", profile.cutout_s);
+    }
     out += fmt::format("{:<14}{:>10.2f}\n", "total wall", profile.wall_s);
 
     if (profile.planes.size() > 1) {

@@ -288,12 +288,15 @@ TEST_CASE("frost --version prints the release and build revisions",
 
 TEST_CASE("the CLI reference documents exactly the options frost offers",
           "[cli][docs]") {
-    // The intensity options and the baseband subcommand's.
+    // The intensity options and those of the subcommands.
     auto help                = run_frost("--help");
     const auto baseband_help = run_frost("baseband --help");
     REQUIRE(help.status == 0);
     REQUIRE(baseband_help.status == 0);
     help.output += baseband_help.output;
+    const auto cutout_help = run_frost("cutout --help");
+    REQUIRE(cutout_help.status == 0);
+    help.output += cutout_help.output;
     std::ifstream file(FROST_CLI_REFERENCE);
     REQUIRE(file);
     const std::string reference((std::istreambuf_iterator<char>(file)),
@@ -613,4 +616,71 @@ TEST_CASE("frost checks --device and --device-id", "[device]") {
     CHECK_THAT(help.output, !ContainsSubstring("--dedisp-backend"));
     CHECK(run_frost("--dedisp-backend cpu").status != 0);
     CHECK_THAT(help.output, ContainsSubstring("--device-id"));
+}
+
+TEST_CASE("frost --cutouts and frost cutout write the same candidates",
+          "[cli][cutout]") {
+    const auto dir = frost::test::unique_temp_dir("cli_cutout");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nsamps      = 40000;
+    spec.foff        = -8.0; // a sweep much longer than the pulse
+    spec.noise_sigma = 6.0F;
+    const auto path  = frost::testing::write_fake_filterbank(
+        (dir / "obs.fil").string(), spec,
+        {{.start = 20000, .width = 8, .amplitude = 12.0F, .dm = 30.0F}});
+    const auto out    = (dir / "out").string();
+    const auto search = run_frost(
+        "--file " + path + " --output-dir " + out +
+        " --dm-max 60 --boxcar-max 64 --nsamps-gulp 8192 --provenance "
+        "--cutouts --cutout-dtype fp16");
+    INFO(search.output);
+    REQUIRE(search.status == 0);
+    CHECK_THAT(search.output, ContainsSubstring("cutout"));
+    CHECK(std::filesystem::exists(out + "/candidates_cutouts_0000.h5"));
+
+    const auto later = (dir / "later").string();
+    const auto again = run_frost("cutout --file " + path + " --cand " + out +
+                                 "/candidates.cand " + "--provenance-file " +
+                                 out + "/run.toml --output-dir " + later);
+    INFO(again.output);
+    CHECK(again.status == 0);
+    CHECK_THAT(again.output, ContainsSubstring("cut out to"));
+    CHECK(std::filesystem::exists(later + "/candidates_cutouts_0000.h5"));
+
+    // What the search excised is shown when asked.
+    const auto raw = run_frost(
+        "cutout --file " + path + " --cand " + out + "/candidates.cand " +
+        "--rfi-off --cutout-layout per-candidate --output-dir " + later +
+        "/raw");
+    INFO(raw.output);
+    CHECK(raw.status == 0);
+}
+
+TEST_CASE("help and version read no file", "[cli][robust]") {
+    CHECK(run_frost("--config none.toml --help").status == 0);
+    CHECK(run_frost("--config none.toml --version").status == 0);
+    const auto help = run_frost("cutout --provenance-file none.toml --help");
+    INFO(help.output);
+    CHECK(help.status == 0);
+    // Another command names the option it does not have, not the file.
+    const auto search = run_frost("--file a.fil --provenance-file none.toml");
+    CHECK(search.status != 0);
+    CHECK_THAT(search.output, ContainsSubstring("--provenance-file"));
+    CHECK_THAT(search.output, !ContainsSubstring("Cannot read"));
+}
+
+TEST_CASE("frost cutout refuses what it cannot use", "[cli][cutout]") {
+    CHECK(run_frost("cutout").status != 0);
+    CHECK(run_frost("cutout --file a.fil").status != 0);
+    CHECK(run_frost("cutout --file a.fil --cand b.cand --subband-levels 1")
+              .status != 0);
+    const auto before = run_frost("--dm-max 10 cutout --file a.fil --cand b");
+    CHECK(before.status != 0);
+    CHECK_THAT(before.output, ContainsSubstring("options go after `cutout`"));
+    const auto bad =
+        run_frost("cutout --file a.fil --cand b --cutout-dtype fp8");
+    CHECK(bad.status != 0);
+    // The other commands do not take its options.
+    CHECK(run_frost("--file a.fil --cand b.cand").status != 0);
+    CHECK(run_frost("baseband --cutouts").status != 0);
 }

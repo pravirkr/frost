@@ -28,6 +28,7 @@
 
 #include <frost/pipeline/input.hpp>
 
+#include "lib/internal/hdf5_lock.hpp"
 #include "lib/internal/prefetch.hpp"
 #ifdef FROST_ENABLE_GPU
 #include "lib/internal/psrfits_raw.hpp"
@@ -308,12 +309,17 @@ psrio::BlockSource open_reader(const config::InputConfig& input) {
 
     const std::vector<std::filesystem::path> paths(input.files.begin(),
                                                    input.files.end());
-    if (psrio::formats::fbh5::is_hdf5_filterbank(paths.front())) {
+    const auto is_hdf5 = [&] {
+        const std::scoped_lock lock(internal::hdf5_mutex());
+        return psrio::formats::fbh5::is_hdf5_filterbank(paths.front());
+    }();
+    if (is_hdf5) {
         if (paths.size() != 1) {
             throw std::invalid_argument(
                 "frost: an HDF5 filterbank is searched on its own, not "
                 "joined with other files");
         }
+        const std::scoped_lock lock(internal::hdf5_mutex());
         return psrio::BlockSource(
             psrio::formats::fbh5::FilterbankFile(paths.front(), input.beam));
     }
@@ -338,25 +344,86 @@ psrio::BlockSource open_input(const config::InputConfig& input) {
     return source;
 }
 
+double start_mjd(const psrio::BlockSource& source) {
+    constexpr double kUnixEpochMjd = 40587.0;
+    constexpr double kDaySeconds   = 86400.0;
+    const double header            = source.tstart();
+    if (header > 0.0 || source.utc_start() <= 0) {
+        return header;
+    }
+    return kUnixEpochMjd +
+           (static_cast<double>(source.utc_start()) / kDaySeconds);
+}
+
+psrio::formats::sigproc::FilterbankHeader
+observation_header(const psrio::BlockSource& source) {
+    auto out = psrio::sigproc_header_of(source);
+    if (const auto* file =
+            source.target<psrio::formats::fbh5::FilterbankFile>()) {
+        const auto& h     = file->header();
+        out.machine_id    = h.machine_id;
+        out.telescope_id  = h.telescope_id;
+        out.az_start      = h.az_start;
+        out.za_start      = h.za_start;
+        out.barycentric   = h.barycentric;
+        out.pulsarcentric = h.pulsarcentric;
+        out.ibeam         = h.ibeam;
+        out.nbeams        = static_cast<std::int32_t>(h.nbeams);
+    }
+    out.tstart = start_mjd(source);
+    return out;
+}
+
+bool detail::is_hdf5_source(const psrio::BlockSource& source) noexcept {
+    return source.target<psrio::formats::fbh5::FilterbankFile>() != nullptr;
+}
+
+namespace {
+// The start samples a reader visits: every block in turn, or the listed ones.
+class GulpSchedule {
+public:
+    explicit GulpSchedule(std::vector<SizeType> starts)
+        : m_starts(std::move(starts)) {}
+
+    // Moves `source` to the next block; false when the list is finished.
+    bool advance(psrio::BlockSource& source) {
+        if (m_starts.empty()) {
+            return true;
+        }
+        if (m_next == m_starts.size()) {
+            return false;
+        }
+        const auto start = m_starts[m_next++];
+        if (source.tell() != start) {
+            source.seek(start);
+        }
+        return true;
+    }
+
+private:
+    std::vector<SizeType> m_starts;
+    std::size_t m_next = 0;
+};
+} // namespace
+
 class GulpPrefetch::Impl {
 public:
     Impl(psrio::BlockSource& source,
          SizeType block,
          SizeType stride,
          bool async,
-         int threads)
+         int threads,
+         std::vector<SizeType> starts)
         : m_source(&source),
           m_block(block),
+          m_schedule(std::move(starts)),
+          m_hdf5(detail::is_hdf5_source(source)),
           m_bufs{std::vector<uint8_t>(block * stride),
                  std::vector<uint8_t>(async ? block * stride : 0)},
           m_driver(
               block,
               async,
-              [this](std::size_t slot) {
-                  return static_cast<SizeType>(m_source->read_block(
-                      m_block,
-                      std::as_writable_bytes(std::span(m_bufs[slot]))));
-              },
+              [this](std::size_t slot) { return read(slot); },
               std::max(threads, 1)) {}
 
     Gulp next() {
@@ -369,8 +436,24 @@ public:
     }
 
 private:
+    SizeType read(std::size_t slot) {
+        // Another beam's reader or the cutout writer may be in libhdf5.
+        std::unique_lock<std::recursive_mutex> lock(internal::hdf5_mutex(),
+                                                    std::defer_lock);
+        if (m_hdf5) {
+            lock.lock();
+        }
+        if (!m_schedule.advance(*m_source)) {
+            return 0;
+        }
+        return static_cast<SizeType>(m_source->read_block(
+            m_block, std::as_writable_bytes(std::span(m_bufs[slot]))));
+    }
+
     psrio::BlockSource* m_source = nullptr;
     SizeType m_block             = 0;
+    GulpSchedule m_schedule;
+    bool m_hdf5 = false;
     std::array<std::vector<uint8_t>, 2> m_bufs;
     // Destroyed first so the reader thread joins before m_bufs is freed.
     DoubleBufferPrefetch m_driver;
@@ -380,8 +463,10 @@ GulpPrefetch::GulpPrefetch(psrio::BlockSource& source,
                            SizeType block,
                            SizeType stride,
                            bool async,
-                           int threads)
-    : m_impl(std::make_unique<Impl>(source, block, stride, async, threads)) {}
+                           int threads,
+                           std::vector<SizeType> starts)
+    : m_impl(std::make_unique<Impl>(
+          source, block, stride, async, threads, std::move(starts))) {}
 
 GulpPrefetch::~GulpPrefetch()                                  = default;
 GulpPrefetch::GulpPrefetch(GulpPrefetch&&) noexcept            = default;
@@ -463,9 +548,11 @@ public:
          const psrio::formats::psrfits::RawLayout& layout,
          SizeType block,
          dmt::DeviceSpan<float> dest,
-         bool async)
+         bool async,
+         std::vector<SizeType> starts)
         : m_source(&source),
           m_block(block),
+          m_schedule(std::move(starts)),
           m_chunk_samples(detail::psrfits_raw_chunk_samples(layout, block)),
           m_dest(dest),
           m_async(async),
@@ -574,7 +661,10 @@ private:
     decode_block(std::span<psrio::formats::psrfits::RawCalibration> cals,
                  dmt::Stream stream,
                  double& read_s) {
-        SizeType total   = 0;
+        SizeType total = 0;
+        if (!m_schedule.advance(*m_source)) {
+            return total;
+        }
         int slot         = 0;
         const int nslots = static_cast<int>(cals.size());
         while (total < m_block) {
@@ -665,7 +755,8 @@ private:
 
     psrio::BlockSource* m_source = nullptr;
     SizeType m_block             = 0;
-    SizeType m_chunk_samples     = 0;
+    GulpSchedule m_schedule;
+    SizeType m_chunk_samples = 0;
     dmt::DeviceSpan<float> m_dest;
     bool m_async   = false;
     bool m_started = false;
@@ -690,9 +781,16 @@ RawPsrfitsPrefetch::RawPsrfitsPrefetch(
     const psrio::formats::psrfits::RawLayout& layout,
     SizeType block,
     dmt::DeviceSpan<float> dest,
-    bool async)
-    : m_impl(std::make_unique<Impl>(
-          source, backend, device_id, layout, block, dest, async)) {}
+    bool async,
+    std::vector<SizeType> starts)
+    : m_impl(std::make_unique<Impl>(source,
+                                    backend,
+                                    device_id,
+                                    layout,
+                                    block,
+                                    dest,
+                                    async,
+                                    std::move(starts))) {}
 
 RawPsrfitsPrefetch::~RawPsrfitsPrefetch()                             = default;
 RawPsrfitsPrefetch::RawPsrfitsPrefetch(RawPsrfitsPrefetch&&) noexcept = default;

@@ -26,6 +26,9 @@ struct CandidatePostprocessLayout {
     // -Wmissing-field-initializers.
     // NOLINTNEXTLINE(readability-redundant-member-init)
     std::vector<double> trial_dms{};
+    // Highest DM the search tries. No row can sit above it, so sub-band dedup
+    // never waits for one there. 0: unknown, no bound.
+    double dm_max = 0.0;
 };
 
 /** Plan-owned output, valid until the next execute(). All members of recent

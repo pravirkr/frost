@@ -120,7 +120,8 @@ public:
           m_dedup(cfg.cluster_mode) {
         if (m_layout.nchans < 2 || !is_positive_finite(m_layout.tsamp) ||
             !is_finite(m_layout.frequency_step) ||
-            m_layout.frequency_step == 0 || cfg.boxcar_max == 0) {
+            m_layout.frequency_step == 0 || cfg.boxcar_max == 0 ||
+            !is_finite(m_layout.dm_max) || m_layout.dm_max < 0.0) {
             throw std::invalid_argument(
                 "Invalid candidate post-processing layout");
         }
@@ -367,9 +368,13 @@ private:
         const double smear =
             m_cfg.cand_sep_dm_smear > 0.0 ? m_cfg.cand_sep_dm_smear : 1.0;
         const auto widest = static_cast<double>(m_cfg.boxcar_max);
-        const double dm_max =
-            g.dm + (smear * std::max(2.0, widest) *
-                    subband_dm_step(g.f_low, g.f_high, tsamp));
+        double dm_max     = g.dm + (smear * std::max(2.0, widest) *
+                                    subband_dm_step(g.f_low, g.f_high, tsamp));
+        if (m_layout.dm_max > 0.0) {
+            // A narrow band's DM step is large enough to put dm_max far
+            // above every trial, which would hold its rows to the end.
+            dm_max = std::min(dm_max, std::max(m_layout.dm_max, g.dm));
+        }
         const double shift = subband_time_shift_samples(
             dm_max, static_cast<float>(m_layout.f_bottom_mhz), g.f_low, tsamp);
         return static_cast<double>(g.samp_idx) + std::max(shift, 0.0) +

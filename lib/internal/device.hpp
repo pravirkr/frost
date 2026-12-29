@@ -127,6 +127,9 @@ public:
     RfiDeviceOutput
     execute_device(SizeType nsamps, SizeType block, dmt::Stream stream);
 
+    /** As RFICleaner::skip_blocks(). */
+    void skip_blocks(uint64_t count) noexcept;
+
     /** Calibrated channel-major float waterfall (FDMT order: `flip_chans`
      * must be `df < 0`), with masked channels and samples past
      * valid_nsamps zeroed. Matches `RFICleaner::execute_normalized`. The

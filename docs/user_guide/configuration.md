@@ -113,6 +113,26 @@ beam           = 0          # 1-based beam in file names; 0 = from the input
 per_gulp_files = false      # one <utc>_<beam>.cand per gulp
 provenance     = false      # write run.toml
 
+[cutout]                    # --cutouts and `frost cutout`
+enabled       = false       # cut candidates out during the search
+output_dir    = ""          # empty: output.output_dir
+layout        = "consolidated"  # consolidated | per-candidate
+dtype         = "fp32"      # fp32 | fp16
+dmt_span      = "zoomed"    # zoomed | fetch (0 to twice the DM)
+subband_mode  = "best-full" # best-full | best | full: bands cut out
+dmt_exact     = false       # every channel at every DM (slow; fetch only)
+ntime         = 256         # plane shapes, 16 to 1024
+nfreq         = 256
+ndm           = 256
+shard_size    = 24576       # candidates per file, a multiple of 32
+snr_min       = 0.0         # lowest S/N cut out
+dm_min        = 0.0         # DM range cut out; dm_max = 0 is no limit
+dm_max        = 0.0
+width_max     = 30.0        # widest pulse cut out, ms; 0 is no limit
+members_min   = 0           # smallest cluster cut out; 0 is no limit
+max_per_gulp  = 0           # brightest per gulp; 0 is all
+ring_mib      = 0           # recent data per beam, MiB; 0 is automatic
+
 [baseband]                  # read only by `frost baseband`
 # sideband   = "lower"      # required there: upper | lower
 # freq_range = [660.0, 942.0]  # MHz; absent keeps every subband

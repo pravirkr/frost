@@ -132,6 +132,7 @@ user_guide/configuration
 user_guide/rfi
 user_guide/search
 user_guide/candidates
+user_guide/cutouts
 user_guide/usage
 user_guide/gpu
 user_guide/baseband

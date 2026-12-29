@@ -8,6 +8,25 @@ the library API.
 
 ## [Unreleased]
 
+### Added
+
+- `--cutouts` writes a dedispersed frequency-time and DM-time plane of every
+  candidate up to 30 ms wide (`--cutout-width-max`, `0` for no limit;
+  `--cutout-members-min` also filters by cluster size) to HDF5 during the
+  search, and the full band as a third plane for sub-band searches.
+  `frost cutout` does the same afterwards from a `.cand` file. The files can
+  be read by FETCH; `--cutout-dtype fp16` halves their size and
+  `--cutout-layout per-candidate` writes one file per candidate. See the
+  Cutouts page of the user guide.
+- `run.toml` records the cutouts of a run as `cutout_*`.
+
+### Fixed
+
+- A sub-band search held the candidates of a narrow top band for a DM range
+  far beyond `--dm-max`, up to minutes on ultra-wide bands. They are now
+  written as soon as no other band can still report the same event.
+- `run.toml` gives the start MJD of a PSRDADA input, from its `UTC_START`.
+
 ## [0.3.0] - 2026-12-28
 
 ### Changed

@@ -17,11 +17,11 @@ include/frost/<domain>/*.hpp    installed public API, identical on CPU/CUDA/HIP
 lib/
   internal/                     all private C++ headers
   common/                       finiteness, version, configuration parsing and validation
-  output/                       candidate writer, provenance
+  output/                       candidate writer, cutouts, provenance
   pipeline/                     orchestration, DM/FDMT plans, input, memory, profile, benchmark
   search/                       clustering, merging, sub-band dedup
   prepare/                      shared RFI configuration, kill-file and host decisions
-  cpu/*.cpp                     CPU implementations (RFI, bandpass)
+  cpu/*.cpp                     CPU implementations (RFI, bandpass, cutouts)
   cuda/*_cuda.cu, *.cuh         CUDA/HIP implementations and toolkit helpers
 applications/
   frost.cpp                     the single CLI

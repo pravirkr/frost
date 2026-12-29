@@ -64,6 +64,7 @@ public:
                                               SizeType valid);
 
     SizeType memory_usage() const noexcept;
+    void skip_blocks(uint64_t count) noexcept { m_block_index += count; }
 
     std::span<const uint8_t> channel_mask() const { return m_mask; }
     std::span<const uint8_t> time_flags() const { return m_time_flags; }
