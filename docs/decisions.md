@@ -82,11 +82,12 @@ deliberate decision recorded here in the same change.
 - Non-finite input is rejected, never repaired.
 - Search-mode PSRFITS is always decoded to calibrated float32 Stokes I (never
   requantised inside frost), avoiding second-quantisation S/N loss and host
-  requantisation work. On CUDA and HIP, 8- and 16-bit time-major PSRFITS
-  streams raw stored bytes through a small pinned host chunk ring (`<= 2 x 64
-  MiB`) directly to the GPU and decodes on device into `DeviceRfi`'s float32
-  input buffer, overlapping gulp N+1 reads and decode with gulp N search;
-  1/2/4-bit and non-time-major layouts fall back to host float32 reads. On the
+  requantisation work. On CUDA and HIP, time-major search-mode PSRFITS (1-, 2-,
+  4-, 8-, and 16-bit) streams raw stored bytes through a small pinned host
+  chunk ring (`<= 2 x 64 MiB`) directly to the GPU and decodes on device into
+  `DeviceRfi`'s float32 input buffer, overlapping gulp N+1 reads and decode
+  with gulp N search; non-time-major layouts fall back to host float32 reads.
+  On the
   CPU, the PSRFITS reader thread stays on 1 OpenMP thread (multi-thread
   `pread` regresses on KVM nodes while 1 thread saturates storage). Users who
   want an 8-bit or lower-bit search of PSRFITS requantise it first with
@@ -106,10 +107,17 @@ deliberate decision recorded here in the same change.
   whatever their S/N. The engine's capacities, which keep the brightest,
   bound a candidate storm.
 - Within a plane, candidates are clustered friends-of-friends on time, DM
-  trial and width, with a physical DM tolerance
+  trial and width (`cand_sep_filter` defaults to 6 so off-DM smeared wings of
+  bright narrow pulses stay in one cluster), with a physical DM tolerance
   `cand_sep_dm_smear * widest_width * dm_step(band)`, then a seeded pass
   lets bright clusters absorb weaker DM wings. Members must share plane and
-  channel extent.
+  channel extent. When a cluster's winner is broad, cluster-level
+  narrow-excess rescue emits the brightest much-narrower member whose S/N
+  exceeds `2 * snr_wide * sqrt(w_narrow / w_wide) + max(detect_thresh, 6)` so
+  a narrow burst inside broad RFI is not lost. In sub-band dedup, a narrower
+  sub-band may be at most one width step wider than its containing band, and
+  group-level narrow-excess rescue likewise protects narrower bursts whose
+  strongest group member is broad sub-band RFI.
 - Every member of an unfinished group is kept across gulps, bounded by
   `max_pending_candidates`; overflow is an error.
 - One setting, `cluster_mode`, selects how both passes group: `chain` (the
@@ -159,8 +167,27 @@ deliberate decision recorded here in the same change.
   fewer than 25% unmasked channels in a gulp are skipped before clustering so
   narrow zap-edge slivers do not emit single-channel artefacts; full-band
   depth 0 is never skipped.
-- `.cand` files have 23 tab-separated columns; the first nine follow the
-  common single-pulse layout.
+- Cutouts are selected by S/N, DM, width and member count, and by the limit
+  per gulp in a running search. Suppressing weaker off-DM echoes of brighter
+  candidates from the `.cand` columns alone was tried and removed: without the
+  data, such a rule cannot bound the S/N of echoes of concentrated-spectrum
+  RFI without risking real bursts.
+- Static channel zaps (`zap_chans`, `zap_freqs`, `--kill-file`) are forwarded
+  to `dmt::plans::generate_dm_grid()` as `kill_mask` in ascending frequency
+  order (when at least two channels remain active) so edge zaps reduce DM
+  trials automatically.
+- `.cand` files default to 23 tab-separated columns without a header; the
+  first nine follow the common single-pulse layout. `--cand-format extended`
+  (`output.cand_format = "extended"`) is an opt-in 27-column layout with a `#`
+  header adding `mjd_top`, `width_s`, `bw_best_mhz` and `subband_level`.
+- Offline multi-beam coincidencing (`frost coincide`, `search::coincide_beams`)
+  reuses `search::are_coincident` across overlapping frequency bands without
+  cross-beam dispersion-delay shifts, leaving same-beam rows unmerged unless
+  bridged by another beam, and flags events seen in more than `--max-beams`
+  beams as RFI.
+- Time/frequency downsampling is deliberately left upstream (e.g. `digifil` in
+  offline and real-time pipelines) rather than adding a downsampling stage to
+  frost.
 
 ## Cutouts
 
@@ -190,8 +217,17 @@ deliberate decision recorded here in the same change.
   on a GPU: tens of seconds of a wide band do not fit beside the search on the
   device. This is the one exception to blocks staying on the device. The
   codes come down through a fixed pair of page-locked buffers; the first stage
-  runs on the host and the rest on the device. The ring is sized for the
-  slowest candidate the search can report.
+  runs on the host and the rest on the device. Float waterfalls are quantised
+  into the online cutout ring with zero-mean uniform RPDF dithering keyed on
+  `(channel, sample)` (bit-identical on CPU and GPU) so coarsely quantised
+  inputs do not accumulate coherent rounding bias across wide pulses. The ring
+  is sized for the slowest candidate the search can report.
+- Both online and offline cutouts record `data_zerodm_time` (`(N, ntime)` in
+  consolidated shards, `(ntime,)` per candidate): the pre-zero-DM,
+  pre-excision clipped band-mean time series captured from `RFICleaner` /
+  `DeviceRfi` in a 1-channel host ring with the same time pyramid and aligned
+  to `data_freq_time`, so broadband zero-DM RFI removed from the planes remains
+  visible in `frost-plot` and `frost-view`.
 - `frost cutout` keeps float data, on the device for a GPU run, and reads the
   input once. It cleans whole gulps at the search's gulp boundaries, so masks
   and replaced samples are the search's.
@@ -358,15 +394,15 @@ deliberate decision recorded here in the same change.
   `cuda` and `hip`, `nthreads` is ignored and fixed to `1` (values above `1`
   are clamped and logged) so GPU cluster jobs need only one CPU core; on
   `cpu`, `device_id` is ignored and OpenMP loops use `nthreads`.
-- Several beams of one observation run in one process as one `Pipeline`
-  per beam (`MultiBeamPipeline`, `--beam-files`): one device, the memory
-  pool split evenly, one gulp length. On a GPU backend (or CPU with
-  `nthreads == 1`), beams run sequentially in turn on a single host thread
-  so GPU jobs stay on one CPU core; on multi-core CPU runs, `nthreads` is
-  split across beams without exceeding it. Each beam's candidates equal
-  those of a run of its own; each beam has its own engine, and no state is
-  shared between them (dmt's `BeamState`, which lets one engine serve several
-  beams, is not used).
+- Several beams of one observation run in one process (`MultiBeamPipeline`,
+  `--beam-files`, repeated `-k`) sharing one `FDMTBoxcar` engine on the
+  selected device through dmt's `BeamState` (`kDevice` on GPUs, `kHost` on
+  CPUs), with one common gulp length and per-beam RFI, input and
+  post-processing. Beams run sequentially in turn on every backend (using
+  all `nthreads` on CPU and 1 host thread on GPU). Each beam's candidates
+  equal those of a run of its own. (If a library caller passes heterogeneous
+  per-beam search plans, `MultiBeamPipeline` falls back to independent
+  engines.)
 - Device RFI parity with `RFICleaner::execute_normalized` (the CPU
   pipeline's path, which cleans in float): identical channel masks, time
   flags and counts, normalized output within `kFloatFillAbsTol`, and the

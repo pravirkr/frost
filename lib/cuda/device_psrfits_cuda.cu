@@ -34,6 +34,7 @@ struct DecodeParams {
     int pol0;
     size_t sample_bytes;
     float zero;
+    float two_bit[4];
     int nbits;
     int sum;
     int signint;
@@ -54,6 +55,19 @@ find_segment(const RawSegment* segments, int nseg, uint64_t sample) {
         }
     }
     return lo;
+}
+
+__device__ inline float
+load_packed(const uint8_t* ptr, int c, int nbits, const float* two_bit) {
+    const unsigned bits  = static_cast<unsigned>(nbits);
+    const unsigned spb   = 8U / bits;
+    const unsigned mask  = (1U << bits) - 1U;
+    const unsigned uchan = static_cast<unsigned>(c);
+    const unsigned byte  = ptr[uchan / spb];
+    const unsigned field = uchan % spb;
+    const unsigned shift = (spb - 1U - field) * bits;
+    const unsigned digit = (byte >> shift) & mask;
+    return nbits == 2 ? two_bit[digit] : static_cast<float>(digit);
 }
 
 __device__ inline float load_u8(const uint8_t* ptr, int c, int signint) {
@@ -81,15 +95,22 @@ __global__ void decode_psrfits_kernel(DecodeParams p) {
     if (c >= p.nchan) {
         return;
     }
-    const size_t bytes_per_val = static_cast<size_t>(p.nbits / 8);
-    const size_t chan_bytes    = static_cast<size_t>(p.nchan) * bytes_per_val;
+    const size_t chan_bytes =
+        p.nbits < 8
+            ? (static_cast<size_t>(p.nchan) / static_cast<size_t>(8 / p.nbits))
+            : (static_cast<size_t>(p.nchan) * static_cast<size_t>(p.nbits / 8));
     const uint8_t* first  = p.raw + (static_cast<size_t>(s) * p.sample_bytes) +
                             (static_cast<size_t>(p.pol0) * chan_bytes);
     const uint8_t* second = first + chan_bytes;
 
     float v0 = 0.0F;
     float v1 = 0.0F;
-    if (p.nbits == 8) {
+    if (p.nbits < 8) {
+        v0 = load_packed(first, c, p.nbits, p.two_bit);
+        if (p.sum != 0) {
+            v1 = load_packed(second, c, p.nbits, p.two_bit);
+        }
+    } else if (p.nbits == 8) {
         v0 = load_u8(first, c, p.signint);
         if (p.sum != 0) {
             v1 = load_u8(second, c, p.signint);
@@ -108,15 +129,16 @@ __global__ void decode_psrfits_kernel(DecodeParams p) {
         const size_t nchan_sz = static_cast<size_t>(p.nchan);
         const size_t per_row  = static_cast<size_t>(p.npol) * nchan_sz;
         const size_t base     = static_cast<size_t>(seg) * per_row;
+        const bool sub_zero   = (p.nbits == 1 || p.nbits == 4 || p.nbits == 8);
         const size_t i0 = base + (static_cast<size_t>(p.pol0) * nchan_sz) +
                           static_cast<size_t>(c);
-        const float z0  = p.nbits == 8 ? (v0 - p.zero) : v0;
+        const float z0  = sub_zero ? (v0 - p.zero) : v0;
         value           = (z0 * p.scales[i0]) + p.offsets[i0];
         if (p.sum != 0) {
             const size_t i1 = base +
                               (static_cast<size_t>(p.pol0 + 1) * nchan_sz) +
                               static_cast<size_t>(c);
-            const float z1  = p.nbits == 8 ? (v1 - p.zero) : v1;
+            const float z1  = sub_zero ? (v1 - p.zero) : v1;
             value += (z1 * p.scales[i1]) + p.offsets[i1];
         }
         value *= p.weights[(static_cast<size_t>(seg) * nchan_sz) +
@@ -149,12 +171,26 @@ public:
         if (device_id < 0) {
             throw std::invalid_argument("DevicePsrfitsDecoder: device_id < 0");
         }
-        if ((layout.nbits != 8 && layout.nbits != 16) || layout.nchan == 0 ||
+        const bool valid_bits = layout.nbits == 1 || layout.nbits == 2 ||
+                                layout.nbits == 4 || layout.nbits == 8 ||
+                                layout.nbits == 16;
+        std::uint64_t expected_sample_bytes = 0;
+        bool valid_packed_nchan             = true;
+        if (valid_bits) {
+            if (layout.nbits < 8) {
+                const auto spb = 8U / static_cast<std::uint64_t>(layout.nbits);
+                valid_packed_nchan    = (layout.nchan % spb) == 0U;
+                expected_sample_bytes = layout.npol * (layout.nchan / spb);
+            } else {
+                expected_sample_bytes =
+                    layout.npol * layout.nchan *
+                    static_cast<std::uint64_t>(layout.nbits / 8);
+            }
+        }
+        if (!valid_bits || !valid_packed_nchan || layout.nchan == 0 ||
             layout.npol == 0 || layout.pol0 >= layout.npol ||
             (layout.sum && layout.pol0 + 1U >= layout.npol) ||
-            layout.sample_bytes !=
-                layout.npol * layout.nchan *
-                    static_cast<std::uint64_t>(layout.nbits / 8)) {
+            layout.sample_bytes != expected_sample_bytes) {
             throw std::invalid_argument(
                 "DevicePsrfitsDecoder: invalid PSRFITS RawLayout");
         }
@@ -354,18 +390,22 @@ public:
         m_slot_recorded[slot] = true;
 
         DecodeParams params{};
-        params.raw           = d_raw;
-        params.segments      = d_seg;
-        params.scales        = d_scl;
-        params.offsets       = d_off;
-        params.weights       = d_wts;
-        params.out           = dest.data() + (sample_offset * nchan);
-        params.nseg          = static_cast<int>(nseg);
-        params.nchan         = static_cast<int>(m_layout.nchan);
-        params.npol          = static_cast<int>(m_layout.npol);
-        params.pol0          = static_cast<int>(m_layout.pol0);
-        params.sample_bytes  = static_cast<size_t>(m_layout.sample_bytes);
-        params.zero          = m_layout.zero;
+        params.raw          = d_raw;
+        params.segments     = d_seg;
+        params.scales       = d_scl;
+        params.offsets      = d_off;
+        params.weights      = d_wts;
+        params.out          = dest.data() + (sample_offset * nchan);
+        params.nseg         = static_cast<int>(nseg);
+        params.nchan        = static_cast<int>(m_layout.nchan);
+        params.npol         = static_cast<int>(m_layout.npol);
+        params.pol0         = static_cast<int>(m_layout.pol0);
+        params.sample_bytes = static_cast<size_t>(m_layout.sample_bytes);
+        params.zero         = m_layout.zero;
+        for (int i = 0; i < 4; ++i) {
+            params.two_bit[i] =
+                psrio::formats::psrfits::kTwoBit[static_cast<std::size_t>(i)];
+        }
         params.nbits         = m_layout.nbits;
         params.sum           = m_layout.sum ? 1 : 0;
         params.signint       = m_layout.signint ? 1 : 0;

@@ -4,6 +4,7 @@
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -116,6 +117,14 @@ bool on_same_curve(const Giant& a,
     const Giant& wide   = span_a > span_b ? a : b;
     const Giant& narrow = span_a > span_b ? b : a;
     if (abs_diff(wide.filter_idx, narrow.filter_idx) > tol.filter_tol) {
+        return false;
+    }
+    // A single pulse is not markedly wider in a narrower sub-band than in its
+    // containing band (dispersion smearing is smaller there, and scattering
+    // rarely adds more than one width octave). Blocking larger upward jumps
+    // stops broad sub-band RFI from linking onto narrow full-band bursts when
+    // filter_tol is wide for Pass-1 DM wings.
+    if (narrow.filter_idx > wide.filter_idx + 1) {
         return false;
     }
     const double step = subband_dm_step(narrow.f_low, narrow.f_high, tsamp);
@@ -289,6 +298,7 @@ std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
         CandidateLocation best_location;
         std::set<std::pair<SizeType, SizeType>> extents;
         SizeType max_extents = 1; // of a member that is itself a merged row
+        std::vector<SizeType> indices;
     };
     std::map<SizeType, Group> best;
     for (SizeType i = 0; i < n; ++i) {
@@ -303,6 +313,7 @@ std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
             cand.has_best_extent() ? cand.best_chan_end : cand.chan_end;
         group.extents.emplace(cand.chan_begin, cand.chan_end);
         group.max_extents = std::max(group.max_extents, cand.n_extents);
+        group.indices.push_back(i);
         if (inserted) {
             group.winner        = cand;
             group.best_snr      = cand_best;
@@ -324,16 +335,137 @@ std::vector<Giant> SubbandDedupPlan::merge(std::span<const Giant> candidates,
         }
     }
 
+    const auto build_row = [&](const std::vector<SizeType>& indices,
+                               SizeType exclude_idx) {
+        Giant winner;
+        float best_snr      = 0.0F;
+        SizeType best_begin = 0;
+        SizeType best_end   = 0;
+        CandidateLocation best_location;
+        std::set<std::pair<SizeType, SizeType>> extents;
+        SizeType max_extents = 1;
+        bool first           = true;
+        for (const SizeType idx : indices) {
+            if (idx == exclude_idx) {
+                continue;
+            }
+            const auto& cand      = candidates[idx];
+            const float cand_best = cand.best_snr();
+            const SizeType cand_b =
+                cand.has_best_extent() ? cand.best_chan_begin : cand.chan_begin;
+            const SizeType cand_e =
+                cand.has_best_extent() ? cand.best_chan_end : cand.chan_end;
+            extents.emplace(cand.chan_begin, cand.chan_end);
+            max_extents = std::max(max_extents, cand.n_extents);
+            if (first) {
+                winner        = cand;
+                best_snr      = cand_best;
+                best_begin    = cand_b;
+                best_end      = cand_e;
+                best_location = cand.strongest_location();
+                first         = false;
+                continue;
+            }
+            const auto members_sum = winner.members + cand.members;
+            if (wider_extent(cand, winner)) {
+                winner = cand;
+            }
+            winner.members = members_sum;
+            if (cand_best > best_snr) {
+                best_snr      = cand_best;
+                best_begin    = cand_b;
+                best_end      = cand_e;
+                best_location = cand.strongest_location();
+            }
+        }
+        Giant out           = winner;
+        out.n_extents       = std::max(extents.size(), max_extents);
+        out.snr_best        = best_snr;
+        out.best_chan_begin = best_begin;
+        out.best_chan_end   = best_end;
+        out.location_best   = best_location;
+        return out;
+    };
+
     std::vector<Giant> merged;
     merged.reserve(best.size());
     for (auto& [label, group] : best) {
-        Giant out           = group.winner;
-        out.n_extents       = std::max(group.extents.size(), group.max_extents);
-        out.snr_best        = group.best_snr;
-        out.best_chan_begin = group.best_begin;
-        out.best_chan_end   = group.best_end;
-        out.location_best   = group.best_location;
-        merged.push_back(out);
+        // If a broad member won best_location, rescue the brightest much
+        // narrower member whose S/N exceeds what that broad peak could
+        // produce across its channel and width overlap.
+        bool found_rescue    = false;
+        SizeType rescued_idx = 0;
+        const SizeType w_best =
+            std::max<SizeType>(group.best_location.filter_width, 1);
+        if (w_best >= 4 && group.indices.size() > 1) {
+            const SizeType span_best =
+                group.best_end >= group.best_begin
+                    ? (group.best_end - group.best_begin) + 1
+                    : 1;
+            for (const SizeType idx : group.indices) {
+                const Giant& m     = candidates[idx];
+                const auto loc_m   = m.strongest_location();
+                const SizeType w_m = std::max<SizeType>(loc_m.filter_width, 1);
+                if (4 * w_m > w_best) {
+                    continue;
+                }
+                const SizeType cb_m =
+                    m.has_best_extent() ? m.best_chan_begin : m.chan_begin;
+                const SizeType ce_m =
+                    m.has_best_extent() ? m.best_chan_end : m.chan_end;
+                const SizeType span_m = ce_m >= cb_m ? (ce_m - cb_m) + 1 : 1;
+                // Only dilute when `best` is narrower in frequency than `m` (a
+                // narrow-band peak cannot illuminate channels outside its own
+                // band). When `m` is narrower in frequency than `best`, a steep
+                // spectrum can concentrate flux in `m`, so do not penalise it.
+                const double band_ratio = span_best < span_m
+                                              ? static_cast<double>(span_best) /
+                                                    static_cast<double>(span_m)
+                                              : 1.0;
+                const double width_ratio =
+                    static_cast<double>(w_m) / static_cast<double>(w_best);
+                const double expected = static_cast<double>(group.best_snr) *
+                                        std::sqrt(band_ratio * width_ratio);
+                constexpr double kNarrowRescueFloor = 6.0;
+                if (static_cast<double>(m.best_snr()) <=
+                    (kSnrConsistencyFactor * expected) + kNarrowRescueFloor) {
+                    continue;
+                }
+                const auto better = [&]() noexcept {
+                    const Giant& rescued = candidates[rescued_idx];
+                    if (m.best_snr() != rescued.best_snr()) {
+                        return m.best_snr() > rescued.best_snr();
+                    }
+                    const SizeType r_span = channel_span(rescued);
+                    const SizeType m_span = channel_span(m);
+                    if (m_span != r_span) {
+                        return m_span > r_span;
+                    }
+                    return std::tie(m.samp_idx, m.dm_idx, m.filter_idx) <
+                           std::tie(rescued.samp_idx, rescued.dm_idx,
+                                    rescued.filter_idx);
+                };
+                if (!found_rescue || better()) {
+                    rescued_idx  = idx;
+                    found_rescue = true;
+                }
+            }
+        }
+        if (found_rescue) {
+            // Rebuild the primary row without the rescued member so the same
+            // detection is never emitted twice and member/extent counts stay
+            // exact.
+            merged.push_back(build_row(group.indices, rescued_idx));
+            merged.push_back(candidates[rescued_idx]);
+        } else {
+            Giant out     = group.winner;
+            out.n_extents = std::max(group.extents.size(), group.max_extents);
+            out.snr_best  = group.best_snr;
+            out.best_chan_begin = group.best_begin;
+            out.best_chan_end   = group.best_end;
+            out.location_best   = group.best_location;
+            merged.push_back(out);
+        }
     }
     return merged;
 }

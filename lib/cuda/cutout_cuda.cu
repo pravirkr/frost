@@ -116,8 +116,8 @@ __device__ const Job& find_job(const Job* jobs, int njobs, int64_t task) {
     return jobs[lo];
 }
 
-__device__ float significance(float sum, uint32_t count) {
-    const float z = sum / sqrtf(static_cast<float>(count == 0 ? 1U : count));
+__device__ float significance(float sum, uint64_t count) {
+    const float z = sum / sqrtf(static_cast<float>(count == 0 ? 1ULL : count));
     return count == 0 ? kNoData : z;
 }
 
@@ -240,7 +240,7 @@ __global__ void row_kernel(const RowJob* jobs,
     const int64_t capacity = ring.capacity[job.level];
     const Window* window   = windows + job.first_window;
     float sum              = 0.0F;
-    uint32_t count         = 0;
+    uint64_t count         = 0;
     for (int c = first; c < last; ++c) {
         const Window w   = window[c];
         const int64_t at = (job.chan_lo + static_cast<int64_t>(c)) * capacity;
@@ -267,12 +267,12 @@ __global__ void row_kernel(const RowJob* jobs,
         const uint32_t weight =
             job.weighted ? row_weight(row, c, job.nrows, job.nchan) : 1U;
         sum += static_cast<float>(weight) * acc;
-        count += weight * weight * num;
+        count += static_cast<uint64_t>(weight) * weight * num;
     }
     const int64_t cell = (static_cast<int64_t>(row) * job.ntime) + t;
     if (job.count != nullptr) {
         job.sum[cell]   = sum;
-        job.count[cell] = count;
+        job.count[cell] = static_cast<uint32_t>(count);
     } else {
         job.sum[cell] = significance(sum, count);
     }
@@ -412,11 +412,19 @@ __global__ void normalise_kernel(const NormJob* jobs) {
     }
 }
 
-__global__ void quantise_kernel(const float* in, uint8_t* out, int64_t n) {
+__global__ void quantise_kernel(const float* in,
+                                uint8_t* out,
+                                int64_t n,
+                                uint64_t first_chan,
+                                uint64_t stride,
+                                uint64_t push_start) {
     const int64_t i =
         (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
     if (i < n) {
-        out[i] = prepare::codes::quantise(in[i]);
+        const auto row = static_cast<uint64_t>(i) / stride;
+        const auto col = static_cast<uint64_t>(i) % stride;
+        out[i] = prepare::codes::quantise_dithered(in[i], first_chan + row,
+                                                   push_start + col);
     }
 }
 
@@ -548,6 +556,9 @@ public:
                          const RingClock& clock,
                          std::span<const DeviceItem> items,
                          Batch& out) {
+        if (items.empty()) {
+            return {};
+        }
         FROST_CUDA_CHECK(cudaSetDevice(m_device));
         StageSeconds spent;
         auto t = Clock::now();
@@ -562,6 +573,10 @@ public:
 
     std::span<const Staging> staging(std::span<const Band> bands,
                                      std::span<const DeviceItem> items) {
+        if (items.empty()) {
+            m_views.clear();
+            return m_views;
+        }
         FROST_CUDA_CHECK(cudaSetDevice(m_device));
         prepare(bands, items);
         const auto ft  = m_cfg.nfreq * m_cfg.ntime;
@@ -590,6 +605,9 @@ public:
     StageSeconds execute_staged(std::span<const Band> bands,
                                 std::span<const DeviceItem> items,
                                 Batch& out) {
+        if (items.empty()) {
+            return {};
+        }
         FROST_CUDA_CHECK(cudaSetDevice(m_device));
         StageSeconds spent;
         const auto t     = Clock::now();
@@ -1028,9 +1046,11 @@ public:
             if constexpr (std::is_same_v<T, float>) {
                 gpu::fit(m_codes, cells);
                 quantise_kernel<<<static_cast<unsigned>(tiles(n)), kTile, 0,
-                                  queue>>>(waterfall.data() + (first * stride),
-                                           gpu::raw(m_codes),
-                                           static_cast<int64_t>(n));
+                                  queue>>>(
+                    waterfall.data() + (first * stride), gpu::raw(m_codes),
+                    static_cast<int64_t>(n), static_cast<uint64_t>(first),
+                    static_cast<uint64_t>(stride),
+                    static_cast<uint64_t>(ring.push_start));
                 FROST_CUDA_CHECK(cudaGetLastError());
                 from = gpu::raw(m_codes);
             } else {

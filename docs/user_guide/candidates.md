@@ -9,21 +9,25 @@ row per event, in two passes:
 1. **Clustering within each plane.** Detections are grouped
    friends-of-friends: two belong together when they are within
    `cand_sep_time` samples (default 3), `cand_sep_filter` width trials
-   (default 3) and `cand_sep_dm` DM trials (default 200) of each other.
+   (default 6) and `cand_sep_dm` DM trials (default 200) of each other.
    Beyond adjacent DM trials, they must also be within
    `cand_sep_dm_smear` (default 8) boxcar widths of dispersive smearing in
    DM. This physical tolerance keeps a fine DM grid from joining unrelated
    events. A second pass lets a bright cluster absorb weaker clusters on its
    DM wings. Each cluster is written as its brightest detection, with
-   `members` counting the detections it holds.
+   `members` counting the detections it holds; when that winner is broad
+   and a much narrower member exceeds what the broad peak could produce by
+   the detection threshold, that narrow member is also kept as its own row.
 2. **Merging sub-bands.** With `--subband-levels` above 0, rows from
    different planes are merged when their bands nest and they line up on
-   one dispersion curve in time, DM and width. Each sub-band's times refer
-   to its own lowest frequency, so they are shifted to the wider band's
-   before comparing, at any DM between the two rows' DMs: a burst whose
-   emission in part of the band fits a slightly different DM still merges.
-   The row keeps the widest band's coordinates and adds those of the
-   strongest member.
+   one dispersion curve in time, DM and width (a narrower sub-band can be
+   at most one width step wider than its containing band). Each sub-band's
+   times refer to its own lowest frequency, so they are shifted to the
+   wider band's before comparing, at any DM between the two rows' DMs: a
+   burst whose emission in part of the band fits a slightly different DM
+   still merges. The row keeps the widest band's coordinates and adds those
+   of the strongest member; as in Pass 1, a much narrower member with
+   excess S/N over a broad strongest member is also kept.
 
 A narrow-band row that matches two wide-band rows joins them into one. This
 keeps the row count low, but a weak event close to a bright one in time and
@@ -144,7 +148,44 @@ DM wing, far from the pulse's own DM.
 the matched filter's window, at the pulse's arrival at the bottom edge of
 the searched band. To convert it to an absolute time, add `time` to the
 observation's start time, which `--provenance` records in `run.toml`
-(`input.start_mjd`). The `.cand` file itself has no absolute time column.
+(`input.start_mjd`).
+
+### Extended `.cand` format
+
+With `--cand-format extended` (or `output.cand_format = "extended"`), frost
+writes a `#`-prefixed tab-separated header line and appends four derived
+columns after column 23:
+
+| # | Column | Meaning |
+|---|---|---|
+| 24 | `mjd_top` | Top-of-band MJD of the strongest member's pulse centre (`0` if start MJD is unavailable) |
+| 25 | `width_s` | Strongest member's boxcar width in seconds (`width_best * tsamp`) |
+| 26 | `bw_best_mhz` | Strongest member's bandwidth in MHz (`f_high_best - f_low_best`) |
+| 27 | `subband_level` | Sub-band tree depth (`0` full band, `1` half, `2` quarter, `255` unknown) |
+
+`frost cutout` and `frost coincide` accept both standard (23-column) and
+extended (27-column) `.cand` files.
+
+## Multi-beam coincidencing
+
+`frost coincide` merges `.cand` files from two or more beams of an
+observation, groups detections that overlap in frequency and satisfy the
+coincidence predicate (`search::are_coincident`), and flags events seen in
+more than `--max-beams` distinct beams (default 3) as RFI. Candidate times
+are compared as recorded (without cross-beam dispersion-delay shifting):
+in sub-band searches each row is timed at its own band's bottom edge, so
+detections of the same event in different sub-bands with different lower
+edges will not match when their dispersion offset exceeds the time
+tolerance.
+
+It writes `<output-dir>/coincident.cand` with a `#` header containing the
+23 standard columns of the brightest beam's detection followed by four
+coincidence columns: `beam_id` (0-based brightest beam), `nbeams` (distinct
+beam count), `rfi` (`0` or `1`), and `beams` (comma-separated sorted beam
+indices). By default RFI-flagged events are omitted from `coincident.cand`;
+pass `--keep-rfi` to retain them. Pass `--write-per-beam` to also write
+filtered standard 23-column `beam_BB_<stem>.coinc.cand` files for each
+beam, which can be fed directly into `frost cutout`.
 
 ## Reading the file
 

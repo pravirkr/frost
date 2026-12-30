@@ -152,11 +152,12 @@ endif()
 # 3. Header-only CPM dependencies (build-time only)
 # -----------------------------------------------------------------------
 
-# psrio shares fmt and the GCC 11 baseline with dmt. Pinned to v0.7.6
+# psrio shares fmt and the GCC 11 baseline with dmt. Pinned to v0.7.7
 # (GUPPI RAW baseband streaming, multi-bank stitching, channel selection,
-# raw PSRFITS read_raw()/RawCalibration streaming and ReadAhead meta_cell).
-set(FROST_PSRIO_REVISION v0.7.6)
-set(FROST_PSRIO_VERSION 0.7.6)
+# raw 1/2/4/8/16-bit PSRFITS read_raw()/RawCalibration streaming and ReadAhead
+# meta_cell).
+set(FROST_PSRIO_REVISION v0.7.7)
+set(FROST_PSRIO_VERSION 0.7.7)
 CPMAddPackage(
   NAME psrio
   VERSION ${FROST_PSRIO_VERSION}

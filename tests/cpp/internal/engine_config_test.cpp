@@ -53,6 +53,21 @@ TEST_CASE("a GPU engine runs one host thread and the CPU its device 0",
     CHECK(effective_threads(cfg) == 1);
 }
 
+TEST_CASE("only beams on one device share its memory", "[config][multibeam]") {
+    using frost::pipeline::engine::beams_in_pool;
+    std::vector<frost::config::PipelineConfig> beams(3);
+    beams[1].dedisp.device_id = 1;
+    for (SizeType k = 0; k < beams.size(); ++k) {
+        CHECK(beams_in_pool(beams, k) == 3); // host memory, whatever the id
+    }
+    for (auto& beam : beams) {
+        beam.dedisp.device = dmt::Backend::kCUDA;
+    }
+    CHECK(beams_in_pool(beams, 0) == 2);
+    CHECK(beams_in_pool(beams, 1) == 1);
+    CHECK(beams_in_pool(beams, 2) == 2);
+}
+
 TEST_CASE("the FDMT kill mask runs low frequency first", "[rfi]") {
     using frost::pipeline::engine::fdmt_kill_mask;
     const std::vector<uint8_t> mask{0, 1, 1};

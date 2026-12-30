@@ -20,6 +20,7 @@
 
 #include <frost/common/config.hpp>
 #include <frost/pipeline/dedisp.hpp>
+#include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/profile.hpp>
 #include <frost/search/candidate.hpp>
 
@@ -37,6 +38,36 @@ SizeType memory_pool_bytes(const config::PipelineConfig& cfg,
 SizeType own_memory_bytes(const config::PipelineConfig& cfg,
                           const psrio::BlockSource& source,
                           SizeType gulp);
+
+/** Result of planning N beams sharing one FDMTBoxcar engine with per-beam
+ * dmt::BeamState storage inside one memory pool. */
+struct SharedMultiBeamPlan {
+    std::vector<MemoryCheck> checks;
+    SizeType gulp_used         = 0;
+    SizeType engine_bytes      = 0; // shared FDMTBoxcar in selected pool
+    SizeType engine_host_bytes = 0; // GPU runs: dmt host tables + plan
+    SizeType beam_state_bytes  = 0; // persistent state per beam
+    SizeType engine_budget     = 0; // max_memory_bytes for shared FDMTBoxcar
+};
+
+/** Plans `beam_configs` + `sources` (same observing/search setup, size > 1)
+ * sharing one FDMTBoxcar engine in `pool_bytes` (and `host_bytes` on GPU).
+ * Throws if `gulp_is_default == false` and the gulp does not fit, or if even
+ * the floor gulp does not fit. */
+SharedMultiBeamPlan
+check_shared_multibeam_memory(const config::PipelineConfig& base,
+                              std::span<const config::PipelineConfig> configs,
+                              std::span<psrio::BlockSource* const> sources,
+                              bool gulp_is_default,
+                              SizeType pool_bytes,
+                              SizeType host_bytes = 0);
+
+/** Budget (`max_memory_bytes`) to hand to one shared FDMTBoxcar serving
+ * `configs` + `sources` at `configs[0].nsamps_gulp` inside `pool_bytes` (0
+ * queries the backend pool). */
+SizeType shared_engine_budget(std::span<const config::PipelineConfig> configs,
+                              std::span<psrio::BlockSource* const> sources,
+                              SizeType pool_bytes = 0);
 
 /** Host memory this process can still allocate, from the /proc and cgroup
  * mount points given (0: unknown). */
@@ -142,6 +173,18 @@ inline void clamp_gpu_threads(config::DedispConfig& cfg) {
                      dmt::to_string(cfg.device), cfg.nthreads);
         cfg.nthreads = 1;
     }
+}
+
+/** Beams of `configs` (all on one backend) that use the memory pool of beam
+ * `index`, itself included: those on its device on a GPU, all on the CPU. */
+inline SizeType beams_in_pool(std::span<const config::PipelineConfig> configs,
+                              SizeType index) {
+    const auto& own = configs[index].dedisp;
+    return static_cast<SizeType>(
+        std::ranges::count_if(configs, [&](const auto& cfg) {
+            return own.device == dmt::Backend::kCPU ||
+                   cfg.dedisp.device_id == own.device_id;
+        }));
 }
 
 inline dmt::Exec execution(const config::DedispConfig& cfg) {

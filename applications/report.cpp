@@ -168,8 +168,21 @@ void log_plan(const pipeline::MultiBeamPlan& plan,
     }
     spdlog::info("Observation: {}", observation(source));
     log_search(cfg, source, profile);
-    spdlog::info("Device: {}, {} per beam", device_label(cfg.dedisp),
-                 memory_label(memory));
+    if (plan.configs.size() > 1 && plan.engine_budget_bytes > 0) {
+        auto total                      = memory;
+        total.estimate.total_bytes      = 0;
+        total.host_estimate.total_bytes = 0;
+        for (const auto& check : plan.checks) {
+            total.estimate.total_bytes += check.estimate.total_bytes;
+            total.host_estimate.total_bytes += check.host_estimate.total_bytes;
+        }
+        spdlog::info("Device: {}, {} total (1 shared engine, {} beams)",
+                     device_label(cfg.dedisp), memory_label(total),
+                     plan.configs.size());
+    } else {
+        spdlog::info("Device: {}, {} per beam", device_label(cfg.dedisp),
+                     memory_label(memory));
+    }
     log_gulp(cfg.nsamps_gulp, source.tsamp(), memory);
 }
 

@@ -162,10 +162,13 @@ TEST_CASE("offline cutouts do not depend on the order of the candidates",
     for (const auto i : shuffled) {
         mixed.push_back(rows[i]);
     }
-    const auto a = config_for(obs, "sorted");
-    const auto b = config_for(obs, "shuffled");
-    CHECK(run(a, rows).written == rows.size());
-    CHECK(run(b, mixed).written == rows.size());
+    const auto a  = config_for(obs, "sorted");
+    const auto b  = config_for(obs, "shuffled");
+    const auto sa = run(a, rows);
+    const auto sb = run(b, mixed);
+    CHECK(sa.written > 0);
+    CHECK(sa.written == sb.written);
+    CHECK(sa.written == rows.size());
     const auto first  = shard(a);
     const auto second = shard(b);
     for (const char* name :

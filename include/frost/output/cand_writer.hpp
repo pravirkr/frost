@@ -6,11 +6,24 @@
 #include <fstream>
 #include <span>
 #include <string>
+#include <vector>
 
+#include <frost/common/config.hpp>
 #include <frost/common/policies.hpp>
 #include <frost/search/candidate.hpp>
 
 namespace frost::output {
+
+/** Observation metadata used by `CandWriter` when writing extended `.cand`
+ * files (`config::CandFormat::kExtended`). Unused in `kStandard` mode. */
+struct CandFormatMeta {
+    config::CandFormat format = config::CandFormat::kStandard;
+    double start_mjd          = 0.0;
+    // Upper edge of the highest frequency channel (MHz), for `mjd_top`.
+    double f_top_mhz = 0.0;
+    // Total channel count of the observation, for `subband_level`.
+    SizeType nchans = 0;
+};
 
 /**
  * Writes single-pulse candidates to a tab-separated `.cand` file whose
@@ -45,8 +58,9 @@ public:
      * disk full). */
     CandWriter(const std::filesystem::path& path,
                double dt,
-               OpenMode mode = OpenMode::kTruncate,
-               double t0     = 0.0);
+               OpenMode mode       = OpenMode::kTruncate,
+               double t0           = 0.0,
+               CandFormatMeta meta = {});
 
     /**
      * Appends one row per candidate; does not truncate between calls,
@@ -62,10 +76,31 @@ private:
     std::ofstream m_file;
     double m_dt;
     double m_t0;
+    CandFormatMeta m_meta;
 };
 
 /** Per-gulp candidate file name, `YYYY-MM-DD-HH:MM:SS_BB.cand`
  * (`utc` rendered in UTC, `beam` 1-based and zero-padded to 2 digits). */
 std::string cand_filename(std::time_t utc, SizeType beam);
+
+/** One parsed row of a `.cand` file (standard 23-column or extended
+ * 27-column layout). */
+struct CandRecord {
+    search::Giant giant{};
+    double time_s      = 0.0; // column 3 (`time`, seconds)
+    double time_best_s = 0.0; // column 19 (`time_best`, seconds)
+    // Exact first 23 tab-separated columns from the input line.
+    std::string standard_line;
+};
+
+/** Parses one `.cand` file (23-column standard or 27-column extended,
+ * skipping empty lines and `#` comments). Throws `std::invalid_argument`
+ * if the file cannot be opened or any row is malformed. */
+std::vector<CandRecord> read_cand_records(const std::filesystem::path& path);
+
+/** Infers the sampling interval (seconds) from a `.cand` file's parsed rows
+ * using `(time, samp_idx)` pairs. Returns 0 if no positive interval can be
+ * inferred (for example an empty file or a single row at sample 0). */
+double infer_cand_tsamp(std::span<const CandRecord> records) noexcept;
 
 } // namespace frost::output

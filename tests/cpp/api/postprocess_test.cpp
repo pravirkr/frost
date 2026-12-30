@@ -657,3 +657,49 @@ TEST_CASE("post-processing skips heavily-masked sub-band slivers but keeps "
     CHECK_THROWS_AS(plan.execute(view({full}), 2000, true, 2000, bad_mask),
                     std::invalid_argument);
 }
+
+TEST_CASE("Pass-1 clustering rescues a narrow burst inside a broad cluster",
+          "[postprocess][clustering]") {
+    frost::config::SearchConfig cfg;
+    cfg.boxcar_max        = 512;
+    cfg.cand_sep_filter   = 6;
+    cfg.cand_sep_dm_smear = 0.0F;
+    frost::search::CandidatePostprocessPlan plan(cfg, {8, 0.001, 1.0});
+
+    // Broad RFI cluster winner (w=512, S/N=25) plus a narrow burst
+    // (w=8, S/N=18) at the same time; 2 * 25 * sqrt(8/512) + 3 = 9.25 < 18.
+    auto broad         = peak();
+    broad.peak_sample  = 1000;
+    broad.begin_sample = 900;
+    broad.end_sample   = 1100;
+    broad.width        = 512;
+    broad.filter_idx   = 9;
+    broad.snr          = 25.0F;
+    auto narrow        = broad;
+    narrow.width       = 8;
+    narrow.filter_idx  = 3;
+    narrow.snr         = 18.0F;
+    auto narrow_nbr    = narrow;
+    narrow_nbr.dm_idx  = 1;
+    narrow_nbr.snr     = 12.0F;
+    // A weak narrow response explained by the broad winner (S/N=7 < 9.25)
+    // does not trigger a separate rescue.
+    auto weak_narrow = narrow;
+    weak_narrow.snr  = 7.0F;
+
+    const auto rescued =
+        plan.execute(view({broad, narrow, narrow_nbr}), 2000, true, 2000)
+            .candidates;
+    REQUIRE(rescued.size() == 2);
+    CHECK(rescued[0].snr == 25.0F);
+    CHECK(rescued[0].filter_width == 512);
+    CHECK(rescued[0].members == 3);
+    CHECK(rescued[1].snr == 18.0F);
+    CHECK(rescued[1].filter_width == 8);
+    CHECK(rescued[1].members == 2);
+
+    const auto no_rescue =
+        plan.execute(view({broad, weak_narrow}), 2000, true, 2000).candidates;
+    REQUIRE(no_rescue.size() == 1);
+    CHECK(no_rescue[0].snr == 25.0F);
+}

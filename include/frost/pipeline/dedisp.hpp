@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdint>
+#include <vector>
+
 #include <dmt/common/plans.hpp>
 
 #include <frost/common/policies.hpp>
@@ -21,6 +24,9 @@ struct DedispPlanConfig {
         0.0F;                   // sub-band loss (0: every sub-band trial)
     SizeType block_nsamps  = 0; // contiguous block length for valid-mode FDMT
     SizeType subband_depth = 0; // search depth, including staggered bands
+    // Static channel mask in ascending frequency order (nonzero = keep,
+    // 0 = masked); empty keeps every channel.
+    std::vector<uint8_t> kill_mask;
 };
 
 /** Builds a valid-mode FDMT plan with ascending channel-edge frequencies. */

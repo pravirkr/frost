@@ -146,6 +146,7 @@ RfiDeviceOutput DeviceRfi::Impl::execute_loaded(
     report.chans_zapped = count_zeros(m_static);
     report.chans_masked = report.chans_zapped;
     if (m_nsamps < kMinBlockSamps) {
+        m_sdet_host.assign(m_nsamps, 0.0F);
         if (m_calibration_windows == 0) {
             m_mask_host = m_static;
         } else {
@@ -349,6 +350,10 @@ RfiDeviceOutput DeviceRfi::execute(std::span<const uint8_t> host,
 
 void DeviceRfi::skip_blocks(uint64_t count) noexcept {
     m_impl->skip_blocks(count);
+}
+
+std::span<const float> DeviceRfi::zero_dm_series() const {
+    return m_impl->zero_dm_series();
 }
 
 dmt::DeviceSpan<float> DeviceRfi::input_float_buffer(SizeType block) {

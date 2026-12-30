@@ -65,6 +65,21 @@ std::vector<float> engine::generate_dm_list(const DedispPlanConfig& cfg) {
             "across the band, under one: raise dm_max",
             cfg.dm_min, cfg.dm_max, max_delay));
     }
+    if (!cfg.kill_mask.empty() && cfg.kill_mask.size() != cfg.nchans) {
+        throw std::invalid_argument(
+            "generate_dm_list: kill_mask length must match nchans");
+    }
+    std::vector<uint8_t> active_mask;
+    if (!cfg.kill_mask.empty()) {
+        const auto active = static_cast<SizeType>(std::ranges::count_if(
+            cfg.kill_mask, [](uint8_t v) { return v != 0; }));
+        // dmt::plans::generate_dm_grid requires at least two active channels;
+        // an all-masked degenerate setup keeps the full-band grid while FDMT
+        // still masks every channel.
+        if (active < cfg.nchans && active >= 2) {
+            active_mask = cfg.kill_mask;
+        }
+    }
     const dmt::plans::DMGridConfig grid = {
         .f_min        = edges.f_min,
         .f_max        = edges.f_max,
@@ -73,7 +88,7 @@ std::vector<float> engine::generate_dm_list(const DedispPlanConfig& cfg) {
         .pulse_width  = static_cast<double>(cfg.dm_pulse_width) * 1e-6,
         .chan_dm      = cfg.chan_dm,
         .max_snr_loss = cfg.dm_max_snr_loss,
-        .kill_mask    = {},
+        .kill_mask    = std::move(active_mask),
     };
     const auto dms = dmt::plans::generate_dm_grid(grid, cfg.dm_min, cfg.dm_max);
     if (dms.size() > kMaxDmTrials) {

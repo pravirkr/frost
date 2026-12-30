@@ -481,3 +481,37 @@ TEST_CASE("sub-band geometry helpers reject non-finite input",
     CHECK(subband_dm_step(700.0F, nan, 1.0e-3F) == 0.0);
     CHECK(subband_time_shift_samples(100.0F, 1400.0F, 700.0F, nan) == 0.0);
 }
+
+TEST_CASE("Subband dedup blocks large upward width jumps and rescues narrow "
+          "excess in merged groups",
+          "[clustering][subband]") {
+    // Even with cand_sep_filter = 6, a narrow sub-band RFI blob 8x wider than
+    // a full-band burst must not link directly onto it.
+    ClusterTolerances wide_tol = kUwlTol;
+    wide_tol.filter_tol        = 6;
+    const auto burst = uwl(16.5F, 5000, 765.0F, 2976.0F, 3726.0F, 0, 2047, 64);
+    const auto rfi = uwl(23.8F, 5000, 765.0F, 3257.0F, 3351.0F, 768, 1023, 512);
+    SubbandDedupPlan plan;
+    CHECK(plan.execute(std::vector<Giant>{burst, rfi}, wide_tol, kUwlTsamp)
+              .size() == 2);
+
+    // If a chained group does put a broad sub-band RFI winner together with a
+    // narrower full-band burst, merge() rescues the narrow burst without
+    // writing it twice (the primary row is rebuilt from the remaining members).
+    const std::vector<Giant> chained{burst, rfi};
+    const std::vector<SizeType> one_group{0, 0};
+    const auto merged = SubbandDedupPlan::merge(chained, one_group);
+    REQUIRE(merged.size() == 2);
+    CHECK(merged[0].snr == 23.8F);
+    CHECK(merged[0].best_snr() == 23.8F);
+    CHECK(merged[0].filter_width == 512);
+    CHECK(merged[0].chan_begin == 768);
+    CHECK(merged[0].chan_end == 1023);
+    CHECK(merged[0].n_extents == 1);
+    CHECK(merged[1].snr == 16.5F);
+    CHECK(merged[1].best_snr() == 16.5F);
+    CHECK(merged[1].filter_width == 64);
+    CHECK(merged[1].chan_begin == 0);
+    CHECK(merged[1].chan_end == 2047);
+    CHECK(merged[1].n_extents == 1);
+}

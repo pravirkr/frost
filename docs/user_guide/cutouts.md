@@ -109,6 +109,7 @@ complete; one still being written, or left by an interrupted run, ends in
 | `data_freq_time` | (N, 256, 256) | candidate, time, frequency |
 | `data_dm_time` | (N, 256, 256) | candidate, DM, time |
 | `data_freq_time_full` | (N, 256, 256) | the full band; only with sub-bands |
+| `data_zerodm_time` | (N, 256) | pre-zero-DM band-mean time series aligned to `data_freq_time` |
 | `candidates/*` | (N) | one dataset per column |
 | `beams/*` | (beams) | one dataset per column, one row per beam |
 | `masks/*` | | channel masks of the gulps the cutouts span |

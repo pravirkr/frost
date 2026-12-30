@@ -8,8 +8,10 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <dmt/common/types.hpp>
 
 #include <frost/output/cand_writer.hpp>
+#include <frost/output/cutout.hpp>
 #include <frost/search/candidate.hpp>
 
 #include "support/temp_dir.hpp"
@@ -257,4 +259,79 @@ TEST_CASE("CandWriter keeps sub-millisecond time at large sample indices",
     iss >> snr >> samp >> time;
     CHECK(samp == "100000000");
     CHECK(time == "12345.6789");
+}
+
+TEST_CASE("CandWriter extended format writes header and 27 columns, readable "
+          "by read_candidates",
+          "[cand_writer]") {
+    const auto path   = frost::test::unique_temp_dir("cand_ext") / "ext.cand";
+    auto g            = make_giant();
+    g.samp_idx        = 1000;
+    g.filter_width    = 4;
+    g.chan_begin      = 0;
+    g.chan_end        = 63;
+    g.snr_best        = 25.0F;
+    g.best_chan_begin = 32;
+    g.best_chan_end   = 63;
+    g.n_extents       = 2;
+    g.location_best =
+        frost::search::CandidateLocation{1010, 50.0, 8, 1400.0F, 1600.0F};
+
+    const frost::output::CandFormatMeta meta{
+        .format    = frost::config::CandFormat::kExtended,
+        .start_mjd = 60000.5,
+        .f_top_mhz = 1600.0,
+        .nchans    = 64,
+    };
+    const double dt = 0.001;
+    {
+        CandWriter writer(path, dt, CandWriter::OpenMode::kTruncate, 0.0, meta);
+        writer.write(std::vector<Giant>{g});
+    }
+    // Append mode does not duplicate the # header line.
+    {
+        CandWriter writer(path, dt, CandWriter::OpenMode::kAppend, 0.0, meta);
+        auto g2     = g;
+        g2.samp_idx = 2000;
+        writer.write(std::vector<Giant>{g2});
+    }
+
+    std::ifstream in(path);
+    std::string header;
+    std::string row1;
+    std::string row2;
+    REQUIRE(std::getline(in, header));
+    REQUIRE(std::getline(in, row1));
+    REQUIRE(std::getline(in, row2));
+    CHECK(header.starts_with("#snr\t"));
+    CHECK(header.find("mjd_top\twidth_s\tbw_best_mhz\tsubband_level") !=
+          std::string::npos);
+
+    std::istringstream iss(row1);
+    std::vector<std::string> cols;
+    for (std::string c; iss >> c;) {
+        cols.push_back(c);
+    }
+    REQUIRE(cols.size() == 27);
+    // Verify derived columns: mjd_top, width_s, bw_best_mhz, subband_level.
+    const double half_w = 0.5 * (8.0 - 1.0) * dt;
+    const double delay =
+        dmt::kDispConst * 50.0 *
+        ((1.0 / (1400.0 * 1400.0)) - (1.0 / (1600.0 * 1600.0)));
+    const double expected_mjd =
+        60000.5 + (((1010.0 * dt) - half_w - delay) / 86400.0);
+    CHECK(std::stod(cols[23]) == Catch::Approx(expected_mjd).margin(1e-11));
+    CHECK(std::stod(cols[24]) == Catch::Approx(0.008));
+    CHECK(std::stod(cols[25]) == Catch::Approx(200.0));
+    CHECK(cols[26] == "1"); // 32 of 64 channels -> half band (depth 1)
+
+    // Both read_cand_records and read_candidates accept extended .cand files.
+    const auto records = frost::output::read_cand_records(path);
+    REQUIRE(records.size() == 2);
+    CHECK(frost::output::infer_cand_tsamp(records) == Catch::Approx(dt));
+    const std::vector<std::string> paths = {path.string()};
+    const auto giants = frost::output::read_candidates(paths);
+    REQUIRE(giants.size() == 2);
+    CHECK(giants[0].best_snr() == 25.0F);
+    CHECK(giants[0].strongest_location().dm == 50.0);
 }

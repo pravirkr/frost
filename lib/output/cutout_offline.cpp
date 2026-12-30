@@ -28,6 +28,7 @@
 #include <frost/common/config.hpp>
 #include <frost/common/numeric.hpp>
 #include <frost/common/policies.hpp>
+#include <frost/output/cand_writer.hpp>
 #include <frost/output/cutout.hpp>
 #include <frost/pipeline/pipeline.hpp>
 #include <frost/prepare/rfi.hpp>
@@ -48,105 +49,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr SizeType kColumns = 23;
-constexpr SizeType kMiB     = SizeType{1} << 20U;
+constexpr SizeType kMiB = SizeType{1} << 20U;
 
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
-}
-
-// One row of a `.cand` file, by column (cand_writer.cpp writes them).
-class Row {
-public:
-    Row(std::string_view line, std::string where) : m_where(std::move(where)) {
-        while (true) {
-            const auto tab = line.find('\t');
-            if (m_count < kColumns) {
-                m_fields[m_count] = line.substr(0, tab);
-            }
-            ++m_count;
-            if (tab == std::string_view::npos) {
-                break;
-            }
-            line.remove_prefix(tab + 1);
-        }
-        if (m_count != kColumns) {
-            throw std::invalid_argument(fmt::format(
-                "{}: {} columns, expected {}", m_where, m_count, kColumns));
-        }
-    }
-
-    template <typename T> [[nodiscard]] T get(SizeType column) const {
-        const auto text = m_fields[column];
-        T value         = 0;
-        const auto* end = text.data() + text.size();
-        // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage): `end` bounds it
-        const auto [at, ec] = std::from_chars(text.data(), end, value);
-        // NOLINTNEXTLINE(misc-const-correctness): reassigned for floats
-        bool good = ec == std::errc{} && at == end && !text.empty();
-        if constexpr (std::is_floating_point_v<T>) {
-            good = good && is_finite(value);
-        }
-        if (!good) {
-            throw std::invalid_argument(
-                fmt::format("{}: column {} is not a number: '{}'", m_where,
-                            column + 1, text));
-        }
-        return value;
-    }
-
-    [[noreturn]] void refuse(std::string_view why) const {
-        throw std::invalid_argument(fmt::format("{}: {}", m_where, why));
-    }
-
-private:
-    std::string m_where;
-    std::array<std::string_view, kColumns> m_fields;
-    SizeType m_count = 0;
-};
-
-search::Giant parse_row(const Row& row) {
-    search::Giant g;
-    g.snr             = row.get<float>(0);
-    g.samp_idx        = row.get<SizeType>(1);
-    g.filter_idx      = row.get<SizeType>(3);
-    g.dm_idx          = row.get<SizeType>(4);
-    g.dm              = row.get<double>(5);
-    g.members         = row.get<SizeType>(6);
-    g.begin           = row.get<SizeType>(7);
-    g.end             = row.get<SizeType>(8);
-    g.f_low           = row.get<float>(9);
-    g.f_high          = row.get<float>(10);
-    g.chan_begin      = row.get<SizeType>(11);
-    g.chan_end        = row.get<SizeType>(12);
-    g.snr_best        = row.get<float>(13);
-    g.best_chan_begin = row.get<SizeType>(14);
-    g.best_chan_end   = row.get<SizeType>(15);
-    g.n_extents       = row.get<SizeType>(16);
-    g.location_best   = search::CandidateLocation{
-        .samp_idx     = row.get<SizeType>(17),
-        .dm           = row.get<double>(19),
-        .filter_width = row.get<SizeType>(20),
-        .f_low        = row.get<float>(21),
-        .f_high       = row.get<float>(22),
-    };
-    const auto& best = *g.location_best;
-    if (g.chan_end < g.chan_begin || g.best_chan_end < g.best_chan_begin) {
-        row.refuse("a channel range ends before it starts");
-    }
-    if (best.filter_width == 0 || best.filter_width > (SizeType{1} << 30U)) {
-        row.refuse("width_best is out of range");
-    }
-    if (best.dm < 0.0) {
-        row.refuse("dm_best is negative");
-    }
-    return g;
-}
-
-bool outside_filter(const CutoutConfig& cfg,
-                    const search::Giant& giant,
-                    double tsamp) {
-    return !cutout::candidate_in_limits(cfg, giant, tsamp);
 }
 
 // What the pass over the file reads and keeps at one gulp length.
@@ -345,6 +251,7 @@ public:
         t = Clock::now();
         ring.push(start, gulp.nread, waterfall,
                   ascending(m_rfi->channel_mask()));
+        ring.push_zerodm(start, m_rfi->zero_dm_series());
         stats.ring_s += seconds_since(t);
         stats.samples_read += gulp.nread;
         return true;
@@ -396,6 +303,7 @@ private:
         t = Clock::now();
         engine.push(clock, waterfall, m_block, static_cast<int64_t>(start),
                     nread, stream);
+        ring.push_zerodm(start, m_device_rfi->zero_dm_series());
         stats.ring_s += seconds_since(t);
         stats.samples_read += nread;
         return true;
@@ -423,21 +331,10 @@ private:
 std::vector<search::Giant> read_candidates(std::span<const std::string> paths) {
     std::vector<search::Giant> out;
     for (const auto& path : paths) {
-        std::ifstream in(path);
-        if (!in) {
-            throw std::invalid_argument(
-                fmt::format("Cannot open candidate file {}", path));
-        }
-        std::string line;
-        for (SizeType number = 1; std::getline(in, line); ++number) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            if (line.empty() || line.front() == '#') {
-                continue;
-            }
-            out.push_back(
-                parse_row(Row(line, fmt::format("{}:{}", path, number))));
+        auto records = read_cand_records(path);
+        out.reserve(out.size() + records.size());
+        for (auto& rec : records) {
+            out.push_back(std::move(rec.giant));
         }
     }
     return out;
@@ -490,25 +387,29 @@ CutoutStats run_offline_cutouts(const config::PipelineConfig& user,
     const auto nchans = static_cast<SizeType>(source.nchans());
     auto obs          = make_cutout_observation(source, cfg);
     const int beam    = obs.beams.front().id;
-    std::vector<search::Giant> wanted;
-    for (const auto& giant : candidates) {
-        const auto best = giant.strongest_location();
-        if (best.samp_idx >= nsamps || giant.chan_end >= nchans) {
+    std::vector<SizeType> wanted; // indices into candidates
+    for (SizeType i = 0; i < candidates.size(); ++i) {
+        const auto& giant = candidates[i];
+        const auto best   = giant.strongest_location();
+        const SizeType chan_end =
+            giant.has_best_extent()
+                ? std::max(giant.chan_end, giant.best_chan_end)
+                : giant.chan_end;
+        if (best.samp_idx >= nsamps || chan_end >= nchans) {
             throw std::invalid_argument(fmt::format(
                 "a candidate at sample {} and channel {} is outside this input "
                 "of {} samples and {} channels: is it from another file?",
-                best.samp_idx, giant.chan_end, nsamps, nchans));
+                best.samp_idx, chan_end, nsamps, nchans));
         }
         obs.subbands =
             obs.subbands || giant.chan_begin > 0 ||
             giant.chan_end + 1 < nchans ||
             (giant.has_best_extent() &&
              (giant.best_chan_begin > 0 || giant.best_chan_end + 1 < nchans));
-        if (!outside_filter(cfg.cutout, giant, obs.tsamp)) {
-            wanted.push_back(giant);
+        if (cutout::candidate_in_limits(cfg.cutout, giant, obs.tsamp)) {
+            wanted.push_back(i);
         }
     }
-
     if (wanted.empty()) {
         CutoutPlan plan(cfg.cutout, obs, "candidates", exec, cfg.async_io);
         auto stats           = plan.finish();
@@ -526,8 +427,8 @@ CutoutStats run_offline_cutouts(const config::PipelineConfig& user,
                                         obs.search_dm_max);
         std::vector<cutout::Geometry> geometries;
         geometries.reserve(wanted.size());
-        for (const auto& giant : wanted) {
-            geometries.push_back(planner.plan(giant));
+        for (const SizeType idx : wanted) {
+            geometries.push_back(planner.plan(candidates[idx]));
         }
         pass = fit_pass(cfg, source, geometries, nsamps, full_plane,
                         gulp_is_default);

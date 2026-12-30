@@ -478,9 +478,12 @@ void HostRing::push(int64_t start,
         if (packed) {
             store_row(*this, chan, codes.get(),
                       [&](uint8_t* to, SizeType from, SizeType count) {
+                          const auto base = static_cast<uint64_t>(push_start) +
+                                            static_cast<uint64_t>(from);
 #pragma omp simd
                           for (SizeType i = 0; i < count; ++i) {
-                              to[i] = prepare::codes::quantise(row[from + i]);
+                              to[i] = prepare::codes::quantise_dithered(
+                                  row[from + i], chan, base + i);
                           }
                       });
         } else {
@@ -532,7 +535,7 @@ SizeType gather_cpu(const HostRing& ring,
         }
         if (sub != nullptr) {
             float* __restrict__ out_sum      = sub->sum.data() + (s * ntime);
-            uint32_t* __restrict__ out_count = sub->count.data() + (s * ntime);
+            uint64_t* __restrict__ out_count = sub->count.data() + (s * ntime);
 #pragma omp simd
             for (SizeType t = 0; t < ntime; ++t) {
                 out_sum[t] += sum[t];
@@ -563,11 +566,11 @@ SizeType gather_cpu(const HostRing& ring,
                                            static_cast<int64_t>(band.nchan))
                               : 1U;
             const auto scale            = static_cast<float>(w);
-            const uint32_t w2           = w * w;
+            const uint64_t w2           = static_cast<uint64_t>(w) * w;
             const float* from_sum       = sum.data() + rows_offset;
             const uint32_t* from_count  = count.data() + rows_offset;
             float* __restrict__ out_sum = rows->sum.data() + (f * rows_ntime);
-            uint32_t* __restrict__ out_count =
+            uint64_t* __restrict__ out_count =
                 rows->count.data() + (f * rows_ntime);
 #pragma omp simd
             for (SizeType t = 0; t < rows_ntime; ++t) {
@@ -580,22 +583,36 @@ SizeType gather_cpu(const HostRing& ring,
 }
 
 namespace {
+template <typename Count>
 void significance_row(const float* __restrict__ sum,
-                      const uint32_t* __restrict__ count,
+                      const Count* __restrict__ count,
                       SizeType n,
                       float* __restrict__ out) {
 #pragma omp simd
     for (SizeType i = 0; i < n; ++i) {
         // An empty cell divides by 1 and is then replaced: never 0 / 0.
-        const auto num = static_cast<float>(count[i] == 0 ? 1U : count[i]);
-        const float z  = sum[i] / std::sqrt(num);
-        out[i]         = count[i] == 0 ? kNoData : z;
+        const auto num = static_cast<double>(count[i] == 0 ? 1U : count[i]);
+        const auto z =
+            static_cast<float>(static_cast<double>(sum[i]) / std::sqrt(num));
+        out[i] = count[i] == 0 ? kNoData : z;
     }
 }
 } // namespace
 
 void significance_cpu(const SumCount& in, std::span<float> out) {
     significance_row(in.sum.data(), in.count.data(), out.size(), out.data());
+}
+
+void gather_zerodm_cpu(const HostRing& zerodm,
+                       const Gather& gather,
+                       std::span<float> out) {
+    const auto ntime = static_cast<SizeType>(gather.ntime);
+    std::vector<float> sum(ntime, 0.0F);
+    std::vector<uint32_t> count(ntime, 0U);
+    gather_channel(zerodm, 0, first_block(gather.start, gather.level),
+                   gather.level, gather.residual, gather.ntime, sum.data(),
+                   count.data());
+    significance_row(sum.data(), count.data(), ntime, out.data());
 }
 
 void dm_time_cpu(const Band& band,
@@ -605,7 +622,7 @@ void dm_time_cpu(const Band& band,
                  std::span<float> out) {
     const auto stride = ntime + (2 * static_cast<SizeType>(rows.pad));
     std::vector<float> sum(ntime);
-    std::vector<uint32_t> count(ntime);
+    std::vector<uint64_t> count(ntime);
     for (int row = 0; row < rows.nrows; ++row) {
         std::ranges::fill(sum, 0.0F);
         std::ranges::fill(count, 0U);
@@ -616,9 +633,9 @@ void dm_time_cpu(const Band& band,
                 static_cast<SizeType>(rows.pad +
                                       row_shift(rows, offset, band.sub_inv[s]));
             const float* __restrict__ in_sum      = sub.sum.data() + from;
-            const uint32_t* __restrict__ in_count = sub.count.data() + from;
+            const uint64_t* __restrict__ in_count = sub.count.data() + from;
             float* __restrict__ to_sum            = sum.data();
-            uint32_t* __restrict__ to_count       = count.data();
+            uint64_t* __restrict__ to_count       = count.data();
 #pragma omp simd
             for (SizeType t = 0; t < ntime; ++t) {
                 to_sum[t] += in_sum[t];

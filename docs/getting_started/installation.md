@@ -75,10 +75,10 @@ frost --version
 ```
 
 ```text
-frost 0.3.0
+frost 0.4.0
 revision: 0e3e488036e72a673a9f1f62b7485e409a7111d0
 dmt: 2e11c944caaf247915e0d1c4c585812589356d30
-psrio: 78b080b715f2d07449e4bcdcc5e30b0708d2a05d
+psrio: f1c6fbb3057024889fe94e1cd44fa0404ad78bb2
 compiler: Clang 23.1.7
 build: Release, GPU off, arch native
 ```

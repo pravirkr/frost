@@ -5,15 +5,19 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <dmt/algorithms/fdmt_boxcar.hpp>
 #include <omp.h>
 
+#include <frost/output/cutout.hpp>
 #include <frost/pipeline/dedisp.hpp>
 #include <frost/pipeline/input.hpp>
 #include <frost/pipeline/memory.hpp>
+#include <frost/pipeline/multibeam.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
 #include "support/fake_filterbank.hpp"
@@ -478,24 +482,28 @@ TEST_CASE("GPU raw PSRFITS host estimate budgets pinned chunk ring not whole "
     spec.nchans        = 512;
     spec.nsamps        = 1024;
     const auto samples = frost::testing::fake_samples(spec, {});
-    const auto sf      = frost::testing::write_fake_psrfits(
-        (dir / "obs.sf").string(), spec, samples, 256, 0.0);
+    for (const int nbits : {8, 2, 4, 1}) {
+        INFO("nbits=" << nbits);
+        const auto sf = frost::testing::write_fake_psrfits(
+            (dir / ("obs_" + std::to_string(nbits) + ".sf")).string(), spec,
+            samples, 256, 0.0, 0, nbits);
 
-    PipelineConfig cfg;
-    cfg.input.files       = {sf};
-    cfg.dedisp.device     = dmt::Backend::kCUDA;
-    cfg.dedisp.dm_max     = 20.0F;
-    cfg.search.boxcar_max = 64;
-    cfg.nsamps_gulp       = 262144; // 512 MiB float32 per gulp
-    auto source           = frost::pipeline::open_input(cfg.input);
+        PipelineConfig cfg;
+        cfg.input.files       = {sf};
+        cfg.dedisp.device     = dmt::Backend::kCUDA;
+        cfg.dedisp.dm_max     = 20.0F;
+        cfg.search.boxcar_max = 64;
+        cfg.nsamps_gulp       = 262144; // 512 MiB float32 per gulp
+        auto source           = frost::pipeline::open_input(cfg.input);
 
-    const auto check = frost::pipeline::check_memory(cfg, source, false,
-                                                     1024 * kGiB, 1024 * kGiB);
-    // Two whole float32 gulps would be 1 GiB; the raw pinned chunk ring is
-    // bounded by 2 * 64 MiB (+ 4 MiB calibration headroom).
-    CHECK(check.host_estimate.input_bytes <= (132 * kMiB));
-    CHECK(check.host_estimate.input_bytes <
-          source.bytes_per_sample() * cfg.nsamps_gulp);
+        const auto check = frost::pipeline::check_memory(
+            cfg, source, false, 1024 * kGiB, 1024 * kGiB);
+        // Two whole float32 gulps would be 1 GiB; the raw pinned chunk ring is
+        // bounded by 2 * 64 MiB (+ 4 MiB calibration headroom).
+        CHECK(check.host_estimate.input_bytes <= (132 * kMiB));
+        CHECK(check.host_estimate.input_bytes <
+              source.bytes_per_sample() * cfg.nsamps_gulp);
+    }
 }
 
 TEST_CASE("PSRFITS read on the host budgets the reader's own buffer",
@@ -644,4 +652,99 @@ TEST_CASE("a GPU run's host estimate counts the channel statistics",
     // Nine doubles and a scale per window and channel.
     CHECK(host_rfi(true) >=
           host_rfi(false) + (1024 * spec.nchans * 9 * sizeof(double)));
+}
+
+TEST_CASE("shared multi-beam planner counts per-beam BeamState result copies "
+          "and noise tables",
+          "[memory][multibeam]") {
+    const auto dir = frost::test::unique_temp_dir("shared_mb_host_extras");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans     = 128;
+    spec.nsamps     = 4096;
+    const auto path = frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {});
+    frost::config::InputConfig in;
+    in.files = {path};
+    auto s0  = frost::pipeline::open_input(in);
+    auto s1  = frost::pipeline::open_input(in);
+    std::vector<psrio::BlockSource*> ptrs{&s0, &s1};
+
+    PipelineConfig cfg;
+    cfg.input.files           = {path};
+    cfg.dedisp.device         = dmt::Backend::kCPU;
+    cfg.dedisp.dm_max         = 80.0F;
+    cfg.search.boxcar_max     = 32;
+    cfg.nsamps_gulp           = 4096;
+    cfg.memory_limit_mib      = 2048;
+    cfg.search.max_candidates = 10000;
+    const auto small_plan = frost::pipeline::plan_multibeam(cfg, ptrs, false);
+
+    cfg.search.max_candidates = 200000;
+    const auto large_plan = frost::pipeline::plan_multibeam(cfg, ptrs, false);
+    REQUIRE(small_plan.checks.size() == 2);
+    REQUIRE(large_plan.checks.size() == 2);
+    // Beam 1 (index 1) holds its own BeamState result copy + noise tables.
+    CHECK(large_plan.checks[1].estimate.fdmt_bytes >
+          small_plan.checks[1].estimate.fdmt_bytes);
+    CHECK(small_plan.checks[1].estimate.fdmt_bytes >
+          small_plan.beam_state_bytes);
+}
+
+TEST_CASE("shared multi-beam planner charges the cutout buffers of all beams "
+          "once",
+          "[memory][multibeam][cutout]") {
+    const auto dir = frost::test::unique_temp_dir("shared_mb_cutouts");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans = 128;
+    spec.nsamps = 4096;
+    PipelineConfig cfg;
+    cfg.input.files       = {frost::testing::write_fake_filterbank(
+        (dir / "in.fil").string(), spec, {})};
+    cfg.dedisp.device     = GENERATE(dmt::Backend::kCPU, dmt::Backend::kCUDA);
+    cfg.dedisp.dm_max     = 80.0F;
+    cfg.search.boxcar_max = 32;
+    cfg.nsamps_gulp       = 4096;
+    cfg.memory_limit_mib  = 4096;
+    auto s0               = frost::pipeline::open_input(cfg.input);
+    auto s1               = frost::pipeline::open_input(cfg.input);
+    auto s2               = frost::pipeline::open_input(cfg.input);
+    std::vector<psrio::BlockSource*> ptrs{&s0, &s1, &s2};
+    const bool device = cfg.dedisp.device != dmt::Backend::kCPU;
+
+    const auto off     = frost::pipeline::plan_multibeam(cfg, ptrs, false);
+    cfg.cutout.enabled = true;
+    const auto on      = frost::pipeline::plan_multibeam(cfg, ptrs, false);
+    REQUIRE(on.checks.size() == 3);
+    REQUIRE(on.engine_budget_bytes > 0);
+
+    // In host memory: beam 1 has a ring and the writer's batches, every other
+    // beam a ring of its own.
+    const auto host = [&](const frost::pipeline::MultiBeamPlan& plan,
+                          SizeType k) {
+        const auto& check = plan.checks[k];
+        return (device ? check.host_estimate : check.estimate)
+            .postprocess_bytes;
+    };
+    const auto one = frost::output::estimate_cutout_memory(cfg, s0);
+    CHECK(host(on, 0) - host(off, 0) == one);
+    for (const SizeType k : {SizeType{1}, SizeType{2}}) {
+        const SizeType ring = host(on, k) - host(off, k);
+        CHECK(ring > 0);
+        CHECK(ring < one);
+    }
+    if (device) {
+        // The device work buffers are beam 1's alone.
+        CHECK(on.checks[0].estimate.postprocess_bytes > 0);
+        CHECK(on.checks[1].estimate.postprocess_bytes == 0);
+        CHECK(on.checks[2].estimate.postprocess_bytes == 0);
+        // The beams' own bytes and the engine's share fill the pool: the
+        // estimates add up to what the planner charged, headroom included.
+        SizeType own = 0;
+        for (const auto& check : on.checks) {
+            own += check.estimate.total_bytes - check.estimate.fdmt_bytes;
+        }
+        const SizeType pool = cfg.memory_limit_mib * kMiB;
+        CHECK(own + on.engine_budget_bytes + (3 * on.beam_state_bytes) ==
+              pool - (pool / 10));
+    }
 }

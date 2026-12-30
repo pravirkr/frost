@@ -459,3 +459,75 @@ TEST_CASE("GPU searches cut out the same planes as CPU ones",
     }
     CHECK(compared > 0);
 }
+
+TEST_CASE("pipeline online cutouts record real pre-zero-DM series from "
+          "RFICleaner and DeviceRfi",
+          "[cutout][online][zerodm]") {
+    const auto dir = frost::test::unique_temp_dir("cutout_real_zerodm");
+    frost::testing::FakeFilterbankSpec spec;
+    spec.nchans      = 64;
+    spec.nsamps      = 8192;
+    spec.tsamp       = 1.0e-3;
+    spec.fch1        = 1500.0;
+    spec.foff        = -4.0;
+    spec.noise_sigma = 8.0F;
+    // Inject a DM=0 broadband pulse (removed by zero-DM subtract, visible in
+    // data_zerodm_time) at sample 4000, plus a dispersed pulse arriving at the
+    // top of the band at sample 4000 so the cutout window centres on it.
+    auto samples = frost::testing::fake_samples(
+        spec, {{.start = 4000, .width = 2, .amplitude = 28.0F, .dm = 60.0F}},
+        42);
+    // Add a strong broadband zero-DM spike at samples 4000..4001 across all
+    // channels (amplitude ~4 sigma per channel -> ~32 sigma band mean).
+    for (SizeType s = 4000; s < 4002; ++s) {
+        for (SizeType c = 0; c < spec.nchans; ++c) {
+            const auto idx = (s * spec.nchans) + c;
+            const int v = static_cast<int>(samples[idx]) + static_cast<int>(32);
+            samples[idx] = static_cast<uint8_t>(std::min(v, 255));
+        }
+    }
+    const auto path = frost::testing::write_sigproc(
+        (dir / "zdm.fil").string(), spec, std::as_bytes(std::span(samples)));
+
+    const auto check_backend = [&](dmt::Backend backend,
+                                   const std::string& name) {
+        PipelineConfig cfg;
+        cfg.input.files          = {path};
+        cfg.output.output_dir    = (dir / name).string();
+        cfg.dedisp.device        = backend;
+        cfg.nsamps_gulp          = 4096;
+        cfg.baseline_length      = 1.0F;
+        cfg.dedisp.dm_min        = 20.0F;
+        cfg.dedisp.dm_max        = 100.0F;
+        cfg.search.boxcar_max    = 32;
+        cfg.search.detect_thresh = 8.0F;
+        cfg.rfi.narrow.enabled   = false;
+        cfg.rfi.broad.enabled    = false;
+        cfg.rfi.zero_dm          = frost::prepare::rfi::ZeroDMMode::kSubtract;
+        cfg.cutout.enabled       = true;
+        cfg.cutout.width_max     = 0.0;
+        const auto profile       = run(cfg);
+        REQUIRE(profile.cutouts.written >= 1);
+
+        const auto file = shard(cfg.output.output_dir);
+        REQUIRE(file.exist("data_zerodm_time"));
+        std::vector<std::vector<float>> zdm;
+        file.getDataSet("data_zerodm_time").read(zdm);
+        REQUIRE(zdm.size() == profile.cutouts.written);
+        // The brightest candidate's pre-zero-DM time series must show the
+        // broadband spike that zero-DM subtract removed from the waterfall.
+        float max_peak = 0.0F;
+        for (const auto& row : zdm) {
+            REQUIRE(row.size() == 256);
+            for (const float v : row) {
+                max_peak = std::max(max_peak, v);
+            }
+        }
+        CHECK(max_peak > 6.0F);
+    };
+
+    check_backend(dmt::Backend::kCPU, "cpu");
+    if (dmt::is_available(dmt::Backend::kCUDA)) {
+        check_backend(dmt::Backend::kCUDA, "cuda");
+    }
+}

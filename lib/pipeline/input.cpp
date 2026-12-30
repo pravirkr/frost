@@ -324,8 +324,9 @@ psrio::BlockSource open_reader(const config::InputConfig& input) {
 
     if (psrio::formats::psrfits::is_search_path(paths.front())) {
         // Calibrated, weighted float32 Stokes I (the reader's default
-        // decoding). On CUDA/HIP, Pipeline streams raw 8- or 16-bit stored
-        // samples directly to the GPU via read_raw() and decodes on device.
+        // decoding). On CUDA/HIP, Pipeline streams raw 1-, 2-, 4-, 8-, or
+        // 16-bit stored samples directly to the GPU via read_raw() and decodes
+        // on device.
         psrio::formats::psrfits::SearchStream stream(paths);
         warn_short_nstot(stream);
         return psrio::BlockSource(std::move(stream));

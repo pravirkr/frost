@@ -1,12 +1,15 @@
 // Several beams in one process: each beam's candidates must be exactly those
 // of a single-beam run of the same configuration on its own input.
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -18,6 +21,7 @@
 
 #include <frost/common/config.hpp>
 #include <frost/pipeline/input.hpp>
+#include <frost/pipeline/memory.hpp>
 #include <frost/pipeline/multibeam.hpp>
 #include <frost/pipeline/pipeline.hpp>
 
@@ -119,11 +123,13 @@ void check_beams_match(const std::vector<std::string>& files,
     for (SizeType k = 0; k < files.size(); ++k) {
         plan.configs[k].input.files = {files[k]};
         CHECK(plan.configs[k].dedisp.nthreads == expected_plan_threads);
-        CHECK(plan.configs[k].memory_limit_mib ==
-              base.memory_limit_mib / files.size());
+        CHECK(plan.configs[k].memory_limit_mib == base.memory_limit_mib);
         CHECK(plan.configs[k].nsamps_gulp == base.nsamps_gulp);
         CHECK(plan.configs[k].output.output_dir ==
               (dir / "multi" / ("beam" + std::to_string(k + 1))).string());
+    }
+    if (files.size() > 1) {
+        CHECK(plan.engine_budget_bytes > 0);
     }
     {
         frost::pipeline::MultiBeamPipeline pipeline(plan.configs, ptrs);
@@ -353,4 +359,261 @@ TEST_CASE("each beam of a device multi-beam search matches its single-beam "
                                             write_beam(dir, 2, 12288)};
     check_beams_match(files, dir / "n3", backend, 4);
     CHECK(omp_get_max_threads() == 4);
+}
+
+TEST_CASE("shared multi-beam engine matches single-beam with subbands and "
+          "8-bit waterfalls",
+          "[gpu][multibeam]") {
+    const auto backend = frost::test::require_gpu_backend();
+    const auto dir     = frost::test::unique_temp_dir("multibeam_gpu_sb8");
+    const std::vector<std::string> files = {write_beam(dir, 0, 12288),
+                                            write_beam(dir, 1, 8192),
+                                            write_beam(dir, 2, 12288)};
+    auto base                   = search_config(dir / "multi", backend);
+    base.search.subband_levels  = 1;
+    base.search.waterfall_nbits = 8;
+    base.rfi.moments.enabled    = true;
+    base.rfi.iqrm.enabled       = true;
+    std::vector<psrio::BlockSource> sources;
+    sources.reserve(files.size());
+    for (const auto& file : files) {
+        frost::config::InputConfig in;
+        in.files = {file};
+        sources.push_back(frost::pipeline::open_input(in));
+    }
+    std::vector<psrio::BlockSource*> ptrs;
+    for (auto& s : sources) {
+        ptrs.push_back(&s);
+    }
+    auto plan = frost::pipeline::plan_multibeam(base, ptrs, false);
+    REQUIRE(plan.engine_budget_bytes > 0);
+    {
+        frost::pipeline::MultiBeamPipeline pipeline(plan.configs, ptrs);
+        // Beams 2..N hold only their BeamState, not another full engine.
+        CHECK(pipeline.beam(1).profile().engine_reported_bytes <
+              pipeline.beam(0).profile().engine_reported_bytes);
+        CHECK(pipeline.beam(2).profile().engine_reported_bytes ==
+              pipeline.beam(1).profile().engine_reported_bytes);
+        while (pipeline.execute() != 0) {
+        }
+    }
+    for (SizeType k = 0; k < files.size(); ++k) {
+        const auto multi =
+            read_file(std::filesystem::path(plan.configs[k].output.output_dir) /
+                      "candidates.cand");
+        const auto single =
+            single_run(plan.configs[k], files[k],
+                       dir / ("single" + std::to_string(k + 1)));
+        INFO("beam " << (k + 1));
+        CHECK_FALSE(single.empty());
+        CHECK(multi == single);
+    }
+}
+
+namespace {
+
+// Two beams whose dead channels differ, so that each needs its own mask.
+std::vector<std::string> write_masked_beams(const std::filesystem::path& dir) {
+    const auto make_masked_beam = [&](SizeType beam_idx, SizeType bad_lo,
+                                      SizeType bad_hi) {
+        const auto s = spec(8192);
+        auto samples = frost::testing::fake_samples(
+            s,
+            {{.start     = 3000 + (beam_idx * 400),
+              .width     = 4,
+              .amplitude = 26.0F,
+              .dm        = 40.0F + (20.0F * static_cast<float>(beam_idx))}},
+            200U + static_cast<unsigned>(beam_idx));
+        // Pin distinct channels to a constant value per beam so each beam
+        // produces a different dead-channel kill mask inside dmt::BeamState.
+        for (SizeType t = 0; t < s.nsamps; ++t) {
+            for (SizeType c = bad_lo; c < bad_hi; ++c) {
+                samples[(t * s.nchans) + c] = 128;
+            }
+        }
+        return frost::testing::write_sigproc(
+            (dir / ("beam" + std::to_string(beam_idx) + ".fil")).string(), s,
+            std::as_bytes(std::span(samples)));
+    };
+    return {make_masked_beam(0, 4, 10), make_masked_beam(1, 20, 26)};
+}
+
+} // namespace
+
+TEST_CASE("shared multi-beam engine isolates different dynamic RFI masks per "
+          "beam",
+          "[multibeam]") {
+    const auto dir = frost::test::unique_temp_dir("multibeam_diff_masks");
+    check_beams_match(write_masked_beams(dir), dir / "cpu", dmt::Backend::kCPU);
+}
+
+TEST_CASE("shared device engine isolates different dynamic RFI masks per beam",
+          "[gpu][multibeam]") {
+    const auto backend = frost::test::require_gpu_backend();
+    const auto dir     = frost::test::unique_temp_dir("multibeam_gpu_masks");
+    check_beams_match(write_masked_beams(dir), dir / "gpu", backend);
+}
+
+TEST_CASE("multi-beam pipeline falls back to separate engines for "
+          "heterogeneous configs and splits memory",
+          "[multibeam]") {
+    const auto dir = frost::test::unique_temp_dir("multibeam_hetero");
+    const std::vector<std::string> files = {write_beam(dir, 0, 8192),
+                                            write_beam(dir, 1, 8192)};
+    std::vector<psrio::BlockSource> sources;
+    sources.reserve(files.size());
+    for (const auto& f : files) {
+        frost::config::InputConfig in;
+        in.files = {f};
+        sources.push_back(frost::pipeline::open_input(in));
+    }
+    std::vector<psrio::BlockSource*> ptrs = {&sources[0], &sources[1]};
+
+    auto c0 = search_config(dir / "multi" / "beam1", dmt::Backend::kCPU);
+    auto c1 = search_config(dir / "multi" / "beam2", dmt::Backend::kCPU);
+    c0.dedisp.dm_max    = 100.0F;
+    c1.dedisp.dm_max    = 160.0F; // different DM grid -> separate engines
+    c0.memory_limit_mib = 1024;
+    c1.memory_limit_mib = 1024;
+    const std::vector<frost::config::PipelineConfig> cfgs{c0, c1};
+    {
+        frost::pipeline::MultiBeamPipeline pipeline(cfgs, ptrs);
+        // Independent engines: beam 1 does NOT hold a smaller BeamState-only
+        // footprint, and its DM trial count reflects its larger dm_max.
+        CHECK(pipeline.beam(1).profile().dm_trials >
+              pipeline.beam(0).profile().dm_trials);
+        while (pipeline.execute() != 0) {
+        }
+    }
+    for (SizeType k = 0; k < files.size(); ++k) {
+        const auto multi =
+            read_file(std::filesystem::path(cfgs[k].output.output_dir) /
+                      "candidates.cand");
+        auto ref_cfg             = cfgs[k];
+        ref_cfg.memory_limit_mib = cfgs[k].memory_limit_mib / 2;
+        const auto single        = single_run(
+            ref_cfg, files[k], dir / ("single" + std::to_string(k + 1)));
+        CHECK_FALSE(single.empty());
+        CHECK(multi == single);
+    }
+
+    // Splitting a too-small limit across beams fails cleanly rather than
+    // letting each independent engine claim the full limit.
+    auto tiny0             = c0;
+    auto tiny1             = c1;
+    tiny0.memory_limit_mib = 1;
+    tiny1.memory_limit_mib = 1;
+    CHECK_THROWS_AS(
+        frost::pipeline::MultiBeamPipeline(
+            std::vector<frost::config::PipelineConfig>{tiny0, tiny1}, ptrs),
+        std::runtime_error);
+
+    // A limit that fits either beam alone, but not both.
+    const SizeType one_beam =
+        std::max(frost::pipeline::minimum_memory(c0, sources[0]).memory_mib,
+                 frost::pipeline::minimum_memory(c1, sources[1]).memory_mib);
+    auto single0             = c0;
+    auto single1             = c1;
+    single0.memory_limit_mib = one_beam + (one_beam / 4);
+    single1.memory_limit_mib = single0.memory_limit_mib;
+    CHECK_NOTHROW(frost::pipeline::Pipeline(single0, sources[0]));
+    CHECK_NOTHROW(frost::pipeline::Pipeline(single1, sources[1]));
+    CHECK_THROWS_AS(
+        frost::pipeline::MultiBeamPipeline(
+            std::vector<frost::config::PipelineConfig>{single0, single1}, ptrs),
+        std::runtime_error);
+
+    // With a shared engine the budget is settled before the cutout buffers and
+    // files are made: a refused run leaves none.
+    single0.cutout.enabled    = true;
+    single0.cutout.output_dir = (dir / "cutouts").string();
+    CHECK_THROWS_AS(
+        frost::pipeline::MultiBeamPipeline(
+            std::vector<frost::config::PipelineConfig>{single0, single0}, ptrs),
+        std::runtime_error);
+    CHECK_FALSE(std::filesystem::exists(dir / "cutouts"));
+}
+
+TEST_CASE("a tight multi-beam plan falls back to the smallest engine",
+          "[multibeam][memory]") {
+    constexpr SizeType kBeams = 6;
+    const auto dir = frost::test::unique_temp_dir("multibeam_minimum");
+    auto band      = spec(16384);
+    band.nchans    = 128;
+    band.foff      = -300.0 / 128.0;
+    std::vector<std::string> files;
+    std::vector<psrio::BlockSource> sources;
+    sources.reserve(kBeams);
+    std::vector<psrio::BlockSource*> ptrs;
+    for (SizeType k = 0; k < kBeams; ++k) {
+        const auto pulses = std::vector<frost::testing::InjectedPulse>{
+            {.start     = 5000 + (500 * k),
+             .width     = 4,
+             .amplitude = 8.0F,
+             .dm        = 30.0F + (10.0F * static_cast<float>(k))}};
+        files.push_back(frost::testing::write_sigproc(
+            (dir / ("b" + std::to_string(k) + ".fil")).string(), band,
+            frost::testing::fake_samples(band, pulses,
+                                         1234U + static_cast<unsigned>(k))));
+        frost::config::InputConfig in;
+        in.files = {files.back()};
+        sources.push_back(frost::pipeline::open_input(in));
+        ptrs.push_back(&sources.back());
+    }
+    auto cfg              = search_config(dir / "multi", dmt::Backend::kCPU);
+    cfg.nsamps_gulp       = 8192;
+    cfg.dedisp.dm_max     = 100.0F;
+    cfg.search.boxcar_max = 64;
+    cfg.search.subband_levels   = 1;
+    cfg.search.max_candidates   = 2000;
+    cfg.search.max_cands_per_dm = 16;
+    auto one                    = cfg;
+    (void)frost::pipeline::resolve_search_capacity(one, sources[0]);
+    const auto smallest = frost::pipeline::minimum_memory(one, sources[0]);
+
+    // The engine takes a faster path with more state per beam where it can. At
+    // some limits that path does not fit six beams, and what their state
+    // leaves is too little for any path: only the smallest engine, with its
+    // smaller state, fits.
+    const auto plan_at = [&](SizeType limit_mib) {
+        cfg.memory_limit_mib = limit_mib;
+        return frost::pipeline::plan_multibeam(cfg, ptrs, false);
+    };
+    SizeType refused = 1;
+    SizeType fits    = 4096;
+    while (fits - refused > 1) {
+        const SizeType middle = refused + ((fits - refused) / 2);
+        try {
+            (void)plan_at(middle);
+            fits = middle;
+        } catch (const std::runtime_error&) {
+            refused = middle;
+        }
+    }
+    std::optional<frost::pipeline::MultiBeamPlan> plan;
+    for (SizeType limit = fits; !plan && limit < fits + 16; ++limit) {
+        INFO("limit " << limit << " MiB");
+        // More memory never turns a plan into a refusal.
+        auto trial = plan_at(limit);
+        if (trial.engine_budget_bytes == smallest.engine_bytes) {
+            plan = std::move(trial);
+        }
+    }
+    REQUIRE(plan);
+    {
+        frost::pipeline::MultiBeamPipeline pipeline(plan->configs, ptrs);
+        while (pipeline.execute() != 0) {
+        }
+    }
+    for (SizeType k = 0; k < kBeams; ++k) {
+        const auto multi = read_file(
+            std::filesystem::path(plan->configs[k].output.output_dir) /
+            "candidates.cand");
+        const auto single =
+            single_run(plan->configs[k], files[k],
+                       dir / ("single" + std::to_string(k + 1)));
+        INFO("beam " << (k + 1));
+        CHECK_FALSE(single.empty());
+        CHECK(multi == single);
+    }
 }

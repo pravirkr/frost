@@ -22,6 +22,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -92,6 +93,7 @@ constexpr const char* kSchema    = "frost-cutouts-1.0";
 
 constexpr std::array<const char*, 3> kPlaneNames{
     "data_freq_time", "data_dm_time", "data_freq_time_full"};
+constexpr const char* kZeroDmName = "data_zerodm_time";
 
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
@@ -253,15 +255,18 @@ std::pair<double, double> top_channel(const CutoutObservation& obs,
 
 } // namespace
 
-PlaneLayout::PlaneLayout(const config::CutoutConfig& cfg, bool full_plane)
+PlaneLayout::PlaneLayout(const config::CutoutConfig& cfg,
+                         bool full_plane,
+                         bool has_zerodm)
     : nplanes(full_plane ? 3 : 2),
       cell_bytes(cfg.dtype == config::CutoutDtype::kFloat16 ? 2 : 4),
       plane_cells{cfg.ntime * cfg.nfreq, cfg.ndm * cfg.ntime,
-                  full_plane ? cfg.ntime * cfg.nfreq : 0} {}
+                  full_plane ? cfg.ntime * cfg.nfreq : 0},
+      zerodm_cells(has_zerodm ? cfg.ntime : 0) {}
 
 SizeType PlaneLayout::batch_bytes() const noexcept {
-    return (plane_cells[0] + plane_cells[1] + plane_cells[2]) * cell_bytes *
-           kChunk;
+    return (plane_cells[0] + plane_cells[1] + plane_cells[2] + zerodm_cells) *
+           cell_bytes * kChunk;
 }
 
 void PlaneLayout::assign(Batch& batch) const {
@@ -270,6 +275,7 @@ void PlaneLayout::assign(Batch& batch) const {
         batch.planes[p] = at;
         at += plane_cells[p] * cell_bytes * kChunk;
     }
+    batch.zerodm = zerodm_cells > 0 ? at : nullptr;
 }
 
 namespace {
@@ -294,51 +300,72 @@ public:
                     static_cast<uint8_t>(bits[c / 8] | (0x80U >> (c % 8U)));
             }
         }
+        const std::string key(reinterpret_cast<const char*>(bits.data()),
+                              bits.size());
         const std::scoped_lock lock(m_mu);
-        auto same = std::ranges::find(m_masks, bits);
-        if (same == m_masks.end()) {
+        auto [it, inserted] = m_mask_index.emplace(key, m_masks.size());
+        if (inserted) {
             m_masks.push_back(std::move(bits));
-            same = m_masks.end() - 1;
         }
-        m_epochs.push_back(
-            {.beam  = beam,
-             .epoch = epoch,
-             .first = first_sample,
-             .mask  = static_cast<std::size_t>(same - m_masks.begin())});
+        m_epochs.push_back({.beam  = beam,
+                            .epoch = epoch,
+                            .first = first_sample,
+                            .mask  = it->second});
     }
 
     // The epochs that `records` span.
     void write(HighFive::File& file, std::span<const Record> records) const {
+        // Merge each beam's [epoch_first, epoch_last] spans into sorted
+        // disjoint intervals so membership checks are O(log R) instead of O(R).
+        std::map<int32_t, std::vector<std::pair<uint32_t, uint32_t>>> spans;
+        for (const auto& r : records) {
+            spans[r.beam].emplace_back(r.epoch_first, r.epoch_last);
+        }
+        for (auto& [beam, intervals] : spans) {
+            std::ranges::sort(intervals);
+            std::size_t out = 0;
+            for (const auto& iv : intervals) {
+                if (out > 0 && iv.first <= intervals[out - 1].second + 1U) {
+                    intervals[out - 1].second =
+                        std::max(intervals[out - 1].second, iv.second);
+                } else {
+                    intervals[out++] = iv;
+                }
+            }
+            intervals.resize(out);
+        }
         std::vector<int32_t> beams;
         std::vector<uint32_t> epochs, ids;
         std::vector<uint64_t> starts;
         std::vector<uint8_t> bits;
-        std::vector<std::size_t> kept;
+        std::unordered_map<std::size_t, uint32_t> kept_id;
         const std::scoped_lock lock(m_mu);
         for (const auto& e : m_epochs) {
-            const bool used = std::ranges::any_of(records, [&](const auto& r) {
-                return r.beam == e.beam && r.epoch_first <= e.epoch &&
-                       e.epoch <= r.epoch_last;
-            });
-            if (!used) {
+            const auto sp = spans.find(e.beam);
+            if (sp == spans.end()) {
                 continue;
             }
-            auto at = std::ranges::find(kept, e.mask);
-            if (at == kept.end()) {
-                kept.push_back(e.mask);
-                at = kept.end() - 1;
+            const auto& ivs = sp->second;
+            const auto it   = std::ranges::upper_bound(
+                ivs, e.epoch, {}, &std::pair<uint32_t, uint32_t>::first);
+            if (it == ivs.begin() || e.epoch > std::prev(it)->second) {
+                continue;
+            }
+            auto [id_it, added] =
+                kept_id.emplace(e.mask, static_cast<uint32_t>(kept_id.size()));
+            if (added) {
                 bits.insert(bits.end(), m_masks[e.mask].begin(),
                             m_masks[e.mask].end());
             }
             beams.push_back(e.beam);
             epochs.push_back(e.epoch);
             starts.push_back(static_cast<uint64_t>(e.first));
-            ids.push_back(static_cast<uint32_t>(at - kept.begin()));
+            ids.push_back(id_it->second);
         }
         auto group = file.createGroup("masks");
         auto masks = group.createDataSet<uint8_t>(
             "dynamic_masks",
-            HighFive::DataSpace({kept.size(), (m_nchans + 7) / 8}));
+            HighFive::DataSpace({kept_id.size(), (m_nchans + 7) / 8}));
         if (!bits.empty()) {
             masks.write_raw(bits.data());
         }
@@ -360,6 +387,7 @@ private:
     mutable std::mutex m_mu;
     std::vector<Epoch> m_epochs;
     std::vector<std::vector<uint8_t>> m_masks;
+    std::unordered_map<std::string, std::size_t> m_mask_index;
 };
 
 // One consolidated file while it is being written. Construct, use and destroy
@@ -401,6 +429,18 @@ public:
             axes.insert(axes.begin(), "candidate");
             label_axes(m_planes.back(), axes);
         }
+        if (layout.zerodm_cells > 0) {
+            HighFive::DataSetCreateProps create;
+            create.add(HighFive::Chunking(
+                std::vector<hsize_t>{kChunk, layout.zerodm_cells}));
+            const HighFive::DataSpace space({m_capacity, layout.zerodm_cells});
+            m_zerodm = layout.cell_bytes == 2
+                           ? m_file.createDataSet<Float16Bits>(
+                                 kZeroDmName, space, create, access)
+                           : m_file.createDataSet<float>(kZeroDmName, space,
+                                                         create, access);
+            label_axes(*m_zerodm, {"candidate", "time"});
+        }
         m_file.createGroup("candidates");
         write_beams(m_file, obs);
         write_geometry(m_file, obs);
@@ -429,6 +469,19 @@ public:
                     reinterpret_cast<const float*>(batch.planes[p]));
             }
         }
+        if (m_zerodm) {
+            const auto bytes = m_layout.zerodm_cells * m_layout.cell_bytes;
+            std::memset(batch.zerodm + (count * bytes), 0,
+                        (kChunk - count) * bytes);
+            auto rows_of =
+                m_zerodm->select({first, 0}, {kChunk, m_layout.zerodm_cells});
+            if (m_layout.cell_bytes == 2) {
+                rows_of.write_raw(
+                    reinterpret_cast<const Float16Bits*>(batch.zerodm));
+            } else {
+                rows_of.write_raw(reinterpret_cast<const float*>(batch.zerodm));
+            }
+        }
         m_records.insert(m_records.end(), batch.records.begin(),
                          batch.records.end());
         if (++m_batches % kFlushBatches == 0) {
@@ -444,6 +497,9 @@ public:
             auto dims = plane.getDimensions();
             dims[0]   = rows();
             plane.resize(dims);
+        }
+        if (m_zerodm) {
+            m_zerodm->resize({rows(), m_layout.zerodm_cells});
         }
         const auto columns = m_file.getGroup("candidates");
         for (const auto& name : columns.listObjectNames()) {
@@ -597,6 +653,7 @@ private:
     const PlaneLayout& m_layout;
     HighFive::File m_file;
     std::vector<HighFive::DataSet> m_planes;
+    std::optional<HighFive::DataSet> m_zerodm;
     std::vector<Record> m_records;
     SizeType m_written = 0; // rows of the columns on file
     SizeType m_batches = 0;
@@ -619,7 +676,7 @@ public:
           m_axis(m_obs.nchans, m_obs.fch1, m_obs.foff, m_obs.tsamp),
           m_dir(std::move(directory)),
           m_prefix(std::move(prefix)),
-          m_layout(cfg, full_plane),
+          m_layout(cfg, full_plane, m_obs.has_zerodm),
           m_masks(m_obs.nchans, m_obs.foff < 0.0),
           m_batches(async ? std::max<SizeType>(nbatches, 1) : 1) {
         std::error_code ec;
@@ -902,6 +959,22 @@ private:
                         file.createDataSet<float>(kPlaneNames[p], space);
                     data.write_raw(reinterpret_cast<const float*>(from));
                     label_axes(data, plane_axes(p));
+                }
+            }
+            if (m_layout.zerodm_cells > 0) {
+                const HighFive::DataSpace space({m_layout.zerodm_cells});
+                const std::byte* from =
+                    batch.zerodm +
+                    (index * m_layout.zerodm_cells * m_layout.cell_bytes);
+                if (m_layout.cell_bytes == 2) {
+                    auto data =
+                        file.createDataSet<Float16Bits>(kZeroDmName, space);
+                    data.write_raw(reinterpret_cast<const Float16Bits*>(from));
+                    label_axes(data, {"time"});
+                } else {
+                    auto data = file.createDataSet<float>(kZeroDmName, space);
+                    data.write_raw(reinterpret_cast<const float*>(from));
+                    label_axes(data, {"time"});
                 }
             }
             write_geometry(file, m_obs);

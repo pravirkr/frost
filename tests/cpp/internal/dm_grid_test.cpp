@@ -91,6 +91,49 @@ TEST_CASE("dm_max_snr_loss uses dmt's S/N-loss grid and chan_dm",
     CHECK(plan.get_chan_dm() == 25.0);
 }
 
+TEST_CASE("generate_dm_list forwards static kill_mask to dmt",
+          "[dedisp][grid]") {
+    auto cfg            = make_config();
+    cfg.nchans          = 64;
+    cfg.f0              = 1200.0F;
+    cfg.df              = -4.0F; // 944..1200 MHz
+    cfg.dt              = 1.0e-4F;
+    cfg.dm_max          = 500.0F;
+    cfg.dm_pulse_width  = 0.0F;
+    cfg.dm_max_snr_loss = 0.05F;
+    const auto full     = generate_dm_list(cfg);
+
+    // Mask the lowest 32 channels (ascending order: indices 0..31), raising
+    // the active bottom edge and coarsening the DM grid.
+    cfg.kill_mask.assign(cfg.nchans, 1U);
+    for (std::size_t c = 0; c < 32; ++c) {
+        cfg.kill_mask[c] = 0U;
+    }
+    const auto masked = generate_dm_list(cfg);
+    CHECK(masked.size() < full.size());
+
+    dmt::plans::DMGridConfig model;
+    model.f_min        = 946.0;
+    model.f_max        = 1202.0;
+    model.nchans       = cfg.nchans;
+    model.tsamp        = cfg.dt;
+    model.pulse_width  = 0.0;
+    model.max_snr_loss = 0.05;
+    model.kill_mask    = cfg.kill_mask;
+    const auto expected =
+        dmt::plans::generate_dm_grid(model, cfg.dm_min, cfg.dm_max);
+    REQUIRE(masked.size() == expected.size());
+    CHECK(masked.front() == static_cast<float>(expected.front()));
+    CHECK(masked.back() == static_cast<float>(expected.back()));
+
+    // Wrong kill_mask length is rejected; an all-masked setup falls back to
+    // the unmasked grid cleanly.
+    cfg.kill_mask.assign(cfg.nchans, 0U);
+    CHECK(generate_dm_list(cfg).size() == full.size());
+    cfg.kill_mask.resize(cfg.nchans - 1);
+    CHECK_THROWS_AS(generate_dm_list(cfg), std::invalid_argument);
+}
+
 TEST_CASE("dmt's grid refuses a DM range under one sample of delay",
           "[dedisp][grid]") {
     auto cfg            = make_config(); // 16 x 1 MHz at 1400 MHz, 1 ms

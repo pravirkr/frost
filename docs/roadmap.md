@@ -132,8 +132,9 @@ the total false-alarm rate, or a trials-corrected significance column.
   clustering can absorb a real injected pulse into a nearby red-noise event;
   moments+IQRM recover it. Compare both at a matched false-alarm rate on
   more real data before revisiting the default.
-- `.cand` has no absolute arrival-time column. Run provenance (`run.toml`)
-  records the start time but is not a substitute.
+- Standard 23-column `.cand` keeps no absolute arrival-time column (for
+  downstream compatibility); use `--cand-format extended` (`mjd_top`) or
+  `run.toml` (`input.start_mjd`) when absolute timestamps are needed.
 - **Wide-width noise calibration.** dmt's S/N assumes white noise. On
   Parkes UWL with `--rfi-zero-dm poly` (degree 8) the boxcar S/N spread is
   1.06 at width 32 but 1.6–2.3 at widths 512–4096 (correlated noise finer
@@ -166,7 +167,6 @@ the coherent model. `--coherent-dm` stays a user choice (default 0).
 - Calibrate `--dm-max-snr-loss` with injections over DM, width and band
   (S/N recovered against trials and run time), with and without a coherent
   DM, including DMs far from it.
-- Pass static channel zaps to the grid as its `kill_mask`.
 - In sub-band planes pruned by `subband_max_snr_loss`, searched DM rows
   are not adjacent in `dm_idx`, so clustering's adjacent-trial rule and
   `cand_sep_dm` (counted in trials) behave differently there; check that
@@ -213,9 +213,6 @@ processing and output stay on the host.
   RFI tests).
 - Share CPU/GPU behaviour fixtures so parity tests exercise the same
   contracts on both backends.
-- Move toward a shared RFI execution core for host and device: the
-  decisions are shared, but each strategy's per-sample work is still
-  written twice (lib/cpu and lib/cuda).
 
 ## Performance
 
@@ -229,7 +226,7 @@ bottleneck on the fused engine.
   30-min scan of a wide band, depth 3); windowing on aligned time would
   bound worst-case storms.
 - GPU runs use pageable host copies and do not overlap the next gulp's
-  FDMT/RFI with the current search, except 8- and 16-bit search-mode
+  FDMT/RFI with the current search, except contiguous time-major search-mode
   PSRFITS, which streams through a pinned ring and decodes the next gulp
   on the device during the search.
 - The bandpass stage (remedian seed plus clipped refinement) is about 70%
@@ -245,7 +242,7 @@ user documentation is a Sphinx site for Read the Docs. Still to do:
 
 - **Reproducible pins.** `URL_HASH` on every downloaded dependency archive;
   a more reliable source for PSRDADA than SourceForge git. psrio is pinned
-  to tag `v0.7.6` and dmt to tag `v0.10.0`.
+  to tag `v0.7.7` and dmt to tag `v0.10.0`.
 - **Read the Docs pull-request builds.** Enable them on the `frost` project,
   so documentation changes are checked without CI minutes.
 - **GitHub social preview.** Upload `social-preview.png` from
@@ -260,18 +257,16 @@ user documentation is a Sphinx site for Read the Docs. Still to do:
 
 ### Multi-beam coincidencing
 
-Match candidates across beams as a mode of the `frost` binary, reusing
-`search::are_coincident`. This is a different problem from in-pipeline
-sub-band association, which matches frequency planes of one beam; do not
-fold the dispersion-delay shift into the cross-beam match. It needs a
-network transport and a multi-beam candidate-buffering design. An offline
-mode that merges several beams' `.cand` files and flags events seen in many
-beams as RFI would cover most offline use. Multi-beam RFI rejection belongs
-here too.
+Offline multi-beam coincidencing (`frost coincide` and
+`frost::search::coincide_beams`) merges `.cand` files across beams using
+`search::are_coincident` (without cross-beam dispersion-delay shifting),
+flags events seen in more than `--max-beams` beams as RFI, aligns beams with
+optional `--tstart-mjd`, and writes `coincident.cand` and optional per-beam
+filtered `.cand` files for `frost cutout`.
 
-Several beams already run in one process (`--beam-files`,
-repeated `-k`), each with its own search; candidates are not yet
-matched across beams.
+Open: live / online cross-beam coincidencing across beams running in one
+process (`--beam-files`, repeated `-k`) or over a network transport with
+multi-beam candidate buffering.
 
 ### Baseband search
 
@@ -318,29 +313,29 @@ estimate.
 
 ### Candidate cutouts
 
-`--cutouts` and `frost cutout` write dedispersed planes to HDF5
-(`docs/user_guide/cutouts.md`). Open:
+`--cutouts` and `frost cutout` write dedispersed planes and
+`data_zerodm_time` (the pre-zero-DM time series) to HDF5
+(`docs/user_guide/cutouts.md`), with RPDF dithering on online 8-bit cutout
+codes quantised from float32 waterfalls (`--waterfall-nbits 32`). Open:
 
 - Cutouts of `frost baseband` candidates. The voltages have to be
   dedispersed again; `frost cutout` refuses such a run's `run.toml`.
-- The 8-bit codes of a running search round a coarsely quantised input the
-  same way in every sample when its noise is close to a whole number of codes
-  per count (8-bit data with 8 counts per sigma, or 1-2 bit data). The
-  channel then has a constant offset below 1/16 sigma per sample, which adds
-  up over wide pulses to stripes along time. Dithering the codes would remove
-  it.
+- Online cutouts with `--waterfall-nbits 8` reuse the search's undithered
+  8-bit codes, so a coarsely quantised input whose noise is close to a whole
+  number of codes per count can still carry a small per-channel rounding
+  offset (below 1/16 sigma per sample) across wide pulses.
+- Multi-file / multi-band cutout stitching across adjacent receiver bands
+  (e.g. 7-band Effelsberg UBB), with a left-panel toggle in `frost-view` and
+  `frost-plot`.
 - Compare classifier scores of the `zoomed` and `fetch` DM axes on real
   bursts and RFI.
-- `data_zerodm_time`: the DM 0 time series from before the zero-DM filter, 256
-  values per candidate, to show broad-band RFI that the filter took out of the
-  planes. The Python tools draw it already where a file has it.
 
 ### Richer candidate output
 
-The first nine `.cand` columns follow the common single-pulse layout,
-followed by frequency/channel extents, strongest-member S/N and extent, and
-strongest-member coordinates. An optional extended format could add MJD, DM
-range, width in seconds and a per-candidate RFI score.
+`--cand-format extended` (`output.cand_format = "extended"`) adds a `#`
+header and four derived columns (`mjd_top`, `width_s`, `bw_best_mhz`,
+`subband_level`) while keeping the 23-column standard format as the default.
+Open: optional DM range or per-candidate RFI score columns if needed.
 
 ### Further RFI methods
 
@@ -354,10 +349,6 @@ range, width in seconds and a per-candidate RFI score.
   lag, long-pulse attenuation and covariance with matched blank and
   injection controls.
 - Per-sub-block channel masks instead of per-gulp masks.
-
-### Input and workflow
-
-- A downsampling workflow.
 
 ## Longer term
 

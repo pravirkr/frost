@@ -207,6 +207,9 @@ public:
          bool waterfall_codes);
 
     void skip_blocks(uint64_t count) noexcept { m_block_index += count; }
+    [[nodiscard]] std::span<const float> zero_dm_series() const {
+        return m_sdet_host;
+    }
     RfiDeviceOutput execute(std::span<const uint8_t> host,
                             SizeType stride,
                             SizeType nsamps,
